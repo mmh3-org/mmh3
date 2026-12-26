@@ -1582,8 +1582,13 @@ fn half_attention(
     causal: bool,
 ) -> Result<Array> {
     let out = Array::empty(device, queries * windows, heads * dim)?;
+    let kernel = if dim == 128 && !causal {
+        "mpp_attention_unmasked_128"
+    } else {
+        &format!("mpp_attention_{dim}")
+    };
     device.run(
-        &format!("mpp_attention_{dim}"),
+        kernel,
         &[q, k, v, &out.buffer],
         &[
             keys as u32,
@@ -1976,29 +1981,40 @@ mod tests {
     #[test]
     fn rectangular_attention_windows_stay_independent() {
         let device = Device::shared().unwrap();
-        let (rows, heads, dim) = (130, 2, 64);
-        let width = heads * dim;
-        let zeros = Array::zeros(&device, rows, width).unwrap();
-        let values: Vec<_> = (0..rows)
-            .flat_map(|row| std::iter::repeat_n(row as f32, width))
-            .collect();
-        let value = Array::from_f32(&device, rows, width, &values).unwrap();
+        let (rows, heads) = (130, 2);
         let query_order: Vec<_> = (0..rows).rev().collect();
         let key_order: Vec<_> = (0..67).chain(63..130).collect();
         let queries = RowMap::new(&device, &query_order).unwrap();
         let keys = RowMap::new(&device, &key_order).unwrap();
-        for half in [false, true] {
+        for (dim, half) in [(64, false), (64, true), (128, true)] {
             if half && !device.supports_tensor_ops() {
                 continue;
             }
-            let inputs = AttentionInputs::from_arrays(&zeros, &zeros, &value, heads, half).unwrap();
+            let width = heads * dim;
+            // One head averages its window. The other selects opposite ends in the two windows,
+            // so reusing the first window's queries for the second would change the result.
+            let mut q = vec![0.0; rows * width];
+            for (index, row) in q.chunks_exact_mut(width).enumerate() {
+                row[dim..].fill(if index < 65 { 2.0 } else { -2.0 });
+            }
+            let query = Array::from_f32(&device, rows, width, &q).unwrap();
+            let values: Vec<_> = (0..rows)
+                .flat_map(|row| std::iter::repeat_n(row as f32, width))
+                .collect();
+            let value = Array::from_f32(&device, rows, width, &values).unwrap();
+            let inputs = AttentionInputs::from_arrays(&query, &value, &value, heads, half).unwrap();
             let output = Array::empty(&device, rows, width).unwrap();
             inputs
                 .attend_windows((65, &queries), (67, &keys), &output)
                 .unwrap();
             for (index, row) in output.to_f32().unwrap().chunks_exact(width).enumerate() {
-                let mean = if index < 65 { 96.0 } else { 33.0 };
-                assert!(row.iter().all(|x| (x - mean).abs() < 1e-4));
+                let (mean, end) = if index < 65 {
+                    (96.0, 129.0)
+                } else {
+                    (33.0, 0.0)
+                };
+                assert!(row[..dim].iter().all(|x| (x - mean).abs() < 1e-4));
+                assert!(row[dim..].iter().all(|x| (x - end).abs() < 1e-4));
             }
         }
     }

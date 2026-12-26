@@ -237,12 +237,14 @@ void multiply_fragments(thread vec<C, 8> &c0, thread vec<C, 8> &c1, thread const
 template <int D> struct HalfScores {
     device const half *queries, *keys;
     int q_stride, kv_stride;
+    thread const fragment_half *saved = nullptr;
 
     template <bool CHECK>
     void score(thread fragment_float (&s)[2], int rows, int length, short2 at) const {
         _Pragma("clang loop unroll(full)") for (short part = 0; part < D / FRAGMENT; ++part) {
             const fragment_half a =
-                load_fragment<CHECK>(queries + part * FRAGMENT, q_stride, rows, at);
+                saved ? saved[part]
+                      : load_fragment<CHECK>(queries + part * FRAGMENT, q_stride, rows, at);
             const fragment_half b0 =
                 load_fragment<CHECK, true>(keys + part * FRAGMENT, kv_stride, length, at);
             const fragment_half b1 = load_fragment<CHECK, true>(
@@ -366,11 +368,12 @@ template <int D> struct AttentionState {
 
 // Dense attention for heads of D, grouped heads and a causal mask included: a threadgroup of four
 // SIMD groups takes 64 queries of one head.
-template <int D, bool INT8>
+template <int D, bool INT8, bool UNMASKED = false>
 void flash_attention(device half *q, device half *k, device half *v, device float *o,
                      device const int8_t *q8, device const int8_t *k8, device const float *scales,
                      constant uint *p, uint g, uint simd, uint lane) {
-    const int count = p[0], heads = p[1], kv_heads = p[2], causal = p[4], rows = p[5];
+    const int count = p[0], heads = p[1], kv_heads = p[2], causal = UNMASKED ? 0 : p[4],
+              rows = p[5];
     // Threadgroups take a head's query blocks one after another, so the ones running together
     // read the same keys and values, which then stay in the cache. Taking the heads of one block
     // together instead is far slower.
@@ -396,6 +399,12 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
     const float scale_log2 = rsqrt(float(D)) * M_LOG2E_F, offset[2] = {0, 0};
     const int q_stride = heads * D, kv_stride = kv_heads * D;
     device const half *queries = q + (first * heads + head) * D;
+    // Each unmasked query visits every key block. Keep its fragments across the whole sweep.
+    fragment_half saved[D / FRAGMENT];
+    if constexpr (UNMASKED) {
+        _Pragma("clang loop unroll(full)") for (short part = 0; part < D / FRAGMENT; ++part)
+            saved[part] = load_fragment<true>(queries + part * FRAGMENT, q_stride, mine, at);
+    }
     const int limit = causal ? min(count, (block + 1) * ATTENTION_QUERIES) : count;
     AttentionState<D> state;
     for (int base = 0; base < limit; base += ATTENTION_KEYS) {
@@ -419,7 +428,7 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
                 scales + size_t(p[6]) * heads + key_offset + base * kv_heads + kv_head, q_stride,
                 kv_stride, heads, kv_heads});
         else
-            attend(HalfScores<D>{queries, keys, q_stride, kv_stride});
+            attend(HalfScores<D>{queries, keys, q_stride, kv_stride, UNMASKED ? saved : nullptr});
     }
     _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
         const int r = at.y + i * 8;
@@ -432,17 +441,20 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
     }
 }
 
-#define ATTENTION(D)                                                                               \
-    [[kernel, max_total_threads_per_threadgroup(128)]] void mpp_attention_##D(                     \
+#define ATTENTION(NAME, D, UNMASKED)                                                               \
+    [[kernel, max_total_threads_per_threadgroup(128)]] void mpp_attention_##NAME(                  \
         device half *q [[buffer(0)]], device half *k [[buffer(1)]], device half *v [[buffer(2)]],  \
         device float *o [[buffer(3)]], constant uint *p [[buffer(4)]],                             \
         uint g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],     \
         uint lane [[thread_index_in_simdgroup]]) {                                                 \
-        flash_attention<D, false>(q, k, v, o, nullptr, nullptr, nullptr, p, g, simd, lane);        \
+        flash_attention<D, false, UNMASKED>(q, k, v, o, nullptr, nullptr, nullptr, p, g, simd,     \
+                                            lane);                                                 \
     }
-ATTENTION(64)
-ATTENTION(96)
-ATTENTION(128)
+ATTENTION(64, 64, false)
+ATTENTION(96, 96, false)
+ATTENTION(128, 128, false)
+// Keep the original register footprint on GPUs without Neural Accelerators.
+ATTENTION(unmasked_128, 128, !FRAGMENT_PAIRS)
 #undef ATTENTION
 
 // mpp_attention_128 with the scores of INT8 queries and keys, one scale a token and head.
