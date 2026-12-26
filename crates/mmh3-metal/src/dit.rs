@@ -182,13 +182,9 @@ impl MetalDit {
         Self::from_weights(Weights::load(file, prefix)?, config, None)
     }
 
-    /// `load`, or, without the room for the whole DiT, a DiT that reads its blocks on the way and
-    /// keeps back what fits once it knows the shape of its first call.
+    /// Reads blocks as the first step runs, keeping those that fit beside its working memory.
+    /// Keep the checkpoint and patches available for later reads. Use `load` to read up front.
     pub fn load_fitting(file: &SafeTensors, prefix: &str) -> Result<Self> {
-        match Self::load(file, prefix) {
-            Err(error) if error.is_out_of_memory() => {}
-            result => return result,
-        }
         let config = DitConfig::of(file, prefix)?;
         let mut files = Files::default();
         let mut units: Vec<Unit> = (0..config.refiner_layers)

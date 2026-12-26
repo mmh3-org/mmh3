@@ -156,7 +156,7 @@ pub fn load_dit(
     }
 
     println!(
-        "loaded {path} on {} in {:.1} s",
+        "prepared {path} on {} in {:.1} s",
         dit.device().name(),
         started.elapsed().as_secs_f64()
     );

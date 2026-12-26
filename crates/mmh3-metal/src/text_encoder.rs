@@ -1,8 +1,8 @@
 //! Qwen3-VL language tower for prompts of text and of the pictures the vision tower embeds. The
 //! output precedes the final model norm.
 //!
-//! The layers are units, which a Mac without the room for all of them reads on the way. The
-//! embedding table stays on the disk, and an encoder reads the rows of the prompt from there.
+//! A single prompt reads each layer as it runs. The embedding table stays on the disk, and
+//! an encoder reads the rows of the prompt from there.
 use crate::{
     Error, Result,
     model::{Concatenated, Weight, Weights},
@@ -50,13 +50,24 @@ fn concatenations(layers: usize) -> Vec<Concatenated> {
 }
 
 /// How many blocks the checkpoint has.
-fn layer_count(file: &SafeTensors) -> usize {
-    (0..)
+fn layer_count(file: &SafeTensors) -> Result<usize> {
+    let layers = (0..)
         .take_while(|i| {
             file.get(&format!("{PREFIX}layers.{i}.input_layernorm.weight"))
                 .is_some()
         })
-        .count()
+        .count();
+    if file.tensors().iter().any(|info| {
+        info.name
+            .strip_prefix(PREFIX)
+            .and_then(layer_of)
+            .is_some_and(|index| index >= layers)
+    }) {
+        return Err(Error::new(format!(
+            "missing tensor {PREFIX}layers.{layers}.input_layernorm.weight"
+        )));
+    }
+    Ok(layers)
 }
 
 pub struct MetalTextEncoder {
@@ -117,18 +128,17 @@ impl MetalTextEncoder {
                 "the text encoder's {bytes} bytes do not fit in the GPU's share of memory"
             )));
         }
+        let layers = layer_count(file)?;
         let weights = Weights::load_concatenating(
             file,
             PREFIX,
             |_| true,
             |name| name == EMBEDDING,
-            &concatenations(layer_count(file)),
+            &concatenations(layers),
         )?;
-        Self::from_weights(file, weights, None, embedding)
+        Self::from_weights(file, layers, weights, None, embedding)
     }
 
-    /// `load`, or, without the room for the whole encoder, an encoder that reads its layers on the
-    /// way and keeps back what fits once it knows the prompt.
     /// Select the precisions of the encoder's INT8 layers and of its attention.
     pub fn set_precision(
         &mut self,
@@ -138,13 +148,11 @@ impl MetalTextEncoder {
         self.weights.set_precision((linear, attention))
     }
 
+    /// Reads layers as the prompt runs, keeping those that fit unless `read_once` is set.
+    /// Keep the checkpoint available for later reads. Use `load` to read up front.
     pub fn load_fitting(file: &SafeTensors) -> Result<Self> {
-        match Self::load(file) {
-            Err(error) if error.is_out_of_memory() => {}
-            result => return result,
-        }
         let mut files = Files::default();
-        let layers = layer_count(file);
+        let layers = layer_count(file)?;
         let concatenated = concatenations(layers);
         let mut units: Vec<_> = (0..layers)
             .map(|layer| crate::streaming::unit(&format!("layers.{layer}")))
@@ -198,7 +206,7 @@ impl MetalTextEncoder {
         )?;
         let order = give_up_order(units.len());
         let stream = Stream::new("text encoder layers", files, units, order);
-        Self::from_weights(file, weights, Some(stream), embedding)
+        Self::from_weights(file, layers, weights, Some(stream), embedding)
     }
 
     /// Reads every layer on the way, keeping none back, for an encoder that encodes one prompt.
@@ -212,6 +220,7 @@ impl MetalTextEncoder {
 
     fn from_weights(
         file: &SafeTensors,
+        layers: usize,
         weights: Weights,
         stream: Option<Stream>,
         embedding: (File, u64, DType),
@@ -227,7 +236,6 @@ impl MetalTextEncoder {
         };
         let heads = outputs("q")? / HEAD_DIM;
         let kv_heads = outputs("k")? / HEAD_DIM;
-        let layers = layer_count(file);
         if heads == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) || layers == 0 {
             return Err(Error::new("unsupported text encoder configuration".into()));
         }

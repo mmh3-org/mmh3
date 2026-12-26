@@ -170,12 +170,11 @@ impl Stream {
         file: &SafeTensors,
         info: &TensorInfo,
     ) {
-        self.let_go(weights);
+        self.kept.fill(false);
+        self.unload_unkept(weights);
         self.settled = None;
         self.loader = None;
-        self.spare.clear();
-        self.used.clear();
-        self.regions = 0;
+        self.clear_regions();
         let piece = self.files.piece(file, info);
         self.units[index].insert(
             name,
@@ -190,16 +189,21 @@ impl Stream {
     /// unit kept back only holds memory that the model after it wants.
     pub(crate) fn keep_none(&mut self) {
         self.keeps = false;
+        self.settled = None;
     }
 
-    /// Lets go of the units kept back.
-    fn let_go(&mut self, weights: &Weights) {
-        for ((unit, kept), loaded) in self.units.iter().zip(&mut self.kept).zip(&mut self.loaded) {
-            if *loaded {
+    fn clear_regions(&mut self) {
+        self.spare.clear();
+        self.used.clear();
+        self.regions = 0;
+    }
+
+    fn unload_unkept(&mut self, weights: &Weights) {
+        for ((unit, &kept), loaded) in self.units.iter().zip(&self.kept).zip(&mut self.loaded) {
+            if *loaded && !kept {
                 weights.unload_unit(unit.tensors().iter().map(|tensor| tensor.name.as_str()));
+                *loaded = false;
             }
-            *kept = false;
-            *loaded = false;
         }
     }
 
@@ -272,44 +276,60 @@ impl Stream {
             .collect()
     }
 
-    /// Keeps back as many units as fit beside `work` bytes of a call's own, which a model calls
-    /// before each call. A call that computes in more than the kept units were chosen beside lets
-    /// go of them and chooses again. The units given up last are kept first.
+    /// Keeps as many units as fit beside `work` bytes of a call's own. A larger call, such as
+    /// the first step after a draft, only gives up the blocks that no longer fit.
     pub(crate) fn settle(&mut self, weights: &Weights, work: usize) -> Result<()> {
         if self.settled.is_some_and(|settled| settled >= work) {
             return Ok(());
         }
-        self.let_go(weights);
-        // The units let go of are the device's again once the work that reads them is done.
         weights.device.synchronize()?;
         self.start()?;
-        // The regions units read on the way take turns in, and one more for a region Metal has not
-        // let go of yet, besides what the call computes in.
-        let reserved = work + (REGIONS + 1) * self.largest() + HEADROOM;
-        let mut room = match self.keeps {
-            true => free_bytes()?.saturating_sub(reserved),
-            false => 0,
+        let room = if self.keeps {
+            // The allocation limit counts the tensor bytes, excluding the region's page padding.
+            let held = self
+                .units
+                .iter()
+                .zip(&self.loaded)
+                .filter(|&(_, &loaded)| loaded)
+                .flat_map(|(unit, _)| unit.tensors())
+                .map(|tensor| tensor.bytes())
+                .sum();
+            free_bytes()?
+                .saturating_add(held)
+                .saturating_sub(work)
+                .saturating_sub(HEADROOM)
+        } else {
+            0
         };
-        let mut chosen = Vec::new();
+        self.keep_fitting(weights, room);
+        println!(
+            "keeping {} of {} {} on the device and reading the rest as they run",
+            self.kept.iter().filter(|&&kept| kept).count(),
+            self.units.len(),
+            self.what
+        );
+        self.settled = Some(work);
+        Ok(())
+    }
+
+    fn keep_fitting(&mut self, weights: &Weights, room: usize) {
+        if self.keeps && self.units.iter().map(Unit::bytes).sum::<usize>() <= room {
+            self.kept.fill(true);
+            self.clear_regions();
+            return;
+        }
+        // Units read on the way share REGIONS buffers, plus one Metal may still hold.
+        let mut room = room.saturating_sub(self.largest().saturating_mul(REGIONS + 1));
+        self.kept.fill(false);
         for &index in self.give_up.iter().rev() {
             let bytes = self.units[index].bytes();
             if bytes > room {
                 break;
             }
             room -= bytes;
-            chosen.push(index);
-        }
-        println!(
-            "keeping {} of {} {} on the device and reading the rest as they run",
-            chosen.len(),
-            self.units.len(),
-            self.what
-        );
-        for index in chosen {
             self.kept[index] = true;
         }
-        self.settled = Some(work);
-        Ok(())
+        self.unload_unkept(weights);
     }
 
     /// A pass over `order`, the units one call runs in the order it runs them.
@@ -350,10 +370,11 @@ pub(crate) struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    /// Asks for the next units while there are regions to read them into. A unit kept back has
-    /// a region of its own.
+    /// Limit even the reads with their own regions. A failed pass must drain every queued read.
     fn request(&mut self) -> Result<()> {
-        while let Some(&index) = self.queue.get(self.next) {
+        while self.loading.len() + self.ready.len() < REGIONS
+            && let Some(&index) = self.queue.get(self.next)
+        {
             let region = match self.stream.kept[index] {
                 true => Region::new(self.stream.units[index].bytes())?,
                 false => match self.stream.free_region()? {
@@ -458,5 +479,63 @@ impl Drop for Pass<'_> {
         for (index, region) in std::mem::take(&mut self.ready) {
             self.take_back(index, Some(region));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn a_larger_step_reuses_loaded_blocks_and_evicts_only_what_no_longer_fits() {
+        let file = SafeTensors::open(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/dit_tiny.safetensors"
+        )))
+        .unwrap();
+        let weights = Weights::load(&file, "weight.").unwrap();
+        let info = file.get("input.context").unwrap();
+        let mut files = Files::default();
+        let count = REGIONS + 3;
+        let units = (0..count)
+            .map(|index| {
+                let name = format!("block.{index}");
+                let mut block = unit(&name);
+                block.insert(
+                    &name,
+                    info.dtype,
+                    info.shape.clone(),
+                    vec![files.piece(&file, info)],
+                    Arrangement::Contiguous,
+                );
+                block
+            })
+            .collect();
+        let mut stream = Stream::new("blocks", files, units, (0..count).collect());
+        let bytes = stream.largest();
+
+        // The text refiner runs before the first step has picked the blocks to keep.
+        drop(stream.pass(&weights, 0..1).unwrap());
+        assert_ne!(stream.regions, 0);
+        stream.keep_fitting(&weights, count * bytes);
+        assert_eq!(stream.regions, 0);
+        assert!(stream.kept.iter().all(|&kept| kept));
+        {
+            let mut pass = stream.pass(&weights, 0..count).unwrap();
+            assert_eq!(pass.loading.len(), REGIONS);
+            for index in 0..count {
+                pass.enter(index).unwrap();
+                pass.leave(index);
+            }
+        }
+        stream.settle(&weights, 1).unwrap();
+        stream.settle(&weights, 2).unwrap();
+        assert!(stream.loaded.iter().all(|&loaded| loaded));
+
+        stream.keep_fitting(&weights, (REGIONS + 2) * bytes);
+        assert_eq!(stream.loaded, stream.kept);
+        assert_eq!(stream.loaded.iter().filter(|&&loaded| loaded).count(), 1);
+        assert!(stream.loaded[count - 1]);
     }
 }
