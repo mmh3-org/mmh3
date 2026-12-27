@@ -8,8 +8,8 @@ using namespace mpp::tensor_ops;
 // What a product does to its result besides the rows' scales, as bits of its flags: scale each
 // output by the weight's own scale, add a bias, add what the output already holds, and add a
 // LoRA's up projection of the down projection's result, `mid`. With SWIGLU, only the INT8 product
-// takes it, the weights' rows alternate 16 gate rows and their 16 up rows, and the product writes
-// silu(gate) · up, half as many outputs, as the swiglu kernel would from its whole result.
+// takes it. Each pair of fragments writes silu(gate) · up, half as many outputs, as the swiglu
+// kernel would from its whole result.
 constant constexpr uint SCALE_OUTPUTS = 1, ADD_BIAS = 2, ACCUMULATE = 4, ADD_LORA = 8, SWIGLU = 16;
 
 // A threadgroup computes a 128×64 output tile. Checkpoint weights stay INT8; row scales restore
@@ -591,14 +591,14 @@ constant constexpr int PRODUCT_FRAGMENT_COLS = PRODUCT_GROUP_COLS / FRAGMENT;
 template <bool CHECK>
 void product_depth(thread vec<int, 8> (&acc)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAGMENT_COLS],
                    device const int8_t *a, device const int8_t *b, int K, int rows, int cols,
-                   int begin, int end, short2 at) {
+                   int begin, int end, short2 at, int weight_step) {
     for (int k = begin; k < end; k += FRAGMENT) {
         vec<int8_t, 8> left[PRODUCT_FRAGMENT_ROWS], right[PRODUCT_FRAGMENT_COLS];
         _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
             left[m] = load_block<CHECK, false, int8_t>(a + m * FRAGMENT * K + k, K,
                                                        rows - m * FRAGMENT, K - k, at);
         _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
-            right[n] = load_block<CHECK, true, int8_t>(b + n * FRAGMENT * K + k, K,
+            right[n] = load_block<CHECK, true, int8_t>(b + n * weight_step * K + k, K,
                                                        cols - n * FRAGMENT, K - k, at);
         _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
             _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; n += 2)
@@ -611,13 +611,14 @@ void product_depth(thread vec<int, 8> (&acc)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAG
 // With the depth's length known and the offsets taken from its own start, the compiler keeps the
 // loads' addresses simple and overlaps four steps' loads with the products before them.
 void product_whole_depth(thread vec<int, 8> (&acc)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAGMENT_COLS],
-                         device const int8_t *a, device const int8_t *b, int K, short2 at) {
+                         device const int8_t *a, device const int8_t *b, int K, short2 at,
+                         int weight_step) {
     _Pragma("clang loop unroll_count(4)") for (int k = 0; k < PRODUCT_DEPTH; k += FRAGMENT) {
         vec<int8_t, 8> left[PRODUCT_FRAGMENT_ROWS], right[PRODUCT_FRAGMENT_COLS];
         _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
             left[m] = load_block<false, false, int8_t>(a + m * FRAGMENT * K + k, K, 0, 0, at);
         _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
-            right[n] = load_block<false, true, int8_t>(b + n * FRAGMENT * K + k, K, 0, 0, at);
+            right[n] = load_block<false, true, int8_t>(b + n * weight_step * K + k, K, 0, 0, at);
         _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
             _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; n += 2)
                 multiply_fragments<true, int8_t, int8_t, int>(acc[m][n], acc[m][n + 1], left[m],
@@ -631,14 +632,14 @@ void product_whole_depth(thread vec<int, 8> (&acc)[PRODUCT_FRAGMENT_ROWS][PRODUC
 template <bool CHECK>
 void lora_up(thread fragment_float (&result)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAGMENT_COLS],
              device const float *mid, device const half *up, int rank, int row, int col, int rows,
-             int cols, short2 at) {
+             int cols, short2 at, int weight_step) {
     for (int k = 0; k < rank; k += FRAGMENT) {
         fragment_float down[PRODUCT_FRAGMENT_ROWS], ups[PRODUCT_FRAGMENT_COLS];
         _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
             down[m] = load_block<CHECK, false, float>(mid + (max(row, 0) + m * FRAGMENT) * rank + k,
                                                       rank, rows - m * FRAGMENT, rank - k, at);
         _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
-            ups[n] = load_block<CHECK, true, float>(up + (max(col, 0) + n * FRAGMENT) * rank + k,
+            ups[n] = load_block<CHECK, true, float>(up + (max(col, 0) + n * weight_step) * rank + k,
                                                     rank, cols - n * FRAGMENT, rank - k, at);
         _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
             _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; n += 2)
@@ -652,7 +653,7 @@ void lora_up(thread fragment_float (&result)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAG
 // until they end there and writes only those of its own outputs it did not move over, so it reads
 // whole fragments and the product needs no checked loads, which slow the loop down by a tenth even
 // where they never run. Without INSIDE, the checked loads take any shape.
-template <bool INSIDE>
+template <bool INSIDE, bool HALVES>
 void int8_product(device int8_t *a, device int8_t *b, device float *c, device const float *scales,
                   device const float *outputs, device const float *bias, device float *mid,
                   device half *up, constant uint *p, uint g, uint simd, uint lane) {
@@ -681,18 +682,22 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
             acc[m][n] = 0;
     const bool whole =
         INSIDE || (rows >= PRODUCT_GROUP_ROWS && cols >= PRODUCT_GROUP_COLS && K % FRAGMENT == 0);
-    device const int8_t *left = a + max(row, 0) * K, *right = b + max(col, 0) * K;
+    // The DiT stores the gates first, followed by the up rows. Pair their fragments at
+    // load time so the weights, scales and LoRA can all stay in checkpoint order.
+    const int weight_col = HALVES ? col / 2 : col;
+    const int weight_step = HALVES ? N / 2 : FRAGMENT;
+    device const int8_t *left = a + max(row, 0) * K, *right = b + max(weight_col, 0) * K;
     for (int depth = 0; depth < K; depth += PRODUCT_DEPTH) {
         threadgroup_barrier(mem_flags::mem_none);
         if (INSIDE) {
-            product_whole_depth(acc, left + depth, right + depth, K, at);
+            product_whole_depth(acc, left + depth, right + depth, K, at, weight_step);
             continue;
         }
         const int end = min(depth + PRODUCT_DEPTH, K);
         if (whole)
-            product_depth<false>(acc, left, right, K, rows, cols, depth, end, at);
+            product_depth<false>(acc, left, right, K, rows, cols, depth, end, at, weight_step);
         else
-            product_depth<true>(acc, left, right, K, rows, cols, depth, end, at);
+            product_depth<true>(acc, left, right, K, rows, cols, depth, end, at, weight_step);
     }
 
     fragment_float result[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAGMENT_COLS];
@@ -702,7 +707,7 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
                 const int r = row + m * FRAGMENT + at.y + i * 8;
                 const float row_scale = r < M ? scales[r] : 0.0f;
                 _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
-                    const int column = col + n * FRAGMENT + at.x + fragment_column(j);
+                    const int column = weight_col + n * weight_step + at.x + fragment_column(j);
                     float value = float(acc[m][n][i * 4 + j]) * row_scale;
                     if (column < N) {
                         if (flags & SCALE_OUTPUTS)
@@ -717,9 +722,9 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     }
     if (flags & ADD_LORA) {
         if (whole && rank % FRAGMENT == 0)
-            lora_up<false>(result, mid, up, rank, row, col, rows, cols, at);
+            lora_up<false>(result, mid, up, rank, row, weight_col, rows, cols, at, weight_step);
         else
-            lora_up<true>(result, mid, up, rank, row, col, rows, cols, at);
+            lora_up<true>(result, mid, up, rank, row, weight_col, rows, cols, at, weight_step);
     }
     if (flags & SWIGLU) {
         // A group's two fragments of columns are 16 gate outputs and their 16 up outputs.
@@ -755,7 +760,7 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     }
 }
 
-#define INT8_PRODUCT(NAME, INSIDE)                                                                 \
+#define INT8_PRODUCT(NAME, INSIDE, HALVES)                                                         \
     [[kernel, max_total_threads_per_threadgroup(256)]] void NAME(                                  \
         device int8_t *a [[buffer(0)]], device int8_t *b [[buffer(1)]],                            \
         device float *c [[buffer(2)]], device const float *scales [[buffer(3)]],                   \
@@ -763,10 +768,12 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
         device float *mid [[buffer(6)]], device half *up [[buffer(7)]],                            \
         constant uint *p [[buffer(8)]], uint g [[threadgroup_position_in_grid]],                   \
         uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {   \
-        int8_product<INSIDE>(a, b, c, scales, outputs, bias, mid, up, p, g, simd, lane);           \
+        int8_product<INSIDE, HALVES>(a, b, c, scales, outputs, bias, mid, up, p, g, simd, lane);   \
     }
-INT8_PRODUCT(mpp_int8, false)
-INT8_PRODUCT(mpp_int8_inside, true)
+INT8_PRODUCT(mpp_int8, false, false)
+INT8_PRODUCT(mpp_int8_inside, true, false)
+INT8_PRODUCT(mpp_int8_halves, false, true)
+INT8_PRODUCT(mpp_int8_halves_inside, true, true)
 #undef INT8_PRODUCT
 
 // A convolution of the video VAE's encoder as a product over im2col rows that are never written:

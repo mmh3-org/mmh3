@@ -1116,9 +1116,7 @@ impl MetalDit {
                     keep(&["mlp.fc1"]),
                 )?;
                 hidden = updated.expect("a pass given a delta updates the residual");
-                let expanded =
-                    w.linear_prepacked(&packed, normed.as_ref(), &format!("{p}.mlp.fc1"))?;
-                pending = Some((w.linear_gated(&expanded, &format!("{p}.mlp.fc2"))?, m));
+                pending = Some((w.mlp_prepacked(&packed, normed.as_ref(), &p)?, m));
             } else {
                 let norm = w.norm_modulate(
                     &hidden,

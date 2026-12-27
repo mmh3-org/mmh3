@@ -1,9 +1,8 @@
 use crate::{
     AttentionPrecision, Buffer, Device, Error, LinearPrecision, Region, Result,
-    ops::{Array, Finish, Lora, PackedRows, Packing, convert, dtype_code},
+    ops::{Array, Finish, Lora, PackedRows, Packing, SwiGlu, convert, dtype_code},
 };
 use mmh3_core::{
-    numeric::f32_to_f16,
     safetensors::{DType, SafeTensors, TensorInfo, check_int8_convrot},
     streaming::{Arrangement, Files, UnitReader},
     tensor::Tensor,
@@ -48,32 +47,24 @@ impl Adapter {
         half: bool,
         convrot: bool,
     ) -> Result<Self> {
+        let down = Array::from_f32(device, down.1, down.2, down.0)?;
+        let up = Array::from_f32(device, up.1, up.2, up.0)?;
         if !half {
-            return Ok(Self::Fp32 {
-                down: Array::from_f32(device, down.1, down.2, down.0)?,
-                up: Array::from_f32(device, up.1, up.2, up.0)?,
-                scale,
-            });
+            return Ok(Self::Fp32 { down, up, scale });
         }
-
-        let halves = |values: &mut dyn Iterator<Item = f32>| -> Vec<u8> {
-            values.flat_map(|v| f32_to_f16(v).to_le_bytes()).collect()
+        let up = if scale == 1.0 {
+            up
+        } else {
+            up.unary(0, scale)?
         };
-        let down_bytes = halves(&mut down.0.iter().copied());
-        let up_bytes = halves(&mut up.0.iter().map(|&v| v * scale));
-        let rotated = convrot
-            .then(|| {
-                Array::from_f32(device, down.1, down.2, down.0)?
-                    .rotate()?
-                    .pack(Packing::Plain, LinearPrecision::Int8)
-            })
-            .transpose()?;
         Ok(Self::Fp16 {
-            down: device.alloc(down_bytes.len(), Some(&down_bytes))?,
-            up: device.alloc(up_bytes.len(), Some(&up_bytes))?,
-            rank: down.1,
-            outputs: up.1,
-            rotated,
+            down: down.to_half()?,
+            up: up.to_half()?,
+            rank: down.rows,
+            outputs: up.rows,
+            rotated: convrot
+                .then(|| down.rotate()?.pack(Packing::Plain, LinearPrecision::Int8))
+                .transpose()?,
         })
     }
 
@@ -555,6 +546,23 @@ impl Weights {
             return Err(Error::new(format!("{name}: linear input shape mismatch")));
         }
 
+        if w.dtype == DType::I8
+            && self.linear_precision != LinearPrecision::Fp32
+            && matches!(
+                self.adapters.get(name),
+                Some(Adapter::Fp16 {
+                    rotated: Some(_),
+                    ..
+                })
+            )
+        {
+            return self.linear_prepacked(
+                &x.pack(Packing::Rotate, self.linear_precision)?,
+                None,
+                name,
+            );
+        }
+
         let bias = format!("{name}.bias");
         let bias = if self.contains(&bias) {
             Some(self.vector(&bias)?)
@@ -574,22 +582,6 @@ impl Weights {
             Some(adapter) => (Some(adapter.apply(x)?), None),
         };
 
-        if w.dtype == DType::I8
-            && self.linear_precision != LinearPrecision::Fp32
-            && matches!(
-                self.adapters.get(name),
-                Some(Adapter::Fp16 {
-                    rotated: Some(_),
-                    ..
-                })
-            )
-        {
-            return self.linear_prepacked(
-                &x.pack(Packing::Rotate, self.linear_precision)?,
-                None,
-                name,
-            );
-        }
         if w.dtype == DType::I8 {
             let scales = self.vector(&format!("{name}.weight_scale"))?;
             let finish = Finish {
@@ -597,7 +589,7 @@ impl Weights {
                 bias: bias.as_ref(),
                 addend,
                 lora,
-                swiglu: false,
+                swiglu: None,
             };
             return if self.linear_precision == LinearPrecision::Fp32 {
                 finish.apply(x.rotate()?.linear_packed(&w.buffer, w.shape[0], w.dtype)?)
@@ -616,7 +608,7 @@ impl Weights {
             bias: bias.as_ref(),
             addend,
             lora,
-            swiglu: false,
+            swiglu: None,
         }
         .apply(result)
     }
@@ -637,6 +629,36 @@ impl Weights {
         packed: &crate::ops::PackedRows,
         normed: Option<&Array>,
         name: &str,
+    ) -> Result<Array> {
+        self.project_prepacked(packed, normed, name, None)
+    }
+
+    pub(crate) fn mlp_prepacked(
+        &self,
+        packed: &PackedRows,
+        normed: Option<&Array>,
+        prefix: &str,
+    ) -> Result<Array> {
+        let first = format!("{prefix}.mlp.fc1");
+        let second = format!("{prefix}.mlp.fc2");
+        if self.linear_precision == LinearPrecision::Int8
+            && !matches!(self.adapters.get(&first), Some(Adapter::Fp32 { .. }))
+            && SwiGlu::fits(self.shape(&format!("{first}.weight"))?[0])
+        {
+            let gated = self.project_prepacked(packed, normed, &first, Some(SwiGlu::Halves))?;
+            self.linear(&gated, &second)
+        } else {
+            let expanded = self.linear_prepacked(packed, normed, &first)?;
+            self.linear_gated(&expanded, &second)
+        }
+    }
+
+    fn project_prepacked(
+        &self,
+        packed: &PackedRows,
+        normed: Option<&Array>,
+        name: &str,
+        swiglu: Option<SwiGlu>,
     ) -> Result<Array> {
         let w = self.weight(&format!("{name}.weight"))?;
         if w.dtype != DType::I8 {
@@ -697,7 +719,7 @@ impl Weights {
                 bias: bias.as_ref(),
                 addend,
                 lora,
-                swiglu: false,
+                swiglu,
             },
         )
     }
@@ -751,29 +773,12 @@ impl Weights {
         normed: Option<&Array>,
         name: &str,
     ) -> Result<Array> {
-        let w = self.weight(&format!("{name}.weight"))?;
-        if w.dtype != DType::I8 || self.linear_precision != LinearPrecision::Int8 {
-            return self
-                .linear_prepacked(packed, normed, name)?
-                .swiglu_interleaved();
-        }
-        let bias = format!("{name}.bias");
-        let bias = if self.contains(&bias) {
-            Some(self.vector(&bias)?)
+        if self.linear_precision == LinearPrecision::Int8 {
+            self.project_prepacked(packed, normed, name, Some(SwiGlu::Interleaved))
         } else {
-            None
-        };
-        let scales = self.vector(&format!("{name}.weight_scale"))?;
-        packed.product(
-            &w.buffer,
-            w.shape[0],
-            Finish {
-                scales: Some(&scales),
-                bias: bias.as_ref(),
-                swiglu: true,
-                ..Finish::default()
-            },
-        )
+            self.linear_prepacked(packed, normed, name)?
+                .swiglu_interleaved()
+        }
     }
 
     /// `linear` of SwiGLU of `x`, an MLP's gate and up halves side by side. A ConvRot layer
@@ -814,7 +819,7 @@ impl Weights {
                 bias: bias.as_ref(),
                 addend: None,
                 lora: None,
-                swiglu: false,
+                swiglu: None,
             },
         )
     }
@@ -912,7 +917,7 @@ impl Weights {
                 bias: bias.as_ref(),
                 addend,
                 lora,
-                swiglu: false,
+                swiglu: None,
             },
         )
     }
@@ -1370,6 +1375,35 @@ mod tests {
                     assert!(
                         (a - b).abs() <= largest * 2e-3,
                         "exchanged LoRA, keep {keep:?}: FP32 {a} against FP16 {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adapter_weights_round_after_scaling() {
+        use mmh3_core::numeric::{f16_to_f32, f32_to_f16};
+        let device = Device::new().unwrap();
+        let values: Vec<_> = (0..=u16::MAX)
+            .map(f16_to_f32)
+            .map(|v| if v.is_finite() { v } else { 1.0004883 })
+            .collect();
+        let weights = (values.as_slice(), 256, 256);
+        for scale in [1.0, -0.375, 1.125] {
+            let Adapter::Fp16 { down, up, .. } =
+                Adapter::new(&device, weights, weights, scale, true, false).unwrap()
+            else {
+                unreachable!()
+            };
+            for (buffer, factor) in [(down, 1.0), (up, scale)] {
+                let bytes = buffer.to_bytes().unwrap();
+                assert_eq!(bytes.len(), 2 * values.len());
+                for (&pair, &value) in bytes.as_chunks::<2>().0.iter().zip(&values) {
+                    assert_eq!(
+                        u16::from_le_bytes(pair),
+                        f32_to_f16(value * factor),
+                        "{value} at scale {factor}",
                     );
                 }
             }
