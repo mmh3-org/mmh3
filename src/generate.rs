@@ -22,7 +22,7 @@ use std::path::Path;
 /// `usage` is what an argument this does not understand is answered with.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Error>> {
-    use crate::generation::{SampledVideo, sample_video};
+    use crate::generation::{SampledVideo, sample_videos};
     use mmh3_core::generation::FPS;
     #[cfg(feature = "cuda")]
     use mmh3_cuda::audio_vae::{CudaAudioDecoder as AudioDecoder, SAMPLE_RATE};
@@ -38,7 +38,13 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
     let (arguments, ffmpeg_arguments) = split_ffmpeg_arguments(arguments);
     let mut options = parse_options(
         arguments,
-        &[OPTIONS, &["out", "audio-vae"]].concat(),
+        &[
+            OPTIONS,
+            &["out", "audio-vae"],
+            #[cfg(feature = "metal")]
+            &["seeds", "batch-size"],
+        ]
+        .concat(),
         FLAGS,
         usage,
     )?;
@@ -51,6 +57,8 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
         }
         crate::models::load_algorithm_cache();
     }
+    #[cfg(feature = "metal")]
+    let batch = crate::seeds::Batch::parse(&options)?;
     let dwd_path = crate::models::model_file(&options, "dwd", &["patches", "loras"])?;
     let dwd_file = if let Some(path) = dwd_path.as_deref() {
         if options.contains_key("patch") {
@@ -69,10 +77,18 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
     } else {
         None
     };
-    let video_path = Path::new(options.get("out").ok_or(usage)?).to_path_buf();
+    let template = *options.get("out").ok_or(usage)?;
+    let path_for = |seed: u64| {
+        #[cfg(feature = "metal")]
+        if batch.is_some() {
+            return crate::seeds::Batch::path(template, seed);
+        }
+        let _ = seed;
+        Path::new(template).to_path_buf()
+    };
     // Where the video goes is checked before this machine's cards are lent, so that a run that
     // could not write it starts no worker.
-    let (settings, mut output) = Settings::parse_then(&options, arguments, |settings| {
+    let prepare = |settings: &Settings, seed| {
         let spec = MediaSpec {
             width: settings.shape.width,
             height: settings.shape.height,
@@ -81,81 +97,149 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
             sample_rate: SAMPLE_RATE,
             channels: 2,
         };
-        crate::output::prepare(ffmpeg_arguments, spec, &video_path)
-    })?;
-    let (video, audio) = sample_video(&options, &settings)?;
-
-    // The audio goes to a worker on a connection of its own, since a worker finishes its share of
-    // the video before this machine finishes blending its own and is idle until then.
-    #[cfg(feature = "cuda")]
-    let remote_audio = crate::worker::RemoteAudio::start(
-        settings.workers_owned(CAPABILITY_DECODE_AUDIO),
-        settings.token.clone(),
-        crate::worker::AUDIO_VAE_ROLE,
-        &audio,
-    );
-
-    match video {
-        SampledVideo::Latent(video) => decode_video(&options, &settings, &video, &mut output)?,
-        SampledVideo::Dwd(features) => {
-            let started = Instant::now();
-            let file = dwd_file.as_ref().expect("DWD output uses a DWD adapter");
-            #[cfg(feature = "cuda")]
-            {
-                let frames =
-                    crate::resident::with_room(|| Ok(DwdDecoder::load(file)?.decode(&features)?))?;
-                output.write_cuda_video(&frames)?;
-            }
-            #[cfg(feature = "metal")]
-            {
-                let linear = crate::metal::linear_precision(&options)?;
-                let attention = crate::metal::attention_precision(&options)?;
-                let frames = crate::resident::with_room(|| {
-                    Ok(DwdDecoder::load(file, linear, attention)?.decode(&features)?)
-                })?;
-                output.write_metal_video(&frames)?;
-            }
-            println!(
-                "refined and submitted the video with DWD in {:.1} s",
-                started.elapsed().as_secs_f64()
-            );
-            #[cfg(feature = "cuda")]
-            crate::models::save_algorithm_cache();
-        }
-    }
-    let started = Instant::now();
-    #[cfg(feature = "cuda")]
-    let remote_waveform = remote_audio.take()?;
-    #[cfg(not(feature = "cuda"))]
-    let remote_waveform: Option<mmh3_core::tensor::Tensor> = None;
-    let waveform = match remote_waveform {
-        Some(waveform) => {
-            println!(
-                "took the audio from a worker in {:.1} s",
-                started.elapsed().as_secs_f64()
-            );
-            waveform
-        }
-        None => {
-            let path = option_path(&options, "audio-vae", AUDIO_VAE_FILE)?;
-            let waveform =
-                AudioDecoder::load(&SafeTensors::open(Path::new(&path))?, "")?.decode(&audio)?;
-            println!(
-                "decoded the audio in {:.1} s",
-                started.elapsed().as_secs_f64()
-            );
-            waveform
-        }
+        crate::output::prepare(ffmpeg_arguments, spec, &path_for(seed))
     };
-    let started = Instant::now();
-    output.write_audio(waveform)?;
-    output.finish()?;
-    println!(
-        "wrote {} in {:.1} s",
-        video_path.display(),
-        started.elapsed().as_secs_f64()
-    );
-    Ok(())
+    let (settings, first) = Settings::parse_then(&options, arguments, |settings| {
+        #[cfg(feature = "metal")]
+        let seed = batch
+            .as_ref()
+            .map_or(settings.seed, crate::seeds::Batch::first);
+        #[cfg(feature = "cuda")]
+        let seed = settings.seed;
+        prepare(settings, seed)
+    })?;
+    let mut first = Some(first);
+    #[cfg(feature = "metal")]
+    let mut refiner = None;
+    let mut audio_decoder = None;
+    let mut video_decoder = None;
+    sample_videos(
+        &options,
+        &settings,
+        #[cfg(feature = "metal")]
+        batch.as_ref(),
+        |seed, video, audio| {
+            #[cfg(feature = "metal")]
+            let more = batch.as_ref().is_some_and(|seeds| seeds.has_next(seed));
+            #[cfg(feature = "cuda")]
+            let more = false;
+            let video_path = path_for(seed);
+            let mut output = match first.take() {
+                Some(output) => output,
+                None => prepare(&settings, seed)?,
+            };
+
+            // The audio goes to a worker on a connection of its own, since a worker finishes its share of
+            // the video before this machine finishes blending its own and is idle until then.
+            #[cfg(feature = "cuda")]
+            let remote_audio = crate::worker::RemoteAudio::start(
+                settings.workers_owned(CAPABILITY_DECODE_AUDIO),
+                settings.token.clone(),
+                crate::worker::AUDIO_VAE_ROLE,
+                &audio,
+            );
+
+            match video {
+                SampledVideo::Latent(video) => decode_video(
+                    &options,
+                    &settings,
+                    &video,
+                    &mut output,
+                    &mut video_decoder,
+                    more,
+                )?,
+                SampledVideo::Dwd(features) => {
+                    let started = Instant::now();
+                    let file = dwd_file.as_ref().expect("DWD output uses a DWD adapter");
+                    #[cfg(feature = "cuda")]
+                    {
+                        let frames = crate::resident::with_room(|| {
+                            Ok(DwdDecoder::load(file)?.decode(&features)?)
+                        })?;
+                        output.write_cuda_video(&frames)?;
+                    }
+                    #[cfg(feature = "metal")]
+                    {
+                        let linear = crate::metal::linear_precision(&options)?;
+                        let attention = crate::metal::attention_precision(&options)?;
+                        let frames = if crate::generation::keeps_models() {
+                            let key = (file.local_identity(), linear, attention);
+                            crate::resident::Table::new(crate::resident::current_device())
+                                .with_room(|models| {
+                                    Ok(models.dwd_decoder(file, key)?.decode(&features)?)
+                                })?
+                        } else {
+                            let decoder = match &refiner {
+                                Some(decoder) => decoder,
+                                None => refiner.insert(DwdDecoder::load(file, linear, attention)?),
+                            };
+                            decoder.decode(&features)?
+                        };
+                        if !more {
+                            refiner = None;
+                        }
+                        output.write_metal_video(&frames)?;
+                    }
+                    println!(
+                        "refined and submitted the video with DWD in {:.1} s",
+                        started.elapsed().as_secs_f64()
+                    );
+                    #[cfg(feature = "cuda")]
+                    crate::models::save_algorithm_cache();
+                }
+            }
+            let started = Instant::now();
+            #[cfg(feature = "cuda")]
+            let remote_waveform = remote_audio.take()?;
+            #[cfg(not(feature = "cuda"))]
+            let remote_waveform: Option<mmh3_core::tensor::Tensor> = None;
+            let waveform = match remote_waveform {
+                Some(waveform) => {
+                    println!(
+                        "took the audio from a worker in {:.1} s",
+                        started.elapsed().as_secs_f64()
+                    );
+                    waveform
+                }
+                None => {
+                    let path = option_path(&options, "audio-vae", AUDIO_VAE_FILE)?;
+                    let waveform = if crate::generation::keeps_models() {
+                        let key = SafeTensors::open(Path::new(&path))?.local_identity();
+                        crate::resident::Table::new(crate::resident::current_device()).with_room(
+                            |models| {
+                                Ok(models
+                                    .audio_decoder(Path::new(&path), key)?
+                                    .decode(&audio)?)
+                            },
+                        )?
+                    } else {
+                        let decoder = match &audio_decoder {
+                            Some(decoder) => decoder,
+                            None => audio_decoder.insert(AudioDecoder::load(
+                                &SafeTensors::open(Path::new(&path))?,
+                                "",
+                            )?),
+                        };
+                        decoder.decode(&audio)?
+                    };
+                    println!(
+                        "decoded the audio in {:.1} s",
+                        started.elapsed().as_secs_f64()
+                    );
+                    waveform
+                }
+            };
+            let started = Instant::now();
+            output.write_audio(waveform)?;
+            output.finish()?;
+            println!(
+                "wrote {} in {:.1} s",
+                video_path.display(),
+                started.elapsed().as_secs_f64()
+            );
+            Ok(())
+        },
+    )
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -164,6 +248,8 @@ fn decode_video(
     settings: &Settings,
     video: &mmh3_core::tensor::Tensor,
     output: &mut crate::output::PreparedOutput,
+    kept: &mut Option<crate::resident::VideoDecoder>,
+    more: bool,
 ) -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "cuda")]
     use mmh3_cuda::vae::{
@@ -182,9 +268,12 @@ fn decode_video(
     // the weights that made them only if one never arrives.
     let chunks_out = settings.workers_for(CAPABILITY_DECODE_VIDEO);
     #[allow(unused_mut)]
-    let mut decoder = match chunks_out.is_empty() {
-        true => VideoDecoder::load(&file, "", DEFAULT_TILE_SIZE, DEFAULT_TILE_OVERLAP_MIN)?,
-        false => VideoDecoder::to_assemble(&file, "", DEFAULT_TILE_SIZE, DEFAULT_TILE_OVERLAP_MIN)?,
+    let mut decoder = match kept.take() {
+        Some(decoder) => decoder,
+        None if chunks_out.is_empty() => {
+            VideoDecoder::load(&file, "", DEFAULT_TILE_SIZE, DEFAULT_TILE_OVERLAP_MIN)?
+        }
+        None => VideoDecoder::to_assemble(&file, "", DEFAULT_TILE_SIZE, DEFAULT_TILE_OVERLAP_MIN)?,
     };
     #[cfg(feature = "metal")]
     decoder.set_precision(
@@ -204,6 +293,11 @@ fn decode_video(
     if !remote.chunks().is_empty() {
         println!("chunks {:?} decode elsewhere", remote.chunks());
     }
+    let mut release = |decoder| {
+        if more {
+            *kept = Some(decoder);
+        }
+    };
     #[cfg(feature = "cuda")]
     {
         // The card this machine lends a worker of its own holds its models, and the decode makes
@@ -234,7 +328,7 @@ fn decode_video(
             }
             Ok(decoded?)
         })?;
-        drop(decoder);
+        release(decoder);
         output.write_cuda_video(&decoded)?;
         // The sampling saved what it chose, and the decode has chosen for shapes of its own since.
         crate::models::save_algorithm_cache();
@@ -246,10 +340,10 @@ fn decode_video(
                 .write_metal_video_chunk(frames)
                 .map_err(|e| mmh3_metal::Error::new(e.to_string()))
         })?;
-        drop(decoder);
+        release(decoder);
     } else {
         let decoded = decoder.decode_device_with(video, &mut |chunk| remote.take(chunk))?;
-        drop(decoder);
+        release(decoder);
         output.write_metal_video(&decoded)?;
     }
     println!(

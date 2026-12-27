@@ -24,6 +24,7 @@ unsafe extern "C" {
 pub struct MappedFile {
     address: *mut c_void,
     length: usize,
+    identity: u64,
 }
 
 // SAFETY: the mapping is read-only and is never mutated after creation.
@@ -33,12 +34,28 @@ unsafe impl Sync for MappedFile {}
 impl MappedFile {
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
-        let length = usize::try_from(file.metadata()?.len())
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::os::unix::fs::MetadataExt;
+        let info = file.metadata()?;
+        let mut version = DefaultHasher::new();
+        (
+            info.dev(),
+            info.ino(),
+            info.len(),
+            info.ctime(),
+            info.ctime_nsec(),
+            info.mtime(),
+            info.mtime_nsec(),
+        )
+            .hash(&mut version);
+        let identity = version.finish();
+        let length = usize::try_from(info.len())
             .map_err(|_| io::Error::other("file is too large to map"))?;
         if length == 0 {
             return Ok(Self {
                 address: ptr::null_mut(),
                 length: 0,
+                identity,
             });
         }
         // SAFETY: the arguments describe a private read-only mapping of an open descriptor.
@@ -55,7 +72,15 @@ impl MappedFile {
         if address as usize == usize::MAX {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { address, length })
+        Ok(Self {
+            address,
+            length,
+            identity,
+        })
+    }
+
+    pub(crate) fn identity(&self) -> u64 {
+        self.identity
     }
 
     pub fn as_bytes(&self) -> &[u8] {

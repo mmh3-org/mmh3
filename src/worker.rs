@@ -1415,6 +1415,14 @@ pub fn worker_here(models: &Path, token: &str, cards: &[usize]) -> Option<String
     Some(address)
 }
 
+#[cfg(any(feature = "cuda", feature = "metal"))]
+#[derive(Clone)]
+struct Offer {
+    checkpoint: Checkpoint,
+    path: PathBuf,
+    local: u64,
+}
+
 /// The serving itself, on a socket somebody else bound. `serve` binds the one `--listen` names,
 /// and a run that lends this machine a rank binds one on loopback and keeps it to itself.
 ///
@@ -1433,18 +1441,19 @@ fn serve_on(
 ) -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "cuda")]
     mmh3_cuda::check_device()?;
-    let checkpoints: Vec<(Checkpoint, PathBuf)> = ROLES
+    let checkpoints: Vec<Offer> = ROLES
         .iter()
         .filter_map(|(role, _)| {
             let path = resolve(&models, role)?;
             let file = SafeTensors::open(&path).ok()?;
-            Some((
-                Checkpoint {
+            Some(Offer {
+                checkpoint: Checkpoint {
                     role: (*role).to_owned(),
                     digest: digest(&file),
                 },
                 path,
-            ))
+                local: file.local_identity(),
+            })
         })
         .collect();
     // A worker lent to a run on this machine says none of this: the run it belongs to has loaded
@@ -1483,7 +1492,10 @@ fn serve_on(
             }
         }
         crate::resident::bind_device(here)?;
-        for (checkpoint, path) in &checkpoints {
+        for Offer {
+            checkpoint, path, ..
+        } in &checkpoints
+        {
             println!(
                 "  {} {:016x} {}",
                 checkpoint.role,
@@ -1533,7 +1545,7 @@ struct Slot {
 fn session(
     stream: TcpStream,
     models: &Path,
-    checkpoints: &[(Checkpoint, PathBuf)],
+    checkpoints: &[Offer],
     token: &str,
     bare: bool,
     slots: &[Slot],
@@ -1629,7 +1641,7 @@ fn session(
                         },
                     checkpoints: checkpoints
                         .iter()
-                        .map(|(checkpoint, _)| checkpoint.clone())
+                        .map(|offer| offer.checkpoint.clone())
                         .collect(),
                     rdma: offered.as_ref().map(|(_, addresses)| addresses.clone()),
                 };
@@ -1910,12 +1922,12 @@ fn session(
 /// the request gives one.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn offered_checkpoint<'a>(
-    checkpoints: &'a [(Checkpoint, PathBuf)],
+    checkpoints: &'a [Offer],
     wanted: &Checkpoint,
-) -> Result<&'a (Checkpoint, PathBuf), Box<dyn Error>> {
+) -> Result<&'a Offer, Box<dyn Error>> {
     checkpoints
         .iter()
-        .find(|(checkpoint, _)| {
+        .find(|Offer { checkpoint, .. }| {
             checkpoint.role == wanted.role
                 && (wanted.digest == 0 || wanted.digest == checkpoint.digest)
         })
@@ -1944,34 +1956,27 @@ fn latent_of(shape: &[u32], values: &[u8]) -> Result<Tensor, Box<dyn Error>> {
 /// Encodes a leader's prompt with the text encoder it names.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn encode_text(
-    checkpoints: &[(Checkpoint, PathBuf)],
+    checkpoints: &[Offer],
     request: &EncodeText,
     models: &mut Models,
 ) -> Result<Tensor, Box<dyn Error>> {
-    let (checkpoint, path) = offered_checkpoint(checkpoints, &request.checkpoint)?;
-    let encoder = models.text_encoder(path, checkpoint.digest)?;
-    let started = Instant::now();
-    let context = encoder.encode(&request.ids, &[])?.context;
-    println!(
-        "encoded {} tokens in {:.1} s",
-        context.shape[0],
-        started.elapsed().as_secs_f64()
-    );
-    Ok(context)
+    let offer = offered_checkpoint(checkpoints, &request.checkpoint)?;
+    let key = crate::resident::ContextKey::text(offer.local, request.ids.clone());
+    models.encode_text(&offer.path, &key)
 }
 
 /// Decodes a run's audio latent. The latent and the waveform are a megabyte or so, so they go
 /// down the socket rather than over the wire.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn decode_audio(
-    checkpoints: &[(Checkpoint, PathBuf)],
+    checkpoints: &[Offer],
     body: &[u8],
     models: &mut Models,
 ) -> Result<Tensor, Box<dyn Error>> {
     let (request, descriptor_bytes) = DecodeAudio::decode(body)?;
-    let (checkpoint, path) = offered_checkpoint(checkpoints, &request.checkpoint)?;
+    let offer = offered_checkpoint(checkpoints, &request.checkpoint)?;
     let latent = latent_of(&request.shape, &body[descriptor_bytes..])?;
-    let decoder = models.audio_decoder(path, checkpoint.digest)?;
+    let decoder = models.audio_decoder(&offer.path, offer.local)?;
     Ok(decoder.decode(&latent)?)
 }
 
@@ -1980,11 +1985,11 @@ fn decode_audio(
 /// keeps.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn decode_request<'a>(
-    checkpoints: &'a [(Checkpoint, PathBuf)],
+    checkpoints: &'a [Offer],
     body: &[u8],
 ) -> Result<(DecodeVideo, Tensor, &'a Path, VideoDecoderKey), Box<dyn Error>> {
     let (request, descriptor_bytes) = DecodeVideo::decode(body)?;
-    let (checkpoint, path) = offered_checkpoint(checkpoints, &request.checkpoint)?;
+    let offer = offered_checkpoint(checkpoints, &request.checkpoint)?;
     // A leader with no decoder of its own has no basis for these, and says so by asking for
     // nothing. The machine that will run the decode is the one that knows what its tiles want.
     let tile_size = match request.tile_size {
@@ -1999,15 +2004,15 @@ fn decode_request<'a>(
     Ok((
         request,
         latent,
-        path.as_path(),
-        (checkpoint.digest, tile_size, tile_overlap),
+        offer.path.as_path(),
+        (offer.local, tile_size, tile_overlap),
     ))
 }
 
 /// One chunk's canvas, for a machine that blends the chunks itself.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn decode_video(
-    checkpoints: &[(Checkpoint, PathBuf)],
+    checkpoints: &[Offer],
     body: &[u8],
     models: &mut Models,
 ) -> Result<(u32, Vec<u8>), Box<dyn Error>> {
@@ -2022,7 +2027,7 @@ fn decode_video(
 /// `decode_video`'s canvas left on this session's card for the leader in this process.
 #[cfg(feature = "cuda")]
 fn decode_video_on_device(
-    checkpoints: &[(Checkpoint, PathBuf)],
+    checkpoints: &[Offer],
     body: &[u8],
     models: &mut Models,
 ) -> Result<(u32, mmh3_cuda::DeviceBuffer), Box<dyn Error>> {
@@ -2038,7 +2043,7 @@ fn decode_video_on_device(
 /// blend asks for this instead of the chunks: the blending happens where the chunks already are.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn decode_whole(
-    checkpoints: &[(Checkpoint, PathBuf)],
+    checkpoints: &[Offer],
     body: &[u8],
     models: &mut Models,
 ) -> Result<(worker::Frames, Vec<u8>), Box<dyn Error>> {
@@ -3563,7 +3568,7 @@ fn session_conditions_of(
 
 /// How the attention of a shared step runs, which only one backend offers a choice about.
 #[cfg(feature = "cuda")]
-fn set_attention_precision(dit: &mut Dit, precision: u8) -> Result<(), Box<dyn Error>> {
+fn set_session_precision(dit: &mut Dit, precision: u8) -> Result<(), Box<dyn Error>> {
     dit.set_attention_precision(if precision == 1 {
         mmh3_cuda::attention::AttentionPrecision::Int8Fp8
     } else {
@@ -3573,10 +3578,13 @@ fn set_attention_precision(dit: &mut Dit, precision: u8) -> Result<(), Box<dyn E
 }
 
 #[cfg(feature = "metal")]
-fn set_attention_precision(_dit: &mut Dit, precision: u8) -> Result<(), Box<dyn Error>> {
+fn set_session_precision(dit: &mut Dit, precision: u8) -> Result<(), Box<dyn Error>> {
     if precision == 1 {
         return Err("this build attends in BF16 only".into());
     }
+    // A local request can leave this DiT set to its own precisions in the shared table.
+    dit.set_linear_precision(crate::metal::default_linear_precision())?;
+    dit.set_attention_precision(crate::metal::default_attention_precision())?;
     Ok(())
 }
 
@@ -3694,14 +3702,7 @@ fn dit_key(open: &OpenSession) -> DitKey {
 fn read_dit(kept: &mut Models, path: &Path) -> Result<Dit, Box<dyn Error>> {
     let file = SafeTensors::open(path)?;
     kept.take_dit();
-    #[allow(unused_mut)]
-    let mut dit = kept.read_fitting(|| Dit::load(&file, ""), || Dit::load_fitting(&file, ""))?;
-    #[cfg(feature = "metal")]
-    {
-        dit.set_linear_precision(crate::metal::default_linear_precision())?;
-        dit.set_attention_precision(crate::metal::default_attention_precision())?;
-    }
-    Ok(dit)
+    kept.read_fitting(|| Dit::load(&file, ""), || Dit::load_fitting(&file, ""))
 }
 
 /// Reads the DiT a run is about to share, so that it is here when the session opens rather than
@@ -3788,7 +3789,7 @@ fn session_dit<'a>(
             (dit, 0)
         }
     };
-    set_attention_precision(&mut dit, open.precision)?;
+    set_session_precision(&mut dit, open.precision)?;
     // The leader's LoRAs and patches, in the order it added them, since they do not commute.
     for adapter in &open.adapters[applied..] {
         let path =
@@ -4390,6 +4391,61 @@ pub fn describe_timing(
 mod tests {
     use super::{SPEED_HEADER, kept_speed, with_speed};
     use mmh3_core::worker::Speed;
+
+    #[test]
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    fn a_prompt_hit_uses_the_offered_encoder_and_exact_tokens_before_loading() {
+        use super::{Checkpoint, EncodeText, Models, Tensor, encode_text};
+        use crate::resident::ContextKey;
+
+        let checkpoint = Checkpoint {
+            role: super::TEXT_ENCODER_ROLE.into(),
+            digest: 23,
+        };
+        let mut request = EncodeText {
+            checkpoint: Checkpoint {
+                digest: 0,
+                ..checkpoint.clone()
+            },
+            ids: vec![9, 17],
+        };
+        let mut models = Models::new(0);
+        let key = ContextKey::text(99, request.ids.clone());
+        let context = Tensor::new(vec![2, 1], vec![0.25, -0.5]);
+        models.keep_context(key.clone(), context.clone(), Vec::new());
+        let mut offered = [super::Offer {
+            checkpoint,
+            path: std::path::PathBuf::new(),
+            local: key.encoder,
+        }];
+        assert_eq!(
+            encode_text(&offered, &request, &mut models).unwrap(),
+            context
+        );
+        request.ids.reverse();
+        assert!(encode_text(&offered, &request, &mut models).is_err());
+        request.ids.reverse();
+        request.checkpoint.digest = offered[0].checkpoint.digest;
+        offered[0].checkpoint.digest += 1;
+        assert!(encode_text(&offered, &request, &mut models).is_err());
+        offered[0].checkpoint.digest -= 1;
+        offered[0].local += 1;
+        assert!(encode_text(&offered, &request, &mut models).is_err());
+        offered[0].local -= 1;
+        assert_eq!(
+            encode_text(&offered, &request, &mut models).unwrap(),
+            context
+        );
+        models.keep_context(
+            ContextKey {
+                references: vec![crate::resident::ContextPicture::Video(42)],
+                ..key
+            },
+            context,
+            Vec::new(),
+        );
+        assert!(encode_text(&offered, &request, &mut models).is_err());
+    }
 
     fn speed(gemm_tops: f32) -> Speed {
         Speed {

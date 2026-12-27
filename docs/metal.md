@@ -25,10 +25,10 @@ only push the rest of the system's memory into swap. It also leaves its embeddin
 disk and reads the rows of the prompt from there. A 24 GB Mac generates the clip of
 `make generate` this way within 18 GB.
 
-A worker is the exception: it keeps what it has read for the runs that follow, so a Mac serving one
-holds several models at once and lets go of the one it used least when the device has no memory
-left. `--vram-budget GB` holds it to less than the device would give, and `--idle-unload SECONDS`
-gives the memory back when nothing is asking.
+A worker or [server](server.md) can keep several models for subsequent runs. It lets go of
+the model used least recently when the device needs more memory. `--vram-budget GB` holds it to
+less than the device would give, and `--idle-unload SECONDS` gives the memory back when nothing
+is asking.
 
 MP4 output needs nothing further, since VideoToolbox is part of the system. ffmpeg is optional and
 only for the explicit `--ffmpeg` path. A machine that only hands work out to others needs none of
@@ -110,6 +110,61 @@ images with [MiniMax H3 Image](image.md) run with `mmh3 image`, whose edits need
 the same encoder. INT8/FP8 attention, NVFP4 and LoRA merge mode are not yet supported.
 The Metal CLI supports `generate`, `image`, `latent`, `device` and checkpoint inspection. The
 `bench` and `check` are not yet available. See [Usage](usage.md) for general command options.
+
+## Multiple seeds
+
+Generate several candidates for one text prompt with a single model load. Give each output
+its own filename by including `{seed}` in the last component of `--out`.
+
+```sh
+target/release/mmh3 image --models models --prompt 'A red boat on the river.' \
+  --width 2048 --height 2048 --seeds 1,2,3 --batch-size 2 --out 'boat-{seed}.png'
+
+target/release/mmh3 generate --models models --prompt 'A boat drifts past a jetty.' \
+  --width 640 --height 384 --frames 73 --steps 2 --schedule pih3 \
+  --dwd minimax_h3_pih3_2step_dwd.safetensors --seeds 1,2 --out 'boat-{seed}.mp4'
+```
+
+`--batch-size` defaults to 2. Each seed has its own random stream, including the fresh
+noise after a draft. The group shares one refined prompt. Dense steps with packed INT8
+weights stack rows for the linear layers and attend within each seed. Sparse routing and
+MPS products run separately because changing matrix sizes can change how MPS rounds a sum.
+A final group may be smaller. The model can also reduce a group to fit the estimated
+working memory for the full canvas. Other applications can still cause paging. Use
+`--batch-size 1` to process one seed at a time while still reusing the prompt and weights.
+
+This mode takes distinct unsigned seeds, a text prompt or a saved context, and a local
+device. Leave out `--seed`, references, first and last frames, workers and `--save-latent`.
+The server accepts one seed per request.
+
+### Comparing runs
+
+With two release binaries, the same models, uv and ffmpeg, use a new directory for each run.
+
+```sh
+uv run tools/benchmark_seeds.py image ./baseline ./candidate target/seeds-image --single
+uv run tools/benchmark_seeds.py video ./baseline ./candidate target/seeds-video --single
+```
+
+Size 0 runs the baseline in one process per seed. With `--single`, size -1 runs the
+candidate in the same way. Positive sizes use `--seeds`. Each trial reverses the previous
+order. The times include startup through writing the last file. Read them as the total for
+the group. The script checks decoded RGB or raw YUV and PCM per seed. Use `--native-mp4`
+for VideoToolbox timing. Its choice of keyframes can change decoded hashes between identical
+runs. The default video check avoids that variation by storing the raw streams in NUT files.
+
+`results.jsonl` records the time, stream hashes and host load for each arm. Other CPU load
+is the share of total CPU time used outside the measured command and its children.
+`rounds.jsonl` records excluded trials. By default the script excludes a whole trial when
+another mmh3 process is seen, swap traffic exceeds 64 MiB in one invocation, other CPU
+load varies by over 10 percentage points or other GPU client time exceeds 10% of the
+elapsed time. It reports matched rounds above 50% other CPU load separately.
+
+On Apple GPUs where `ioreg` exposes per-client counters, the script samples them once a
+second and at the end of the run. The sum of other clients’ GPU time can include concurrent
+work and miss clients that exit between samples. A null value means counters were unavailable.
+With `--idle-wait SECONDS` the script also waits before each invocation for no other mmh3
+process and a sample within `--max-other-cpu` and `--max-other-gpu`. This wait is untimed.
 
 ## Sparse attention
 

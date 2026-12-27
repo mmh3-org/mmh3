@@ -230,6 +230,12 @@ impl SafeTensors {
         &self.metadata
     }
 
+    /// Identifies the local file version at open time, including writes and atomic
+    /// replacement. The protocol digest samples weights and can miss scalar changes.
+    pub fn local_identity(&self) -> u64 {
+        self.file.identity()
+    }
+
     pub fn file_size(&self) -> usize {
         self.file.as_bytes().len()
     }

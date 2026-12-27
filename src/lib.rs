@@ -18,6 +18,8 @@ pub mod metal;
 pub mod models;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 pub mod resident;
+#[cfg(feature = "metal")]
+mod seeds;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod video;
