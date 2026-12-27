@@ -165,6 +165,28 @@ class Bench(unittest.TestCase):
             self.assertTrue(all(r["equal"] for r in results))
             self.assertEqual({r["seconds"] for r in results}, {4})
 
+    def test_hashes_ignores_streamhash_v2_headers(self):
+        v1_video = "0,v,SHA256=aaaa\n1,a,SHA256=bbbb\n"
+        v2_video = (
+            "#format: stream checksums\n"
+            "#version: 2\n"
+            "#hash: SHA256\n"
+            "#stream#, size, hash\n"
+            "0,    1024, aaaa\n"
+            "1,     512, bbbb\n"
+        )
+        v2_image = "#format: stream checksums\n#version: 2\n0, 4096, cccc\n"
+        with patch.object(b.subprocess, "check_output", return_value=v1_video):
+            self.assertEqual(
+                b.hashes(Path("clip.nut")), ["0,v,SHA256=aaaa", "1,a,SHA256=bbbb"]
+            )
+        with patch.object(b.subprocess, "check_output", return_value=v2_video):
+            self.assertEqual(
+                b.hashes(Path("clip.nut")), ["0,    1024, aaaa", "1,     512, bbbb"]
+            )
+        with patch.object(b.subprocess, "check_output", return_value=v2_image):
+            self.assertEqual(b.hashes(Path("frame.png")), ["0, 4096, cccc"])
+
     def test_run_child(self):
         with tempfile.TemporaryDirectory() as tmp:
             success = b.run(Path(tmp), [sys.executable, "-c", 'print("ok")'], "passed")

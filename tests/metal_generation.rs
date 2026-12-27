@@ -190,8 +190,14 @@ fn packed_and_tail_seeds_match_independent_drafts_with_fresh_noise() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let hashes = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(hashes.lines().count(), 2);
+        // FFmpeg 9.1's streamhash format v2 prefixes comment headers with '#'.
+        let hashes: Vec<_> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(hashes.len(), 2, "{hashes:?}");
         hashes
     };
 

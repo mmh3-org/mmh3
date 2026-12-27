@@ -31,29 +31,33 @@ def hashes(path: Path) -> list[str]:
         if path.suffix == ".png"
         else ["-map", "0:v:0", "-map", "0:a:0", "-c:a", "pcm_f32le"]
     )
-    result = subprocess.check_output(
-        [
-            "ffmpeg",
-            "-nostdin",
-            "-v",
-            "error",
-            "-threads",
-            "1",
-            "-i",
-            path,
-            *streams,
-            "-c:v",
-            "rawvideo",
-            "-threads",
-            "1",
-            "-f",
-            "streamhash",
-            "-hash",
-            "sha256",
-            "-",
-        ],
-        text=True,
-    ).splitlines()
+    result = [
+        line
+        for line in subprocess.check_output(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-threads",
+                "1",
+                "-i",
+                path,
+                *streams,
+                "-c:v",
+                "rawvideo",
+                "-threads",
+                "1",
+                "-f",
+                "streamhash",
+                "-hash",
+                "sha256",
+                "-",
+            ],
+            text=True,
+        ).splitlines()
+        if line and not line.startswith("#")
+    ]
     if len(result) != (1 if path.suffix == ".png" else 2):
         raise ValueError(f"missing output stream in {path}")
     return result
