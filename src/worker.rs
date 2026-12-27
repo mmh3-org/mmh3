@@ -2622,9 +2622,11 @@ impl<'a> Exchanger<'a> {
             #[cfg(feature = "cuda")]
             links: HashMap::new(),
             regions: HashMap::new(),
-            // A rank the leader reaches is a rank its peers may have to dial, so every one of
-            // them waits on a port of its own for the length of the session.
-            listener: TcpListener::bind("0.0.0.0:0").ok(),
+            listener: if ranks > 1 {
+                TcpListener::bind("0.0.0.0:0").ok()
+            } else {
+                None
+            },
             listens: Vec::new(),
             token: token.to_owned(),
             pending: HashMap::new(),
@@ -2771,7 +2773,12 @@ impl<'a> Exchanger<'a> {
         #[cfg(feature = "cuda")]
         let device = rdma_device().filter(|_| self.local.peers.len() + 1 < self.ranks);
         let mut table = Vec::new();
-        for (region, bytes) in shard::regions(shard, tokens, hidden, gated) {
+        let regions = if cfg!(feature = "metal") && self.ranks == 1 {
+            Vec::new()
+        } else {
+            shard::regions(shard, tokens, hidden, gated)
+        };
+        for (region, bytes) in regions {
             // A region a block computes in gets a device buffer beside it, and the two are kept in
             // step by `publish` on the way out and by the copy that follows a read on the way in.
             #[cfg(feature = "cuda")]
@@ -3686,6 +3693,27 @@ pub fn share_a_step(
     shard: &Shard,
     exchange: &mut dyn shard::Exchange<Memory = BlockMemory>,
     elapsed: impl Fn() -> Duration,
+    room: &mut dyn FnMut() -> bool,
+) -> Result<(shard::VelocityRows, String), Box<dyn Error>> {
+    share_prepared_step(
+        &dit.prepare_text(&inputs.context)?,
+        inputs,
+        sparse,
+        shard,
+        exchange,
+        elapsed,
+        room,
+    )
+}
+
+#[cfg(feature = "metal")]
+fn share_prepared_step(
+    dit: &mmh3_metal::dit::PreparedText<'_>,
+    inputs: &DitInputs,
+    sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
+    shard: &Shard,
+    exchange: &mut dyn shard::Exchange<Memory = BlockMemory>,
+    elapsed: impl Fn() -> Duration,
     // A Metal share that runs out of memory is not run again, so it has no room to ask for.
     _room: &mut dyn FnMut() -> bool,
 ) -> Result<(shard::VelocityRows, String), Box<dyn Error>> {
@@ -3889,7 +3917,9 @@ fn serve_shard(
     };
     let tokens = PackedLayout::for_inputs(&inputs).len();
     let sparse = sparse_attention(&open.sparse);
-    accept_sparse_attention(dit, sparse.as_ref())?;
+    if open.ranks > 1 {
+        accept_sparse_attention(dit, sparse.as_ref())?;
+    }
     // The cuts the leader worked out, since it is the only rank that knows what every machine can
     // do. An empty table is an even share, which is what a leader that measured nothing sends.
     let shard = if open.shard.is_empty() {
@@ -3922,6 +3952,9 @@ fn serve_shard(
         shard
     };
     let gated = dit.has_vsa_gates();
+    // Once the worker sends SessionReady the leader depends on it for every step.
+    #[cfg(feature = "metal")]
+    let prepared = dit.prepare_text(&inputs.context)?;
     // A rank's only socket when a session opens is the one the leader opened. The leader is not a
     // rank, so it is a channel of its own here, and the sockets to the other ranks come out of the
     // rendezvous it relays.
@@ -3953,6 +3986,10 @@ fn serve_shard(
         shard.own_heads()
     );
 
+    #[cfg(feature = "metal")]
+    let dit = &prepared;
+    #[cfg(feature = "metal")]
+    use share_prepared_step as share_a_step;
     loop {
         let (header, body) = exchanger.receive_leader()?;
         match header.kind {

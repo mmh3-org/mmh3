@@ -125,6 +125,24 @@ impl PreparedText<'_> {
             .forward_steps(batch, &[], sparse, &self.text, None, dwd)
     }
 
+    /// Return the rank's packed projections for the leader to assemble.
+    pub fn forward_shard(
+        &self,
+        inputs: &DitInputs,
+        sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
+        context: &mut ShardContext,
+    ) -> Result<VelocityRows> {
+        self.check_context(inputs)?;
+        let (out, _) =
+            self.model
+                .forward_inner(inputs, &[], sparse, &self.text, Some(context), false)?;
+        Ok(VelocityRows {
+            rows: context.shard.own_tokens(),
+            video: out.video,
+            audio: out.audio,
+        })
+    }
+
     fn check_context(&self, inputs: &DitInputs) -> Result<()> {
         if inputs.context != *self.source {
             return Err(Error::new(
@@ -851,15 +869,8 @@ impl MetalDit {
         sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
         context: &mut ShardContext,
     ) -> Result<VelocityRows> {
-        let prepared = self.prepare_text(&inputs.context)?;
-        let rows = context.shard.own_tokens();
-        let (out, _) =
-            self.forward_inner(inputs, &[], sparse, &prepared.text, Some(context), false)?;
-        Ok(VelocityRows {
-            rows,
-            video: out.video,
-            audio: out.audio,
-        })
+        self.prepare_text(&inputs.context)?
+            .forward_shard(inputs, sparse, context)
     }
 
     /// Puts the parts of a shared-out step back together, which only the rank that answers to the
@@ -908,7 +919,7 @@ impl MetalDit {
         capture: &[usize],
         sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
         text: &Array,
-        mut shard: Option<&mut ShardContext>,
+        shard: Option<&mut ShardContext>,
         dwd: bool,
     ) -> Result<Vec<(DitOutput, Option<DwdFeatures>)>> {
         let inputs = &batch[0];
@@ -967,6 +978,24 @@ impl MetalDit {
                 .map(|item| self.forward_inner(item, capture, sparse, text, None, dwd))
                 .collect();
         }
+        // A sole worker still owes the leader packed rows. It has no peers, so
+        // sending activations through the exchange would only change rounding.
+        let return_rows = shard.is_some();
+        let mut shard = match shard {
+            Some(ctx) if ctx.shard.ranks() == 1 => {
+                if ctx.shard.rank != 0
+                    || ctx.shard.tokens[0] != (0..layout.len())
+                    || ctx.shard.heads.len() != 1
+                    || ctx.shard.heads[0] != (0..c.heads)
+                {
+                    return Err(Error::new(
+                        "a single rank must cover every token and head".into(),
+                    ));
+                }
+                None
+            }
+            other => other,
+        };
         if method.is_some() && shard.is_some() {
             return Err(Error::new(
                 "a share of a step on Metal attends densely".into(),
@@ -975,7 +1004,7 @@ impl MetalDit {
         // VSA runs the blocks on the sequence with the video in cube order.
         let plan =
             matches!(method, Some(SparseMethod::Vsa { .. })).then(|| VsaPlan::for_layout(&layout));
-        if dwd && (plan.is_some() || shard.is_some()) {
+        if dwd && (plan.is_some() || return_rows) {
             return Err(Error::new(
                 "DWD requires local video rows in canvas order".into(),
             ));
@@ -1324,10 +1353,10 @@ impl MetalDit {
                         }
                     }
                 }
-                if let Some(plan) = &plan {
-                    video = plan.restore_video(&video, c.video_patch_features());
-                }
-                if shard.is_none() {
+                if !return_rows {
+                    if let Some(plan) = &plan {
+                        video = plan.restore_video(&video, c.video_patch_features());
+                    }
                     video = unpatchify_video(&video, &inputs.video.shape)
                         .into_iter()
                         .map(|v| -v)
@@ -1342,7 +1371,7 @@ impl MetalDit {
             // negated projection, but `assemble_velocity` negates what the parts carry once it has
             // gathered them. Negating here as well would send this rank's rows the wrong way, and a
             // rank driven away from the data looks like a rank that never moved.
-            let audio = if shard.is_some() {
+            let audio = if return_rows {
                 audio
             } else {
                 unpack_audio(&audio, &inputs.audio.shape)
@@ -1799,25 +1828,20 @@ mod tests {
         );
     }
 
-    /// A whole step through the sharded path, one rank sharing with nobody, against the same step
-    /// through the ordinary one. This is every block rather than one, so it is where a mistake in
-    /// the rows a rank carries or in the tables sliced to them would show, which attending a
-    /// single block cannot see.
-    ///
-    /// NOTE: no adapter here, and that is not laziness. Without one the two paths are the same
-    /// arithmetic on the same bytes and this is an equality, which is the strongest thing it could
-    /// be. With one they differ by the INT8 the exchange carries a block's input in, and
-    /// `sensitivity_makes_a_whole_step_useless_as_a_comparison` beside this shows that a
-    /// difference that small does not stay small. A threshold here would measure the model and not
-    /// the code. What the adapted path is worth is asserted where it can be, one layer at a time.
+    /// An adapted checkpoint exposes any extra quantisation between a local
+    /// step and a step sent to a single worker.
     #[test]
     #[ignore = "loads a 20 GB checkpoint; run with --ignored when the models are present"]
     fn one_rank_runs_a_whole_step_as_a_whole_one_does() {
-        let Some(mut dit) = checkpoint(false) else {
+        for with_lora in [false, true] {
+            check_single_rank(with_lora);
+        }
+    }
+
+    fn check_single_rank(with_lora: bool) {
+        let Some(mut dit) = checkpoint(with_lora) else {
             return;
         };
-        // The exchange carries a block's input as INT8. A step that is not shared runs its
-        // activations at whatever road it is on, so only the INT8 road is the same arithmetic.
         dit.set_linear_precision(crate::LinearPrecision::Int8)
             .unwrap();
 

@@ -265,12 +265,13 @@ mixed run is a different video rather than a noisier one, and is reproducible on
 
 ## Limits
 
-- A Metal rank refuses an attention precision other than its own, a merged LoRA patch, and sparse
-  attention: it takes a share of a step that attends densely, though a whole step on a Mac runs
-  Sol-Attn and VSA. All three are answered when the session opens and each says which, so the
-  leader keeps the run and shares nothing: it costs a machine rather than a run.
-- A DiT carrying VSA gates, which is any run with the FastH3 patch, attends with VSA unless
-  `--attention` names another, so it is shared with a Metal rank only with `--attention dense`.
+- A single Metal worker runs the same projections and attention as a local step. It keeps the
+  refined prompt for the session and returns packed rows to the leader. This works with dense
+  attention, Sol-Attn and VSA. With several ranks, a Metal worker requires dense attention and
+  INT8 attention projections for the exchange. Use `--attention dense` when splitting FastH3
+  across Metal workers.
+- Metal workers refuse merged LoRA patches and attention precisions they cannot run. The leader
+  can still run the steps locally if its own backend supports the requested options.
 - A Metal build refuses a merged LoRA and an attention precision other than its own only when it
   will run the steps itself. Handing every step out, it can ask for any of them.
 - A share is cut once when the session opens and does not move between steps.

@@ -125,6 +125,62 @@ fn matches_comfyui_golden_forward() {
 }
 
 #[test]
+fn one_worker_returns_the_same_video_and_audio_as_local_steps() {
+    use mmh3_core::dit::layout::PackedLayout;
+    use mmh3_core::dit::sparse::SparseAttention;
+    use mmh3_core::shard::Shard;
+    use mmh3_metal::shard::{ShardContext, WholeExchange};
+
+    let file = SafeTensors::open(Path::new(FIXTURE)).unwrap();
+    let dit = MetalDit::load(&file, "weight.").unwrap();
+    let mut video = unbatched(tensor(&file, "input.video"));
+    // More than four columns of patches put neighbouring rows in different VSA cubes.
+    video.shape[3] *= 2;
+    video.data.extend_from_within(..);
+    let inputs = DitInputs {
+        video,
+        audio: unbatched(tensor(&file, "input.audio")),
+        context: unbatched(tensor(&file, "input.context")),
+        context_modalities: Vec::new(),
+        keyframes: Vec::new(),
+        references: Vec::new(),
+        sigma: 0.75,
+        shift_video: 12.0,
+        shift_audio: 3.0,
+    };
+    let layout = PackedLayout::for_inputs(&inputs);
+    let order = mmh3_core::dit::vsa::VsaPlan::for_layout(&layout).video_order;
+    assert!(order.iter().copied().ne(0..order.len()));
+    let tokens = layout.len();
+    let mut exchange = WholeExchange::new(dit.device());
+    let mut rank = ShardContext {
+        shard: Shard::even(0, 1, tokens, dit.config().heads, 1),
+        exchange: &mut exchange,
+        timing: Default::default(),
+    };
+    let sol = SparseAttention {
+        min_tokens: 0,
+        ..SparseAttention::default()
+    };
+    let vsa = SparseAttention::vsa(0.5);
+    let prepared = dit.prepare_text(&inputs.context).unwrap();
+    for sparse in [None, Some(&sol), Some(&vsa)] {
+        let local = dit.forward(&inputs, &[], sparse).unwrap();
+        let part = prepared.forward_shard(&inputs, sparse, &mut rank).unwrap();
+        assert_eq!(part.rows, 0..tokens);
+        let assembled = dit.assemble_velocity(&inputs, sparse, &[part]).unwrap();
+        assert_eq!(local.video, assembled.video);
+        assert_eq!(local.audio, assembled.audio);
+        assert!(rank.timing.gather.is_zero() && rank.timing.attend.is_zero());
+    }
+    rank.shard.tokens[0].start = 1;
+    assert!(dit.forward_shard(&inputs, None, &mut rank).is_err());
+    rank.shard.tokens[0].start = 0;
+    rank.shard.heads[0].end -= 1;
+    assert!(dit.forward_shard(&inputs, None, &mut rank).is_err());
+}
+
+#[test]
 fn a_group_of_clips_reuses_text_and_keeps_each_seed_independent() {
     let file = SafeTensors::open(Path::new(FIXTURE)).unwrap();
     let dit = MetalDit::load(&file, "weight.").unwrap();
