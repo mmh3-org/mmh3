@@ -1,6 +1,6 @@
 //! Audio files, decoded with Symphonia and resampled to the audio VAE's sample rate.
 
-use mmh3_core::audio::SAMPLE_RATE;
+use mmh3_core::audio::{SAMPLE_RATE, resampling_chunk};
 use mmh3_core::tensor::Tensor;
 use rubato::{FftFixedInOut, Resampler};
 use std::error::Error;
@@ -16,8 +16,6 @@ use symphonia::core::meta::MetadataOptions;
 
 /// Channels of a waveform the audio VAE encodes, which are its latent's stereo axis.
 const CHANNELS: usize = 2;
-/// Output frames of one resampler chunk.
-const RESAMPLER_CHUNK: usize = 1024;
 
 /// One channel per plane, as the file holds them.
 struct Decoded {
@@ -68,16 +66,12 @@ fn decode(path: &Path) -> Result<Option<Decoded>, Box<dyn Error>> {
     let Some(track) = format.default_track(TrackType::Audio) else {
         return Ok(None);
     };
-    // Symphonia reports the whole media, so the edit list of an MP4, which hides the priming a
-    // codec needs, is read separately.
+    // Symphonia reports the whole media, so the edit list or the iTunes tag of an MP4, which hides
+    // the priming a codec needs, is read separately.
     let (mut delay, mut length) = (
         track.delay.unwrap_or(0) as usize,
         track.num_frames.map(|frames| frames as usize),
     );
-    if let Ok(Some((skip, samples))) = mmh3_input::mp4::audio_trim(path) {
-        delay = delay.max(skip as usize);
-        length = Some(samples as usize);
-    }
     let track_id = track.id;
     let parameters = track
         .codec_params
@@ -137,6 +131,11 @@ fn decode(path: &Path) -> Result<Option<Decoded>, Box<dyn Error>> {
     if rate == 0 || planes.iter().all(|channel| channel.is_empty()) {
         return Err(format!("{}: the audio track has no samples", path.display()).into());
     }
+    if let Ok(Some((skip, samples))) = mmh3_input::mp4::audio_trim_for(path, track_id, rate as u32)
+    {
+        delay = delay.max(usize::try_from(skip)?);
+        length = Some(usize::try_from(samples)?);
+    }
     for channel in &mut planes {
         channel.drain(..delay.min(channel.len()));
         if let Some(length) = length {
@@ -157,10 +156,19 @@ fn stereo(mut planes: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
     planes
 }
 
+/// A resampler to the VAE's rate whose delay is a whole number of output samples.
+fn resampler(rate: usize) -> Result<FftFixedInOut<f32>, Box<dyn Error>> {
+    let chunk = resampling_chunk(rate, SAMPLE_RATE)?;
+    Ok(FftFixedInOut::new(rate, SAMPLE_RATE, chunk, CHANNELS)?)
+}
+
 /// Resamples to the VAE's rate with the FFT resampler, whose delay is removed from the output.
 fn resample(planes: Vec<Vec<f32>>, rate: usize) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
     if rate == SAMPLE_RATE {
         return Ok(planes);
+    }
+    if rate == 0 {
+        return Err("audio sample rate must be positive".into());
     }
     let source = planes[0].len();
     let target = usize::try_from(source as u128 * SAMPLE_RATE as u128 / rate as u128)?;
@@ -170,7 +178,7 @@ fn resample(planes: Vec<Vec<f32>>, rate: usize) -> Result<Vec<Vec<f32>>, Box<dyn
         )
         .into());
     }
-    let mut resampler = FftFixedInOut::<f32>::new(rate, SAMPLE_RATE, RESAMPLER_CHUNK, CHANNELS)?;
+    let mut resampler = resampler(rate)?;
     let delay = resampler.output_delay();
     let mut output = vec![Vec::new(); CHANNELS];
     let mut offset = 0;
@@ -262,6 +270,48 @@ mod tests {
                     "channel {channel} sample {sample}: {read} against {expected}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rejects_short_or_unbounded_inputs_before_creating_fft_plans() {
+        for rate in [0, 48_000, 1_000_000_001] {
+            assert!(resample(vec![vec![0.0]; CHANNELS], rate).is_err());
+        }
+    }
+
+    #[test]
+    fn resamples_every_common_rate_in_phase() {
+        const FREQUENCY: f64 = 1_000.0;
+        for rate in [
+            8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 44_100, 48_000, 64_000, 88_200, 96_000,
+            176_400, 192_000,
+        ] {
+            let resampler = resampler(rate).unwrap();
+            let (input, output) = (
+                resampler.input_frames_next(),
+                resampler.output_frames_next(),
+            );
+            assert_eq!((input % 2, output % 2), (0, 0), "{rate} Hz");
+            assert_eq!(input * SAMPLE_RATE, output * rate, "{rate} Hz");
+
+            let step = std::f64::consts::TAU * FREQUENCY / rate as f64;
+            let tone: Vec<f32> = (0..rate * 2 / 5)
+                .map(|sample| (step * sample as f64).sin() as f32)
+                .collect();
+            let read = resample(vec![tone.clone(), tone], rate).unwrap();
+            assert_eq!(read[0].len(), SAMPLE_RATE * 2 / 5, "{rate} Hz");
+            // Correlating whole periods away from the edges with the tone and its quadrature
+            // gives how far the output leads.
+            let step = std::f64::consts::TAU * FREQUENCY / SAMPLE_RATE as f64;
+            let (mut sine, mut cosine) = (0.0, 0.0);
+            for (sample, &value) in read[0].iter().enumerate().take(9_600).skip(3_200) {
+                let value = f64::from(value);
+                sine += value * (step * sample as f64).sin();
+                cosine += value * (step * sample as f64).cos();
+            }
+            let lead = cosine.atan2(sine) / step;
+            assert!(lead.abs() < 1e-3, "{rate} Hz leads by {lead} samples");
         }
     }
 }
