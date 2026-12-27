@@ -40,6 +40,9 @@ pub const AUDIO_VAE_ROLE: &str = "audio_vae.h3.fp32";
 /// Bodies larger than this are refused before they are read.
 const BODY_LIMIT: u64 = 4 << 30;
 
+#[cfg(any(feature = "cuda", feature = "metal"))]
+const HELLO_LIMIT: u64 = 1 << 20;
+
 /// Whether the runs this process leads compute consistently, which every worker it asks is told.
 static CONSISTENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1556,16 +1559,20 @@ fn session(
     // Where this session takes its models from. They outlive it, so a leader that comes back
     // finds what the one before it read still loaded. Each request borrows them into a binding of
     // its own and lets go of them before it answers, since answering is a write down a socket and
-    // the machine has other sessions that could be computing meanwhile. The table is device 0's
-    // until the handshake names the card this connection is for.
-    let mut table = crate::resident::Table::new(0);
+    // the machine has other sessions that could be computing meanwhile.
+    let mut bound = None;
     #[cfg(feature = "cuda")]
     let mut rdma: Option<Rdma> = None;
     #[cfg(feature = "cuda")]
     let mut staging: Option<Region> = None;
 
     loop {
-        let (header, body) = match worker::receive(&mut reader, BODY_LIMIT) {
+        let limit = if bound.is_some() {
+            BODY_LIMIT
+        } else {
+            HELLO_LIMIT
+        };
+        let (header, body) = match worker::receive(&mut reader, limit) {
             Ok(message) => message,
             // A leader that closed the connection is the normal end of a session.
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -1574,56 +1581,59 @@ fn session(
         let reply = |writer: &mut BufWriter<TcpStream>, kind, descriptor: &[u8], payload: &[u8]| {
             worker::send(writer, kind, header.request, descriptor, payload)
         };
-        match header.kind {
-            Kind::Hello => {
-                let hello = Hello::decode(&body)?;
-                if hello.token != token {
-                    let message = b"the token does not match";
-                    reply(&mut writer, Kind::Error, message, &[])?;
-                    return Err("a leader offered the wrong token".into());
-                }
-                // Said here as well as by the leader, so that an older leader, which would take
-                // this side's answer for one of its own and wait at the first exchange, is told.
-                if hello.protocol != worker::PROTOCOL {
-                    let message = describe_protocol(hello.protocol, &hello.leader);
-                    reply(&mut writer, Kind::Error, message.as_bytes(), &[])?;
-                    return Err(message.into());
-                }
-                // Everything this connection computes follows the leader, which is a thread of
-                // its own, so a leader that runs consistently gets the same rows from here as it
-                // would from itself.
-                #[cfg(feature = "cuda")]
-                mmh3_cuda::algorithms::set_consistent_on_this_thread(hello.consistent);
-                // Everything this connection computes from here on goes to the card of the slot it
-                // asked for.
-                let Some(slot) = slots.get(hello.device as usize) else {
-                    let message = format!(
-                        "this worker serves {} slots and has no slot {}",
-                        slots.len(),
-                        hello.device
-                    );
-                    reply(&mut writer, Kind::Error, message.as_bytes(), &[])?;
-                    return Err(message.into());
-                };
-                crate::resident::bind_device(slot.card)?;
-                table = crate::resident::Table::new(slot.card);
-                // A leader that offers a reliable connection gets this side's, and the bulk of
-                // every later reply goes that way instead of down the socket.
-                let offered = hello
-                    .rdma
-                    .as_ref()
-                    .filter(|_| !bare)
-                    .and_then(|_| open_rdma());
-                let welcome = Welcome {
-                    protocol: worker::PROTOCOL,
-                    backend: BACKEND,
-                    device: device_name(),
-                    memory_bytes: memory_bytes(),
-                    speed: slot.speed,
-                    devices: slots.len() as u32,
-                    card: slot.card as u32,
-                    process: process_id(),
-                    capabilities: CAPABILITY_ENCODE_TEXT
+        if header.kind == Kind::Hello {
+            if bound.is_some() {
+                reply(&mut writer, Kind::Error, b"already connected", &[])?;
+                return Err("second handshake on a worker connection".into());
+            }
+            let hello = Hello::decode(&body)?;
+            if hello.token != token {
+                let message = b"the token does not match";
+                reply(&mut writer, Kind::Error, message, &[])?;
+                return Err("a leader offered the wrong token".into());
+            }
+            // Said here as well as by the leader, so that an older leader, which would take
+            // this side's answer for one of its own and wait at the first exchange, is told.
+            if hello.protocol != worker::PROTOCOL {
+                let message = describe_protocol(hello.protocol, &hello.leader);
+                reply(&mut writer, Kind::Error, message.as_bytes(), &[])?;
+                return Err(message.into());
+            }
+            // Everything this connection computes follows the leader, which is a thread of
+            // its own, so a leader that runs consistently gets the same rows from here as it
+            // would from itself.
+            #[cfg(feature = "cuda")]
+            mmh3_cuda::algorithms::set_consistent_on_this_thread(hello.consistent);
+            // Everything this connection computes from here on goes to the card of the slot it
+            // asked for.
+            let Some(slot) = slots.get(hello.device as usize) else {
+                let message = format!(
+                    "this worker serves {} slots and has no slot {}",
+                    slots.len(),
+                    hello.device
+                );
+                reply(&mut writer, Kind::Error, message.as_bytes(), &[])?;
+                return Err(message.into());
+            };
+            crate::resident::bind_device(slot.card)?;
+            bound = Some(crate::resident::Table::new(slot.card));
+            // A leader that offers a reliable connection gets this side's, and the bulk of
+            // every later reply goes that way instead of down the socket.
+            let offered = hello
+                .rdma
+                .as_ref()
+                .filter(|_| !bare)
+                .and_then(|_| open_rdma());
+            let welcome = Welcome {
+                protocol: worker::PROTOCOL,
+                backend: BACKEND,
+                device: device_name(),
+                memory_bytes: memory_bytes(),
+                speed: slot.speed,
+                devices: slots.len() as u32,
+                card: slot.card as u32,
+                process: process_id(),
+                capabilities: CAPABILITY_ENCODE_TEXT
                         | CAPABILITY_DECODE_AUDIO
                         | CAPABILITY_DECODE_VIDEO
                         // A share of a step goes over the connection where the path has one and
@@ -1633,27 +1643,33 @@ fn session(
                         } else {
                             0
                         },
-                    transports: TRANSPORT_TCP
-                        | if offered.is_some() {
-                            worker::TRANSPORT_RDMA
-                        } else {
-                            0
-                        },
-                    checkpoints: checkpoints
-                        .iter()
-                        .map(|offer| offer.checkpoint.clone())
-                        .collect(),
-                    rdma: offered.as_ref().map(|(_, addresses)| addresses.clone()),
+                transports: TRANSPORT_TCP
+                    | if offered.is_some() {
+                        worker::TRANSPORT_RDMA
+                    } else {
+                        0
+                    },
+                checkpoints: checkpoints
+                    .iter()
+                    .map(|offer| offer.checkpoint.clone())
+                    .collect(),
+                rdma: offered.as_ref().map(|(_, addresses)| addresses.clone()),
+            };
+            reply(&mut writer, Kind::Welcome, &welcome.encode(), &[])?;
+            #[cfg(feature = "cuda")]
+            {
+                rdma = match (offered, hello.rdma) {
+                    (Some((connection, _)), Some(peer)) => join_rdma(connection, &peer),
+                    _ => None,
                 };
-                reply(&mut writer, Kind::Welcome, &welcome.encode(), &[])?;
-                #[cfg(feature = "cuda")]
-                {
-                    rdma = match (offered, hello.rdma) {
-                        (Some((connection, _)), Some(peer)) => join_rdma(connection, &peer),
-                        _ => None,
-                    };
-                }
             }
+            continue;
+        }
+        let Some(table) = bound.as_mut() else {
+            reply(&mut writer, Kind::Error, b"expected hello", &[])?;
+            return Err("missing worker handshake".into());
+        };
+        match header.kind {
             Kind::Ping => reply(&mut writer, Kind::Pong, &[], &[])?,
             // A measurement moves the same way a payload would: read out of this side's memory
             // when there is a reliable connection, echoed down the socket when there is not.
@@ -4391,6 +4407,24 @@ pub fn describe_timing(
 mod tests {
     use super::{SPEED_HEADER, kept_speed, with_speed};
     use mmh3_core::worker::Speed;
+
+    #[test]
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    fn a_session_requires_hello_before_dispatch() {
+        use mmh3_core::worker::{Kind, receive, send};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        send(&mut client, Kind::Ping, 8, &[], &[]).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(super::session(server, std::path::Path::new("."), &[], "", true, &[]).is_err());
+        let (header, reason) = receive(&mut client, super::HELLO_LIMIT).unwrap();
+        assert_eq!(header.request, 8);
+        assert_eq!(header.kind, Kind::Error);
+        assert_eq!(reason, b"expected hello");
+    }
 
     #[test]
     #[cfg(any(feature = "cuda", feature = "metal"))]
