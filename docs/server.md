@@ -95,18 +95,19 @@ curl -X POST http://localhost:8833/v1/images \
 The answer is a generation like any other, which waits its turn with the videos and is watched the
 same way, and its image is a PNG at `GET /v1/generations/{id}/image`.
 
-An image is generated on this machine's card, whatever `--worker` says, and keeps its text encoder,
-DiT and image VAE in the same tables as the worker of the server. The text encoder is the one
-MiniMax H3 reads, so an image after a video, or a video after an image, finds it loaded and reads
-only the other DiT and VAE. The server takes the DiT and the image VAE from the models directory,
-or from `--image-dit FILE` and `--image-vae FILE`, which are an image's `--dit` and `--vae`. A kept
-DiT runs INT8 linear layers, so a request does not give `linear-precision`.
+An image runs on this machine's card even when the server has workers. It keeps its text
+encoder, DiT and image VAE in the local model table. The server takes the DiT and image VAE
+from the models directory or from `--image-dit FILE` and `--image-vae FILE`.
 
-The server also keeps the text encoder's states of the last prompt it encoded for an image, so an
-image of the same prompt and references through the same encoder skips the encoder's load and
-the encode, which on an M5 Max is about 6 s at 87 tokens and more at longer prompts. The kept
-encoder and the vision tower that reads the references run at the default attention precision,
-whatever `attention-precision` a request gives its DiT, so the states are the same for any request.
+A device keeps one encoded prompt. Changing the seed, size or number of steps can reuse the
+states of the same text. The key includes the encoder, token IDs and encoder attention
+precision. Images and plain-text videos can share an entry when these match. For image
+edits, keyframes and picture references, the prompt also depends on the picture type,
+dimensions and pixels in input order. Video prompts with sound or clips skip this cache.
+
+The device also keeps the last set of picture distributions by VAE and fitted pixels.
+Changing the prompt can reuse these distributions. Each seed still samples its own noise
+and runs every generation step. Each cache holds one entry and `--idle-unload` clears both.
 
 On a DGX Spark, two 1024×1024 images against a server just started took 16.2 s and then 9.5 s.
 Two 4096×4096 images with the [faster settings](image.md#faster) took 34.0 s and then 26.1 s:
@@ -164,15 +165,17 @@ curl http://localhost:8833/v1/status
 not a machine holding nothing. `memory` is what the GPUs have between them, and `models` is what
 any of them holds.
 
-The models are held by a worker in the server's own process, which is the same worker `mmh3 worker`
-runs and holds its models the same way. A generation is a leader and reads no model itself, so
-without one there would be nothing to keep: the server lends its cards through that worker even when
-a run could have taken every step on one card by itself. The exception is the latent upscaler of
-[draft steps](draft-steps.md), which goes into the same tables on the card the generation computes
-on and stays there with the others. A server told to use machines of its own with `--worker` lends
-none of its cards unless `--local-worker` says so, as a run does. So `--vram-budget GB` and
-`--idle-unload SECONDS` mean here what they mean there. See [Distributed
-generation](distributed.md). `--consistent` given to the server holds for every generation it runs.
+For ordinary videos the server lends its cards through an in-process worker, even on
+one card. The [latent upscaler](draft-steps.md) uses the same device table. On Metal,
+pi-H3 DWD requests use the table directly and can keep their DiT with its adapters,
+audio VAE and pixel refiner across requests. An incompatible adapter list or a change of
+checkpoint replaces the DiT. The refiner depends on the patch and selected precisions.
+For Veda the server reads its predictor and DiT per request.
+
+With `--worker`, the server lends local cards only when given `--local-worker`. The
+[distributed generation](distributed.md) options `--vram-budget GB`, `--idle-unload SECONDS`
+and `--consistent` also apply to the server. The idle timer starts when the server finishes
+a job and waits for the next one. A running job can still release models to make room.
 
 On a DGX Spark, reading the models is what the first generation pays and the ones after it do not,
 whatever they generate. Three generations of the same request against a server just started:
