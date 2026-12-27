@@ -253,11 +253,11 @@ template <int D> struct HalfScores {
 };
 
 // HalfScores by INT8 products with INT32 accumulation, each score then taking its query's and
-// key's scales, which are `scale_stride` apart row by row.
+// key's scales. Grouped keys have fewer scales per row than queries.
 template <int D> struct Int8Scores {
     device const int8_t *queries, *keys;
     device const float *query_scales, *key_scales;
-    int q_stride, kv_stride, scale_stride;
+    int q_stride, kv_stride, query_heads, key_heads;
 
     template <bool CHECK>
     void score(thread fragment_float (&s)[2], int rows, int length, short2 at) const {
@@ -273,12 +273,12 @@ template <int D> struct Int8Scores {
         }
         _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
             const int r = at.y + i * 8;
-            const float query = !CHECK || r < rows ? query_scales[r * scale_stride] : 0.0f;
+            const float query = !CHECK || r < rows ? query_scales[r * query_heads] : 0.0f;
             _Pragma("clang loop unroll(full)") for (short f = 0; f < 2; ++f) {
                 _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
                     const int key = f * FRAGMENT + at.x + fragment_column(j);
                     const float scale =
-                        !CHECK || key < length ? query * key_scales[key * scale_stride] : 0.0f;
+                        !CHECK || key < length ? query * key_scales[key * key_heads] : 0.0f;
                     s[f][i * 4 + j] = float(products[f][i * 4 + j]) * scale;
                 }
             }
@@ -375,15 +375,19 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
     // read the same keys and values, which then stay in the cache. Taking the heads of one block
     // together instead is far slower.
     const int blocks = (rows + ATTENTION_QUERIES - 1) / ATTENTION_QUERIES;
-    if constexpr (!INT8) {
-        const uint groups_per_window = blocks * heads;
-        const uint window = g / groups_per_window;
-        q += size_t(window) * rows * heads * D;
-        o += size_t(window) * rows * heads * D;
-        k += size_t(window) * count * kv_heads * D;
-        v += size_t(window) * count * kv_heads * D;
-        g %= groups_per_window;
+    const uint groups_per_window = blocks * heads;
+    const uint window = g / groups_per_window;
+    const size_t query_offset = size_t(window) * rows * heads;
+    const size_t key_offset = size_t(window) * count * kv_heads;
+    q += query_offset * D;
+    o += query_offset * D;
+    k += key_offset * D;
+    v += key_offset * D;
+    if constexpr (INT8) {
+        q8 += query_offset * D;
+        k8 += key_offset * D;
     }
+    g %= groups_per_window;
     const int head = g / blocks, kv_head = head / (heads / kv_heads), block = g % blocks;
     const int first = block * ATTENTION_QUERIES + simd * FRAGMENT;
     // A group past the last query still takes every block, since the four take them together.
@@ -410,8 +414,10 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
         if constexpr (INT8)
             attend(Int8Scores<D>{
                 q8 + (first * heads + head) * D, k8 + (base * kv_heads + kv_head) * D,
-                scales + first * heads + head, scales + (rows + base) * kv_heads + kv_head,
-                q_stride, kv_stride, heads});
+                scales + query_offset + first * heads + head,
+                // All query scales precede all key scales, including those of later windows.
+                scales + size_t(p[6]) * heads + key_offset + base * kv_heads + kv_head, q_stride,
+                kv_stride, heads, kv_heads});
         else
             attend(HalfScores<D>{queries, keys, q_stride, kv_stride});
     }
@@ -502,9 +508,10 @@ void sparse_attention(device half *q, device half *k, device half *v, device flo
                                                 offset, seen, at);
             };
             if constexpr (INT8)
-                attend(Int8Scores<D>{
-                    q8 + (first * heads + head) * D, k8 + at_key, scales + first * heads + head,
-                    scales + (int(p[5]) + base + block) * heads + head, stride, stride, heads});
+                attend(Int8Scores<D>{q8 + (first * heads + head) * D, k8 + at_key,
+                                     scales + first * heads + head,
+                                     scales + (int(p[5]) + base + block) * heads + head, stride,
+                                     stride, heads, heads});
             else
                 attend(HalfScores<D>{queries, k + at_key, stride, stride});
         }

@@ -50,9 +50,9 @@ pub struct MetalDit {
     sample_sigmas: Vec<f32>,
 }
 
-/// The block-sparse attention of one block.
 #[derive(Clone, Copy)]
-enum BlockSparse<'a> {
+enum BlockAttention<'a> {
+    Windows(usize),
     Pass(&'a SparsePass),
     /// Veda, with the block's index.
     Veda(&'a VedaPass<'a>, usize),
@@ -92,6 +92,37 @@ impl PreparedText<'_> {
             self.model
                 .forward_inner(inputs, &[], sparse, &self.text, None, true)?;
         Ok((output, features.expect("a DWD step returns video features")))
+    }
+
+    /// Runs one sampling step for independent seeds of the same text, shape and schedule.
+    /// Dense packed projections use the combined rows. Sparse routing and MPS run per seed.
+    pub fn forward_batch(
+        &self,
+        batch: &[DitInputs],
+        sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
+        dwd: bool,
+    ) -> Result<Vec<(DitOutput, Option<DwdFeatures>)>> {
+        let first = batch
+            .first()
+            .ok_or_else(|| Error::new("empty DiT batch".into()))?;
+        for item in batch {
+            self.check_context(item)?;
+            if item.video.shape != first.video.shape
+                || item.audio.shape != first.audio.shape
+                || item.sigma != first.sigma
+                || item.shift_video != first.shift_video
+                || item.shift_audio != first.shift_audio
+                || item.context_modalities != first.context_modalities
+                || !item.keyframes.is_empty()
+                || !item.references.is_empty()
+            {
+                return Err(Error::new(
+                    "a DiT batch needs the same shape and schedule and no references".into(),
+                ));
+            }
+        }
+        self.model
+            .forward_steps(batch, &[], sparse, &self.text, None, dwd)
     }
 
     fn check_context(&self, inputs: &DitInputs) -> Result<()> {
@@ -326,6 +357,14 @@ impl MetalDit {
         tokens * (c.hidden * 32 + c.inner() * 30 + c.ffn * 16)
     }
 
+    /// Estimate how many copies of a layout fit together, allowing the model to stream.
+    pub fn batch_capacity(&self, layout: &PackedLayout) -> Result<usize> {
+        let c = &self.config;
+        let widest = (2 * c.ffn).max(3 * c.inner()).max(c.hidden);
+        let rows = (crate::free_bytes()? / self.work_bytes(1)).min(i32::MAX as usize / widest);
+        Ok((rows / layout.len().max(1)).max(1))
+    }
+
     /// Select the precision of attention over the DiT's heads.
     pub fn set_attention_precision(&mut self, precision: crate::AttentionPrecision) -> Result<()> {
         self.weights.set_attention_precision(precision)
@@ -412,7 +451,7 @@ impl MetalDit {
         project: &dyn Fn(&str) -> Result<Array>,
         prefix: &str,
         angles: Option<&Array>,
-        sparse: Option<BlockSparse>,
+        attention: Option<BlockAttention>,
     ) -> Result<Array> {
         let c = &self.config;
         let qkv = project(&format!("{prefix}.attn.qkv_proj"))?;
@@ -434,15 +473,16 @@ impl MetalDit {
             half && self.weights.attention_precision == AttentionPrecision::Int8
                 && c.head_dim == 128,
         )?;
-        let attended = match sparse {
-            Some(BlockSparse::Pass(sparse)) => {
+        let attended = match attention {
+            Some(BlockAttention::Pass(sparse)) => {
                 let gate = format!("{prefix}.attn.to_gate_compress");
                 let gate = (sparse.is_vsa() && self.weights.contains(&format!("{gate}.weight")))
                     .then(|| project(&gate))
                     .transpose()?;
                 sparse.attend(&inputs, gate.as_ref())?
             }
-            Some(BlockSparse::Veda(veda, layer)) => veda.attend(&inputs, layer)?,
+            Some(BlockAttention::Veda(veda, layer)) => veda.attend(&inputs, layer)?,
+            Some(BlockAttention::Windows(count)) => inputs.attend_separately(count)?,
             None => inputs.attend()?,
         };
         self.weights
@@ -848,9 +888,32 @@ impl MetalDit {
         capture: &[usize],
         sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
         text: &Array,
-        mut shard: Option<&mut ShardContext>,
+        shard: Option<&mut ShardContext>,
         dwd: bool,
     ) -> Result<(DitOutput, Option<DwdFeatures>)> {
+        let mut steps = self.forward_steps(
+            std::slice::from_ref(inputs),
+            capture,
+            sparse,
+            text,
+            shard,
+            dwd,
+        )?;
+        Ok(steps.pop().expect("one input"))
+    }
+
+    fn forward_steps(
+        &self,
+        batch: &[DitInputs],
+        capture: &[usize],
+        sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
+        text: &Array,
+        mut shard: Option<&mut ShardContext>,
+        dwd: bool,
+    ) -> Result<Vec<(DitOutput, Option<DwdFeatures>)>> {
+        let inputs = &batch[0];
+        let count = batch.len();
+        debug_assert!(capture.is_empty() || count == 1);
         let c = &self.config;
         if inputs.context.shape.len() != 2
             || inputs.context.shape[1] != c.text_dim
@@ -886,6 +949,24 @@ impl MetalDit {
         let method = sparse
             .filter(|settings| layout.len() >= settings.min_tokens)
             .map(|settings| settings.method);
+        // MPS may change the reduction order with the number of rows. Keep each
+        // seed's original product shape unless every joint projection is packed.
+        let packed = || {
+            matches!(
+                w.linear_precision,
+                crate::LinearPrecision::Int8 | crate::LinearPrecision::Fp16
+            ) && (0..c.layers).all(|layer| {
+                ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"]
+                    .iter()
+                    .all(|part| w.is_int8(&format!("blocks.{layer}.{part}")))
+            })
+        };
+        if count > 1 && (method.is_some() || !packed()) {
+            return batch
+                .iter()
+                .map(|item| self.forward_inner(item, capture, sparse, text, None, dwd))
+                .collect();
+        }
         if method.is_some() && shard.is_some() {
             return Err(Error::new(
                 "a share of a step on Metal attends densely".into(),
@@ -934,11 +1015,14 @@ impl MetalDit {
             }
             _ => None,
         };
-        let block_sparse = |layer: usize| {
+        let block_attention = |layer: usize| {
+            if count > 1 {
+                return Some(BlockAttention::Windows(count));
+            }
             sparse
                 .as_ref()
-                .map(BlockSparse::Pass)
-                .or(veda.as_ref().map(|veda| BlockSparse::Veda(veda, layer)))
+                .map(BlockAttention::Pass)
+                .or(veda.as_ref().map(|veda| BlockAttention::Veda(veda, layer)))
         };
         let video_rows = layout.segment(SegmentKind::Video);
         // The rows this rank carries. Without a shard that is every row, and nothing below knows
@@ -988,56 +1072,64 @@ impl MetalDit {
             inputs.shift_video,
             inputs.shift_audio,
         );
-        let rows = RowMap::new(d, &layout.modulation_rows(&timesteps)[carried.clone()])?;
+        let modulation_rows = layout.modulation_rows(&timesteps);
+        let indices = &modulation_rows[carried.clone()];
+        let rows = if count == 1 {
+            RowMap::new(d, indices)?
+        } else {
+            RowMap::new(d, &indices.repeat(count))?
+        };
         let mut parts = Vec::new();
-
-        for segment in &layout.segments {
-            // The audio rows of a DiT without audio layers.
-            if segment.is_empty() {
-                continue;
-            }
-            let (latent, video) = match segment.kind {
-                SegmentKind::Text => {
-                    parts.push(text.clone());
+        for inputs in batch {
+            for segment in &layout.segments {
+                // The audio rows of a DiT without audio layers.
+                if segment.is_empty() {
                     continue;
                 }
+                let (latent, video) = match segment.kind {
+                    SegmentKind::Text => {
+                        parts.push(text.clone());
+                        continue;
+                    }
 
-                SegmentKind::Video => (&inputs.video, true),
-                SegmentKind::Audio => (&inputs.audio, false),
-                SegmentKind::KeyframeVideo(i) => {
-                    (inputs.keyframes[i].video.as_ref().unwrap(), true)
-                }
+                    SegmentKind::Video => (&inputs.video, true),
+                    SegmentKind::Audio => (&inputs.audio, false),
+                    SegmentKind::KeyframeVideo(i) => {
+                        (inputs.keyframes[i].video.as_ref().unwrap(), true)
+                    }
 
-                SegmentKind::KeyframeAudio(i) => {
-                    (inputs.keyframes[i].audio.as_ref().unwrap(), false)
-                }
+                    SegmentKind::KeyframeAudio(i) => {
+                        (inputs.keyframes[i].audio.as_ref().unwrap(), false)
+                    }
 
-                SegmentKind::ReferenceVideo(i) => (inputs.references[i].video().unwrap(), true),
-                SegmentKind::ReferenceAudio(i) => (inputs.references[i].audio().unwrap(), false),
-            };
+                    SegmentKind::ReferenceVideo(i) => (inputs.references[i].video().unwrap(), true),
+                    SegmentKind::ReferenceAudio(i) => {
+                        (inputs.references[i].audio().unwrap(), false)
+                    }
+                };
 
-            let (values, features, name) = if video {
-                (
-                    patchify_video(latent),
-                    c.video_patch_features(),
-                    "video_patch_proj",
-                )
-            } else {
-                (pack_audio(latent), c.audio_channels, "audio_patch_proj")
-            };
-            let values = match &plan {
-                Some(plan) if segment.kind == SegmentKind::Video => {
-                    plan.reorder_video(&values, features)
-                }
-                _ => values,
-            };
+                let (values, features, name) = if video {
+                    (
+                        patchify_video(latent),
+                        c.video_patch_features(),
+                        "video_patch_proj",
+                    )
+                } else {
+                    (pack_audio(latent), c.audio_channels, "audio_patch_proj")
+                };
+                let values = match &plan {
+                    Some(plan) if segment.kind == SegmentKind::Video => {
+                        plan.reorder_video(&values, features)
+                    }
+                    _ => values,
+                };
 
-            parts.push(w.linear(&upload(&values, features)?, name)?);
+                parts.push(w.linear(&upload(&values, features)?, name)?);
+            }
         }
-
         let mut hidden = Array::concat(&parts, false)?;
         drop(parts);
-        if carried.len() != hidden.shape()[0] {
+        if shard.is_some() && carried.len() != hidden.shape()[0] {
             hidden = hidden.slice(carried.start, carried.len(), 0, width)?;
         }
         let time = upload(&timesteps.time_embedding(&self.time_table), c.adaln_rank)?;
@@ -1047,6 +1139,9 @@ impl MetalDit {
             let video = video_rows.start * width..video_rows.end * width;
             let reordered = plan.reorder_video(&angles[video.clone()], width);
             angles[video].copy_from_slice(&reordered);
+        }
+        if count > 1 {
+            angles = angles.repeat(count);
         }
         let angles = upload(&angles, c.rope_dims() / 2)?;
         let modulation = |name: &str, chunks: usize| -> Result<Array> {
@@ -1058,7 +1153,7 @@ impl MetalDit {
 
         let mut stream = self.stream.as_ref().map(RefCell::borrow_mut);
         if let Some(stream) = &mut stream {
-            stream.settle(w, self.work_bytes(layout.len()))?;
+            stream.settle(w, self.work_bytes(layout.len() * count))?;
         }
         let refiner = c.refiner_layers;
         let mut pass: Option<Pass> = stream
@@ -1105,7 +1200,7 @@ impl MetalDit {
                     &|name| w.linear_prepacked(&packed, normed.as_ref(), name),
                     &p,
                     Some(&angles),
-                    block_sparse(layer),
+                    block_attention(layer),
                 )?;
                 let (updated, normed, packed) = hidden.add_norm_pack(
                     Some((&attended, &m, 2)),
@@ -1132,7 +1227,7 @@ impl MetalDit {
                         &|name| w.linear(&norm, name),
                         &p,
                         Some(&angles),
-                        block_sparse(layer),
+                        block_attention(layer),
                     )?,
                 };
                 hidden = hidden.add_gated(&attended, &m, &rows, 2)?;
@@ -1168,101 +1263,112 @@ impl MetalDit {
             hidden = hidden.add_gated(&delta, &gates, &rows, 5)?;
         }
 
-        let features = if dwd {
+        let mut outputs = Vec::with_capacity(count);
+        let m = modulation("final_layer.adaln_proj.linear", 2)?;
+        let normalisation = if dwd {
             let time = time
                 .slice(timesteps.video, 1, 0, c.adaln_rank)?
                 .unary(1, 1.0)?;
-            let table = w.linear(&time, "dwd_norm_out.linear")?;
-            let target = hidden.slice(video_rows.start, video_rows.len(), 0, width)?;
-            let scale = Array::from_f32(d, 1, width, &vec![1.0; width])?;
-            let rows = RowMap::new(d, &vec![0; video_rows.len()])?;
-            let values = target
-                .norm(&scale, 1e-5, true)?
-                .modulate(&table, &rows, 1, 0)?;
-            let shape = &inputs.video.shape;
-            Some(DwdFeatures {
-                values,
-                grid: [shape[1], shape[2] / 2, shape[3] / 2],
-            })
+            Some((
+                w.linear(&time, "dwd_norm_out.linear")?,
+                Array::from_f32(d, 1, width, &vec![1.0; width])?,
+                RowMap::new(d, &vec![0; video_rows.len()])?,
+            ))
         } else {
             None
         };
+        for index in 0..count {
+            let offset = index * layout.len();
+            let features = if let Some((table, scale, rows)) = &normalisation {
+                let target = hidden.slice(offset + video_rows.start, video_rows.len(), 0, width)?;
+                let values = target
+                    .norm(scale, 1e-5, true)?
+                    .modulate(table, rows, 1, 0)?;
+                let shape = &inputs.video.shape;
+                Some(DwdFeatures {
+                    values,
+                    grid: [shape[1], shape[2] / 2, shape[3] / 2],
+                })
+            } else {
+                None
+            };
 
-        let m = modulation("final_layer.adaln_proj.linear", 2)?;
-        let project = |kind, name: &str| -> Result<Vec<f32>> {
-            let s = layout.segment(kind);
-            let (first, last) = (s.start.max(carried.start), s.end.min(carried.end));
-            if first >= last {
-                return Ok(Vec::new());
-            }
+            let project = |kind, name: &str| -> Result<Vec<f32>> {
+                let s = layout.segment(kind);
+                let (first, last) = (s.start.max(carried.start), s.end.min(carried.end));
+                if first >= last {
+                    return Ok(Vec::new());
+                }
 
-            let x = w.norm(
-                &hidden.slice(first - carried.start, last - first, 0, width)?,
-                "final_layer.norm",
-                c.norm_eps,
-            )?;
-            let m = m.slice(timesteps.index_of(kind), 1, 0, 2 * width)?;
-            let rows = RowMap::new(d, &vec![0; x.shape()[0]])?;
-            w.linear(&x.modulate(&m, &rows, 0, 1)?, name)?.to_f32()
-        };
+                let x = w.norm(
+                    &hidden.slice(offset + first - carried.start, last - first, 0, width)?,
+                    "final_layer.norm",
+                    c.norm_eps,
+                )?;
+                let m = m.slice(timesteps.index_of(kind), 1, 0, 2 * width)?;
+                let rows = RowMap::new(d, &vec![0; x.shape()[0]])?;
+                w.linear(&x.modulate(&m, &rows, 0, 1)?, name)?.to_f32()
+            };
 
-        let mut video = Vec::new();
-        if features.is_none() {
-            for (layer, weight) in self.video_outputs(inputs.sigma) {
-                let projected = project(SegmentKind::Video, &layer)?;
-                match video.is_empty() {
-                    true if weight == 1.0 => video = projected,
-                    true => video = projected.iter().map(|value| weight * value).collect(),
-                    false => {
-                        for (sum, value) in video.iter_mut().zip(projected) {
-                            *sum += weight * value;
+            let mut video = Vec::new();
+            if features.is_none() {
+                for (layer, weight) in self.video_outputs(inputs.sigma) {
+                    let projected = project(SegmentKind::Video, &layer)?;
+                    match video.is_empty() {
+                        true if weight == 1.0 => video = projected,
+                        true => video = projected.iter().map(|value| weight * value).collect(),
+                        false => {
+                            for (sum, value) in video.iter_mut().zip(projected) {
+                                *sum += weight * value;
+                            }
                         }
                     }
                 }
+                if let Some(plan) = &plan {
+                    video = plan.restore_video(&video, c.video_patch_features());
+                }
+                if shard.is_none() {
+                    video = unpatchify_video(&video, &inputs.video.shape)
+                        .into_iter()
+                        .map(|v| -v)
+                        .collect();
+                }
             }
-            if let Some(plan) = &plan {
-                video = plan.restore_video(&video, c.video_patch_features());
-            }
-            if shard.is_none() {
-                video = unpatchify_video(&video, &inputs.video.shape)
+            let audio = project(SegmentKind::Audio, "final_layer.audio_out")?;
+            // The rows of one rank cannot be unpatchified on their own, so a share answers with the
+            // parts as the projections left them and a leader puts them together.
+            //
+            // NOTE: a share is NOT negated. A whole step answers with the velocity, which is the
+            // negated projection, but `assemble_velocity` negates what the parts carry once it has
+            // gathered them. Negating here as well would send this rank's rows the wrong way, and a
+            // rank driven away from the data looks like a rank that never moved.
+            let audio = if shard.is_some() {
+                audio
+            } else {
+                unpack_audio(&audio, &inputs.audio.shape)
                     .into_iter()
                     .map(|v| -v)
-                    .collect();
-            }
-        }
-        let audio = project(SegmentKind::Audio, "final_layer.audio_out")?;
-        // The rows of one rank cannot be unpatchified on their own, so a share answers with the
-        // parts as the projections left them and a leader puts them together.
-        //
-        // NOTE: a share is NOT negated. A whole step answers with the velocity, which is the
-        // negated projection, but `assemble_velocity` negates what the parts carry once it has
-        // gathered them. Negating here as well would send this rank's rows the wrong way, and a
-        // rank driven away from the data looks like a rank that never moved.
-        let audio = if shard.is_some() {
-            audio
-        } else {
-            unpack_audio(&audio, &inputs.audio.shape)
-                .into_iter()
-                .map(|v| -v)
-                .collect()
-        };
-        Ok((
-            DitOutput {
-                text_states: Vec::new(),
-                blocks,
-                video,
-                audio,
-                routed_fraction: match &veda {
-                    Some(veda) => veda.kept_fraction()?,
-                    None => sparse
-                        .as_ref()
-                        .map(SparsePass::routed_fraction)
-                        .transpose()?
-                        .flatten(),
+                    .collect()
+            };
+            outputs.push((
+                DitOutput {
+                    text_states: Vec::new(),
+                    blocks: std::mem::take(&mut blocks),
+                    video,
+                    audio,
+                    routed_fraction: match &veda {
+                        Some(veda) => veda.kept_fraction()?,
+                        None => sparse
+                            .as_ref()
+                            .map(SparsePass::routed_fraction)
+                            .transpose()?
+                            .flatten(),
+                    },
                 },
-            },
-            features,
-        ))
+                features,
+            ));
+        }
+        Ok(outputs)
     }
 }
 

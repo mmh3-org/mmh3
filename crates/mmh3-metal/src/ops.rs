@@ -1662,6 +1662,14 @@ impl AttentionInputs {
 
     /// Dense attention of every row over every row.
     pub(crate) fn attend(&self) -> Result<Array> {
+        self.attend_separately(1)
+    }
+
+    pub(crate) fn attend_separately(&self, windows: usize) -> Result<Array> {
+        if windows == 0 || !self.rows.is_multiple_of(windows) || self.dim > 256 {
+            return Err(Error::new("invalid dense attention windows".into()));
+        }
+        let rows = self.rows / windows;
         let device = &self.query.0.device;
         if let Some(quantized) = &self.quantized {
             if self.dim != 128 {
@@ -1680,39 +1688,31 @@ impl AttentionInputs {
                     &quantized.scales,
                 ],
                 &[
-                    self.rows as u32,
+                    rows as u32,
                     self.heads as u32,
                     self.heads as u32,
                     self.dim as u32,
                     0,
+                    rows as u32,
                     self.rows as u32,
                 ],
-                self.rows.div_ceil(TENSOR_ATTENTION_QUERIES) * self.heads,
+                rows.div_ceil(TENSOR_ATTENTION_QUERIES) * self.heads * windows,
                 true,
             )?;
             return Ok(out);
         }
-        if self.half {
-            return half_attention(
-                device,
-                [&self.query, &self.key, &self.value],
-                [self.rows, self.rows, 1],
-                self.heads,
-                self.heads,
-                self.dim,
-                false,
-            );
-        }
-        let array = |buffer: &Buffer| Array {
-            buffer: buffer.clone(),
-            rows: self.rows,
-            cols: self.width(),
+        let attend = if self.half {
+            half_attention
+        } else {
+            float_attention
         };
-        array(&self.query).attention(
-            &array(&self.key),
-            &array(&self.value),
+        attend(
+            device,
+            [&self.query, &self.key, &self.value],
+            [rows, rows, windows],
             self.heads,
             self.heads,
+            self.dim,
             false,
         )
     }
@@ -1939,6 +1939,37 @@ mod tests {
                     assert!(worst < 2e-2, "INT8, angles {}: {worst}", angles.is_some());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn packed_windows_use_their_own_quantised_keys_and_scales() {
+        let device = Device::new().unwrap();
+        if !device.supports_tensor_ops() {
+            return;
+        }
+        let (rows, heads, dim, windows) = (65, 2, 128, 3);
+        let cols = heads * dim * 3;
+        let data: Vec<_> = (0..rows * windows * cols)
+            .map(|i| ((i * 37 + i / 103) % 253) as f32 * 0.0125 - 1.5)
+            .collect();
+        let norm = Array::from_f32(&device, 1, dim, &vec![1.0; dim]).unwrap();
+        let attend = |data: &[f32], windows| {
+            Array::from_f32(&device, data.len() / cols, cols, data)
+                .unwrap()
+                .attention_inputs(heads, (&norm, &norm), 1e-5, None, true, false, true)
+                .unwrap()
+                .attend_separately(windows)
+                .unwrap()
+                .to_f32()
+                .unwrap()
+        };
+        let joint = attend(&data, windows);
+        for (window, output) in data
+            .chunks_exact(rows * cols)
+            .zip(joint.chunks_exact(rows * heads * dim))
+        {
+            assert!(output == attend(window, 1));
         }
     }
 
