@@ -196,9 +196,30 @@ private final class Context {
         retired.removeAll(keepingCapacity: true)
     }
 
+    /// Reclaims any already-completed leading in-flight batches without blocking, returning their
+    /// retired buffers to the pool immediately and surfacing any asynchronous GPU failure.
+    func reapCompleted() throws {
+        while let first = inFlight.first,
+              first.command.status == .completed || first.command.status == .error
+        {
+            let (command, freed) = inFlight.removeFirst()
+            do {
+                try complete(command)
+            } catch {
+                executionError = error
+                throw error
+            }
+            reusable.append(contentsOf: freed)
+        }
+    }
+
     func encoded() throws {
+        try reapCompleted()
         operations += 1
-        if operations >= 128 {
+        // Kick an idle GPU quickly so streaming weight reads overlap immediately, then batch 128
+        // ops while work is actually running on the GPU.
+        let batchLimit = inFlight.isEmpty ? 16 : 128
+        if operations >= batchLimit {
             try flush(leaving: inFlightLimit)
         }
     }
@@ -485,6 +506,7 @@ func metalAlloc(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: Unsafe
                 if let error = ctx.executionError {
                     throw error
                 }
+                try ctx.reapCompleted()
             } catch {
                 _ = fail(error)
                 return nil
