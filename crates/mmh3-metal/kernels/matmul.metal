@@ -475,7 +475,7 @@ ATTENTION(unmasked_128, 128, !FRAGMENT_PAIRS)
 //
 // Parameters: tiles, heads, the method (0 for Sol-Attn, 1 for VSA), whether VSA is gated, and the
 // scale in log2 units.
-template <bool INT8>
+template <bool INT8, bool SAVE_QUERIES = false>
 void sparse_attention(device half *q, device half *k, device half *v, device float *o,
                       device const uint *starts, device const uint *lengths,
                       device const ushort *routes, device const uint *counts,
@@ -503,6 +503,14 @@ void sparse_attention(device half *q, device half *k, device half *v, device flo
         offset[i] *= scale_log2;
     }
 
+    // Each query tile visits every routed key block. Keep its fragments in registers across the
+    // sweep on GPUs with Neural Accelerators, matching mpp_attention_unmasked_128.
+    fragment_half saved[D / FRAGMENT];
+    if constexpr (!INT8 && SAVE_QUERIES) {
+        _Pragma("clang loop unroll(full)") for (short part = 0; part < D / FRAGMENT; ++part)
+            saved[part] = load_fragment<true>(queries + part * FRAGMENT, stride, mine, at);
+    }
+
     AttentionState<D> state;
     device const ushort *route = routes + index * tiles;
     for (int entry = 0; entry < int(counts[index]); ++entry) {
@@ -525,7 +533,8 @@ void sparse_attention(device half *q, device half *k, device half *v, device flo
                                      scales + (int(p[5]) + base + block) * heads + head, stride,
                                      stride, heads, heads});
             else
-                attend(HalfScores<D>{queries, k + at_key, stride, stride});
+                attend(HalfScores<D>{queries, k + at_key, stride, stride,
+                                     SAVE_QUERIES ? saved : nullptr});
         }
     }
 
@@ -569,8 +578,9 @@ void sparse_attention(device half *q, device half *k, device half *v, device flo
     device const float *key_mean [[buffer(9)]], device const float *gate [[buffer(10)]],
     constant uint *p [[buffer(11)]], uint g [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    sparse_attention<false>(q, k, v, o, starts, lengths, routes, counts, tails, key_mean, gate,
-                            nullptr, nullptr, nullptr, p, g, simd, lane);
+    sparse_attention<false, !FRAGMENT_PAIRS>(q, k, v, o, starts, lengths, routes, counts, tails,
+                                             key_mean, gate, nullptr, nullptr, nullptr, p, g, simd,
+                                             lane);
 }
 
 // mpp_sparse_attention_128 with the scores of INT8 queries and keys, one scale a token and head.
