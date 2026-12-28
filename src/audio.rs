@@ -88,12 +88,11 @@ fn decode(path: &Path) -> Result<Option<Decoded>, Box<dyn Error>> {
                 path.display()
             )
         })?;
-    // Symphonia trims MPEG audio and Vorbis during decoding. Disabling this would expose
-    // Vorbis priming in Matroska and MP3 padding after a dropped packet.
-    let mut delay = match parameters.codec {
-        CODEC_ID_MP1 | CODEC_ID_MP2 | CODEC_ID_MP3 | CODEC_ID_VORBIS => 0,
-        _ => track.delay.unwrap_or(0) as usize,
-    };
+    let mut delay = track.delay.unwrap_or(0) as usize;
+    let trims_packets = matches!(
+        parameters.codec,
+        CODEC_ID_MP1 | CODEC_ID_MP2 | CODEC_ID_MP3 | CODEC_ID_VORBIS
+    );
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(parameters, &AudioDecoderOptions::default())
         .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -113,6 +112,11 @@ fn decode(path: &Path) -> Result<Option<Decoded>, Box<dyn Error>> {
         };
         if packet.track_id != track_id {
             continue;
+        }
+        // Keep the decoder's overlap and padding handling. A track can also declare priming
+        // that is absent from its packets, as in CAF with MPEG audio.
+        if trims_packets {
+            delay = delay.saturating_sub(usize::try_from(packet.trim_start.get())?);
         }
         let audio = match decoder.decode(&packet) {
             Ok(audio) => audio,
@@ -276,6 +280,24 @@ mod tests {
     }
 
     #[test]
+    fn a_caf_packet_table_can_carry_the_only_mpeg_delay() {
+        // The CAF packet table declares 1,105 priming frames. Its MP3 packets have no trim.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/impulse.caf");
+        let audio = load_audio(&path).unwrap();
+        assert_eq!(audio.shape, vec![2, 32_000]);
+        assert_eq!(peak(&audio), 8_000);
+    }
+
+    fn peak(audio: &Tensor) -> usize {
+        audio.data[..audio.shape[1]]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .unwrap()
+            .0
+    }
+
+    #[test]
     fn vorbis_starts_on_the_same_sample_in_ogg_and_matroska() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         // The same 32 kHz packets carry an impulse at 250 ms. Only Ogg declares the end padding.
@@ -283,13 +305,7 @@ mod tests {
         let mkv = load_audio(&fixtures.join("impulse.mka")).unwrap();
         assert_eq!(ogg.shape, vec![2, 32_000]);
         assert_eq!(mkv.shape, vec![2, 32_832]);
-        let peak = ogg.data[..32_000]
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-            .unwrap()
-            .0;
-        assert_eq!(peak, 8_000);
+        assert_eq!(peak(&ogg), 8_000);
         for (a, b) in ogg.data.chunks(32_000).zip(mkv.data.chunks(32_832)) {
             assert_eq!(a, &b[..a.len()]);
         }
