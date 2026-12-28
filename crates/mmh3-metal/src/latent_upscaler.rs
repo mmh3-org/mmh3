@@ -4,19 +4,15 @@
 //! Activations are FP16 and pixel-major. The convolutions are the video encoder's FP16 products on
 //! the matrix units, with zero padding, and the group norms take the statistics of the whole clip.
 
+use crate::convolution::{Convolution, PRODUCT_TILE};
 use crate::{Buffer, Device, Error, Result};
 use mmh3_core::latent_upscaler::{self as upscaler, BlockKind, GROUPS, NORM_EPSILON};
 use mmh3_core::numeric::{f16_to_f32, f32_to_f16};
 use mmh3_core::safetensors::SafeTensors;
 use mmh3_core::tensor::Tensor;
 
-/// Channels the products take at a time, which every convolution's inputs are padded to a
-/// multiple of.
-const CHANNEL_CHUNK: usize = 16;
 /// Pixels one threadgroup of video_encoder_norm_partials sums, as ops.metal has it.
 const NORM_PIXELS: usize = 1024;
-/// Outputs a threadgroup of mpp_video_convolution takes along each axis.
-const PRODUCT_TILE: usize = 128;
 
 fn half_bytes(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
     values
@@ -34,50 +30,6 @@ fn float_bytes(values: &[f32]) -> Vec<u8> {
 
 fn load(file: &SafeTensors, name: &str) -> Result<Tensor> {
     upscaler::load(file, name).map_err(Error::new)
-}
-
-/// A convolution as a product: FP16 weights `[outputs, columns]` with the columns ordered (kt, ky,
-/// kx, input channel), the inputs padded with zeros to a multiple of `CHANNEL_CHUNK`, and an FP32
-/// bias. `kernel` is 3 for the 3 × 3 × 3 convolutions and 1 for the pointwise ones.
-struct Convolution {
-    weight: Buffer,
-    bias: Buffer,
-    inputs: usize,
-    outputs: usize,
-    kernel: usize,
-}
-
-impl Convolution {
-    fn load(device: &Device, file: &SafeTensors, name: &str) -> Result<Self> {
-        let weight = load(file, &format!("{name}.weight"))?;
-        let bias = load(file, &format!("{name}.bias"))?;
-        let [outputs, sources, kernel, height, width] = weight.shape[..] else {
-            return Err(Error::new(format!("{name} is not a Conv3d")));
-        };
-        if !(kernel == height && kernel == width && (kernel == 1 || kernel == 3)) {
-            return Err(Error::new(format!("{name}: unsupported kernel {kernel}")));
-        }
-        let taps = kernel * kernel * kernel;
-        let inputs = sources.next_multiple_of(CHANNEL_CHUNK);
-        let columns = taps * inputs;
-        let mut reordered = vec![0.0f32; outputs * columns];
-        for output in 0..outputs {
-            for input in 0..sources {
-                for tap in 0..taps {
-                    reordered[output * columns + tap * inputs + input] =
-                        weight.data[(output * sources + input) * taps + tap];
-                }
-            }
-        }
-        let weight = half_bytes(reordered);
-        Ok(Convolution {
-            weight: device.alloc(weight.len(), Some(&weight))?,
-            bias: device.alloc(outputs * 4, Some(&float_bytes(&bias.data)))?,
-            inputs,
-            outputs,
-            kernel,
-        })
-    }
 }
 
 /// A group norm's FP32 scale and shift.
@@ -198,13 +150,13 @@ impl MetalLatentUpscaler {
                                 .map_err(Error::new)?;
                             Block::Residual {
                                 norm1: Norm::load(&device, file, &format!("{name}.in_layers.0"))?,
-                                conv1: Convolution::load(
+                                conv1: Convolution::centred(
                                     &device,
                                     file,
                                     &format!("{name}.in_layers.2"),
                                 )?,
                                 norm2: Norm::new(&device, &weight, &bias)?,
-                                conv2: Convolution::load(
+                                conv2: Convolution::centred(
                                     &device,
                                     file,
                                     &format!("{name}.out_layers.2"),
@@ -223,7 +175,7 @@ impl MetalLatentUpscaler {
                                     Some(&float_bytes(&depthwise_bias)),
                                 )?,
                                 kernel,
-                                pointwise: Convolution::load(
+                                pointwise: Convolution::centred(
                                     &device,
                                     file,
                                     &format!("{name}.pwconv"),
@@ -234,8 +186,8 @@ impl MetalLatentUpscaler {
                 })
                 .collect()
         };
-        let input = Convolution::load(&device, file, "conv_in")?;
-        let output = Convolution::load(&device, file, "conv_out")?;
+        let input = Convolution::centred(&device, file, "conv_in")?;
+        let output = Convolution::centred(&device, file, "conv_out")?;
         if output.outputs != upscaler::CHANNELS || !input.outputs.is_multiple_of(GROUPS) {
             return Err(Error::new(
                 "the latent upscaler does not take H3 latents".into(),
@@ -457,7 +409,7 @@ impl MetalLatentUpscaler {
                 output.height as u32,
                 output.width as u32,
                 convolution.kernel as u32,
-                convolution.kernel as u32,
+                convolution.taps as u32,
                 1,
                 1,
                 u32::from(residual.is_some()),
