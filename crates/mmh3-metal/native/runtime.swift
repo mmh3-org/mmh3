@@ -149,7 +149,7 @@ private final class Context {
         if let activeEncoder {
             return activeEncoder
         }
-        let command = try self.command()
+        let command = try command()
         guard let encoder = command.makeComputeCommandEncoder() else {
             throw BridgeError.message("Could not create Metal compute command")
         }
@@ -520,7 +520,7 @@ func metalAlloc(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: Unsafe
             } else {
                 // Only flush on a pool miss when fresh allocations since the last sync exceed the
                 // budget; waiting for older in-flight batches returns retired buffers for reuse.
-                if (ctx.pending != nil || !ctx.inFlight.isEmpty),
+                if ctx.pending != nil || !ctx.inFlight.isEmpty,
                    ctx.allocatedSinceSync + bytes > ctx.syncBudget
                 {
                     do {
