@@ -3,6 +3,7 @@ use crate::{
     ops::{Array, Finish, Lora, PackedRows, Packing, SwiGlu, convert, dtype_code},
 };
 use mmh3_core::{
+    numeric::f32_to_f16,
     safetensors::{DType, SafeTensors, TensorInfo, check_int8_convrot},
     streaming::{Arrangement, Files, UnitReader},
     tensor::Tensor,
@@ -15,6 +16,50 @@ pub(crate) struct Weight {
     pub(crate) buffer: Buffer,
     pub(crate) shape: Vec<usize>,
     pub(crate) dtype: DType,
+}
+
+impl Weight {
+    pub(crate) fn floating(device: &Device, file: &SafeTensors, info: &TensorInfo) -> Result<Self> {
+        if !matches!(info.dtype, DType::F32 | DType::F16 | DType::BF16) {
+            return Err(Error::new(format!(
+                "tensor {} has unsupported dtype {}",
+                info.name, info.dtype
+            )));
+        }
+        Ok(Self {
+            buffer: device.alloc(info.byte_count(), Some(file.data(info)))?,
+            shape: info.shape.clone(),
+            dtype: info.dtype,
+        })
+    }
+
+    fn array(&self, device: &Device) -> Result<Array> {
+        let rows = if self.shape.len() >= 2 {
+            self.shape[0]
+        } else {
+            1
+        };
+        let count = self.shape.iter().product::<usize>();
+        convert(device, &self.buffer, rows, count / rows, self.dtype)
+    }
+
+    fn scaled_half(&self, device: &Device, scale: f32) -> Result<Buffer> {
+        if self.dtype == DType::F16 && scale == 1.0 {
+            return Ok(self.buffer.clone());
+        }
+        let count = self.buffer.0.bytes / self.dtype.size_in_bytes();
+        let len = u32::try_from(count)
+            .map_err(|_| Error::new("adapter is too large for Metal".into()))?;
+        let out = device.alloc(count * 2, None)?;
+        device.run(
+            "scaled_half_weight",
+            &[&self.buffer, &out],
+            &[len, dtype_code(self.dtype)?, scale.to_bits()],
+            count,
+            false,
+        )?;
+        Ok(out)
+    }
 }
 
 /// A LoRA's two projections: FP16 on a Mac with matrix units to read them, FP32 on one without.
@@ -38,6 +83,73 @@ enum Adapter {
 }
 
 impl Adapter {
+    fn load(
+        device: &Device,
+        file: &SafeTensors,
+        down: &TensorInfo,
+        up: &TensorInfo,
+        scale: f32,
+        convrot: bool,
+    ) -> Result<Self> {
+        let half = device.supports_tensor_ops();
+        let rank = down.shape[0];
+        let outputs = up.shape[0];
+        let d = down.element_count();
+        let u = up.element_count();
+        Self::check_sizes(d, u, half)?;
+
+        // Keep room for both FP32 matrices used by the rotation, its packed rows
+        // and scales, as well as the checkpoint and the final FP16 weights.
+        let rotation = if convrot { 9 * d + 4 * rank } else { 0 };
+        let staging = down.byte_count() + up.byte_count() + (d + u) * 2 + rotation;
+        if half && crate::streaming::fits(staging)? {
+            let (down, rotated) = {
+                let raw = Weight::floating(device, file, down)?;
+                let rotated = convrot
+                    .then(|| Self::rotate(raw.array(device)?))
+                    .transpose()?;
+                (raw.scaled_half(device, 1.0)?, rotated)
+            };
+            let up = Weight::floating(device, file, up)?.scaled_half(device, scale)?;
+            return Ok(Self::Fp16 {
+                down,
+                up,
+                rank,
+                outputs,
+                rotated,
+            });
+        }
+
+        let down = Tensor::load(file, down).map_err(Error::new)?;
+        let up = Tensor::load(file, up).map_err(Error::new)?;
+        Self::new(
+            device,
+            (&down.data, rank, down.shape[1]),
+            (&up.data, outputs, rank),
+            scale,
+            half,
+            convrot,
+        )
+    }
+
+    fn check_sizes(down: usize, up: usize, half: bool) -> Result<()> {
+        // The fused up projection uses signed offsets, even when its FP16 weights
+        // need no conversion.
+        let limit = if half {
+            i32::MAX as usize
+        } else {
+            u32::MAX as usize
+        };
+        if down == 0 || up == 0 || down > limit || up > limit {
+            return Err(Error::new("empty or oversized LoRA projection".into()));
+        }
+        Ok(())
+    }
+
+    fn rotate(down: Array) -> Result<PackedRows> {
+        down.rotate()?.pack(Packing::Plain, LinearPrecision::Int8)
+    }
+
     /// `down` is `rank × inputs` and `up` is `outputs × rank`, row-major.
     fn new(
         device: &Device,
@@ -47,24 +159,28 @@ impl Adapter {
         half: bool,
         convrot: bool,
     ) -> Result<Self> {
-        let down = Array::from_f32(device, down.1, down.2, down.0)?;
-        let up = Array::from_f32(device, up.1, up.2, up.0)?;
         if !half {
-            return Ok(Self::Fp32 { down, up, scale });
+            return Ok(Self::Fp32 {
+                down: Array::from_f32(device, down.1, down.2, down.0)?,
+                up: Array::from_f32(device, up.1, up.2, up.0)?,
+                scale,
+            });
         }
-        let up = if scale == 1.0 {
-            up
-        } else {
-            up.unary(0, scale)?
+
+        let halves = |values: &mut dyn Iterator<Item = f32>| -> Vec<u8> {
+            values.flat_map(|v| f32_to_f16(v).to_le_bytes()).collect()
         };
+        let down_bytes = halves(&mut down.0.iter().copied());
+        let up_bytes = halves(&mut up.0.iter().map(|&v| v * scale));
+        let rotated = convrot
+            .then(|| Self::rotate(Array::from_f32(device, down.1, down.2, down.0)?))
+            .transpose()?;
         Ok(Self::Fp16 {
-            down: down.to_half()?,
-            up: up.to_half()?,
-            rank: down.rows,
-            outputs: up.rows,
-            rotated: convrot
-                .then(|| down.rotate()?.pack(Packing::Plain, LinearPrecision::Int8))
-                .transpose()?,
+            down: device.alloc(down_bytes.len(), Some(&down_bytes))?,
+            up: device.alloc(up_bytes.len(), Some(&up_bytes))?,
+            rank: down.1,
+            outputs: up.1,
+            rotated,
         })
     }
 
@@ -514,10 +630,7 @@ impl Weights {
     }
 
     pub fn array(&self, name: &str) -> Result<Array> {
-        let w = self.weight(name)?;
-        let rows = if w.shape.len() >= 2 { w.shape[0] } else { 1 };
-        let count = w.shape.iter().product::<usize>();
-        convert(&self.device, &w.buffer, rows, count / rows, w.dtype)
+        self.weight(name)?.array(&self.device)
     }
 
     /// Both precisions at once, refused as the two setters refuse them.
@@ -1181,18 +1294,14 @@ impl Weights {
                 continue;
             };
 
-            let load = |name: &str| -> Result<Tensor> {
-                Tensor::load(
-                    file,
-                    file.get(name)
-                        .ok_or_else(|| Error::new(format!("missing LoRA tensor {name}")))?,
-                )
-                .map_err(Error::new)
+            let get = |name: &str| {
+                file.get(name)
+                    .ok_or_else(|| Error::new(format!("missing LoRA tensor {name}")))
             };
-
-            let down = load(&info.name)?;
-            let up = load(&format!("{PREFIX}{layer}.lora_B.weight"))?;
-            let alpha = load(&format!("{PREFIX}{layer}.alpha"))?;
+            let down = info;
+            let up = get(&format!("{PREFIX}{layer}.lora_B.weight"))?;
+            let alpha =
+                Tensor::load(file, get(&format!("{PREFIX}{layer}.alpha"))?).map_err(Error::new)?;
             let shape = self.shape(&format!("{layer}.weight"))?;
             if down.shape.len() != 2
                 || up.shape.len() != 2
@@ -1212,12 +1321,12 @@ impl Weights {
 
             adapters.push((
                 layer.to_owned(),
-                Adapter::new(
+                Adapter::load(
                     &self.device,
-                    (&down.data, down.shape[0], down.shape[1]),
-                    (&up.data, up.shape[0], up.shape[1]),
+                    file,
+                    down,
+                    up,
                     strength * alpha.data[0] / down.shape[0] as f32,
-                    self.device.supports_tensor_ops(),
                     self.is_int8(layer) && shape[1].is_multiple_of(256),
                 )?,
             ));
@@ -1255,6 +1364,67 @@ fn gather_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_sizes_fit_the_indices_used_by_the_product() {
+        let long = 33_024 * 65_536;
+        let short = 256 * 65_536;
+        assert!(Adapter::check_sizes(short, long, true).is_err());
+        assert!(Adapter::check_sizes(long, short, true).is_err());
+        assert!(Adapter::check_sizes(short, long, false).is_ok());
+        assert!(Adapter::check_sizes(i32::MAX as usize, short, true).is_ok());
+    }
+
+    #[test]
+    fn adapter_weights_round_once_after_scaling() {
+        use mmh3_core::numeric::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
+        let device = Device::new().unwrap();
+        let values = [
+            -0.0f32,
+            1.000_488_3,
+            -0.000_000_119_209_29,
+            -5.125,
+            0.333_333_34,
+            1.002_6,
+        ];
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            let mut data = Vec::new();
+            let floats = values.map(|value| match dtype {
+                DType::F32 => {
+                    data.extend(value.to_le_bytes());
+                    value
+                }
+                DType::F16 => {
+                    let bits = f32_to_f16(value);
+                    data.extend(bits.to_le_bytes());
+                    f16_to_f32(bits)
+                }
+                DType::BF16 => {
+                    let bits = f32_to_bf16(value);
+                    data.extend(bits.to_le_bytes());
+                    bf16_to_f32(bits)
+                }
+                _ => unreachable!(),
+            });
+            let weight = Weight {
+                dtype,
+                buffer: device.alloc(data.len(), Some(&data)).unwrap(),
+                shape: vec![2, 3],
+            };
+            for scale in [1.0, -0.75, 0.3125] {
+                let expected: Vec<u8> = floats
+                    .iter()
+                    .flat_map(|v| f32_to_f16(v * scale).to_le_bytes())
+                    .collect();
+                let got = weight
+                    .scaled_half(&device, scale)
+                    .unwrap()
+                    .to_bytes()
+                    .unwrap();
+                assert_eq!(got, expected, "{dtype} with scale {scale}");
+            }
+        }
+    }
 
     #[test]
     fn a_concatenated_layer_takes_every_tensor_of_its_parts() {
