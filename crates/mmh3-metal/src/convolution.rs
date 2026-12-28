@@ -5,6 +5,7 @@ use crate::{
     model::Weight,
     ops::{Array, dtype_code},
 };
+use mmh3_core::numeric::f32_to_f16;
 use mmh3_core::safetensors::SafeTensors;
 use mmh3_core::tensor::Tensor;
 
@@ -69,22 +70,40 @@ impl Convolution {
                 "{name}: convolution too large for Metal"
             )));
         }
-        let raw = Weight::floating(device, file, info)?;
-        let weight = device.alloc(count * 2, None)?;
-        device.run(
-            "pack_convolution_weight",
-            &[&raw.buffer, &weight],
-            &[
-                count as u32,
-                dtype_code(info.dtype)?,
-                sources as u32,
-                inputs as u32,
-                (frames * kernel * kernel) as u32,
-                columns as u32,
-            ],
-            count,
-            false,
-        )?;
+        let taps_per_channel = frames * kernel * kernel;
+        let weight = if crate::streaming::fits(info.byte_count() + count * 2)? {
+            let raw = Weight::floating(device, file, info)?;
+            let weight = device.alloc(count * 2, None)?;
+            device.run(
+                "pack_convolution_weight",
+                &[&raw.buffer, &weight],
+                &[
+                    count as u32,
+                    dtype_code(info.dtype)?,
+                    sources as u32,
+                    inputs as u32,
+                    taps_per_channel as u32,
+                    columns as u32,
+                ],
+                count,
+                false,
+            )?;
+            weight
+        } else {
+            // When only the packed weights fit, transpose directly into their
+            // final FP16 layout on the host, leaving padded channels zero.
+            let raw = Tensor::load(file, info).map_err(Error::new)?;
+            let mut data = vec![0u8; count * 2];
+            for (row, taps) in raw.data.chunks_exact(taps_per_channel).enumerate() {
+                let output = row / sources;
+                let channel = row % sources;
+                for (tap, &value) in taps[taps_per_channel - columns..].iter().enumerate() {
+                    let index = ((output * columns + tap) * inputs + channel) * 2;
+                    data[index..index + 2].copy_from_slice(&f32_to_f16(value).to_le_bytes());
+                }
+            }
+            device.alloc(data.len(), Some(&data))?
+        };
         let bias = Tensor::load(file, bias).map_err(Error::new)?;
         Ok(Self {
             weight,
@@ -100,7 +119,6 @@ impl Convolution {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mmh3_core::numeric::f32_to_f16;
     use mmh3_core::safetensors::write_f32;
 
     #[test]

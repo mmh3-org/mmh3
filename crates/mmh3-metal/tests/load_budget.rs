@@ -7,6 +7,13 @@ use std::path::Path;
 
 #[test]
 fn loading_with_room_only_for_the_final_weights() {
+    load_adapter();
+    if mmh3_metal::Device::shared().unwrap().supports_tensor_ops() {
+        load_encoder();
+    }
+}
+
+fn load_adapter() {
     let file = SafeTensors::open(Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/fixtures/dit_tiny.safetensors"
@@ -55,4 +62,36 @@ fn loading_with_room_only_for_the_final_weights() {
     assert_eq!(dit.add_lora(&lora, 0.5).unwrap(), 1);
     assert_eq!(allocated_bytes(), limit);
     set_allocation_limit(0);
+}
+
+fn load_encoder() {
+    use mmh3_core::tensor::Tensor;
+    use mmh3_metal::video_encoder::{MetalVideoEncoder, Temporal};
+
+    let file = SafeTensors::open(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/video_encoder_tiny.safetensors"
+    )))
+    .unwrap();
+    let clip = Tensor::load(&file, file.get("input.pixels").unwrap()).unwrap();
+    let shape = clip.shape[1..].to_vec();
+    let pixels = shape.iter().product::<usize>();
+    let picture = Tensor::new(shape, clip.data[..pixels].to_vec());
+    for temporal in [Temporal::Frame, Temporal::Clip] {
+        let load = || MetalVideoEncoder::load(&file, temporal, 32, 16).unwrap();
+        let encode = |encoder: &MetalVideoEncoder| match temporal {
+            Temporal::Frame => encoder.encode_picture(&picture).unwrap().mean_latent(),
+            Temporal::Clip => encoder.encode_clip(&clip).unwrap().mean_latent(),
+        };
+        let encoder = load();
+        let limit = allocated_bytes();
+        let expected = encode(&encoder);
+        drop(encoder);
+
+        set_allocation_limit(limit);
+        let compact = load();
+        assert_eq!(allocated_bytes(), limit);
+        set_allocation_limit(0);
+        assert_eq!(encode(&compact), expected, "{temporal:?}");
+    }
 }
