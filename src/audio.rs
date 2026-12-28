@@ -8,6 +8,9 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_VORBIS,
+};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
@@ -73,10 +76,7 @@ fn decode(path: &Path) -> Result<Option<Decoded>, Box<dyn Error>> {
     };
     // Symphonia reports the whole media, so the edit list or the iTunes tag of an MP4, which hides
     // the priming a codec needs, is read separately.
-    let (mut delay, mut length) = (
-        track.delay.unwrap_or(0) as usize,
-        track.num_frames.map(|frames| frames as usize),
-    );
+    let mut length = track.num_frames.map(|frames| frames as usize);
     let track_id = track.id;
     let parameters = track
         .codec_params
@@ -88,9 +88,14 @@ fn decode(path: &Path) -> Result<Option<Decoded>, Box<dyn Error>> {
                 path.display()
             )
         })?;
-    // Apply the track trim once below. Otherwise MP3 and Vorbis decoders also remove it per packet.
+    // Symphonia trims MPEG audio and Vorbis during decoding. Disabling this would expose
+    // Vorbis priming in Matroska and MP3 padding after a dropped packet.
+    let mut delay = match parameters.codec {
+        CODEC_ID_MP1 | CODEC_ID_MP2 | CODEC_ID_MP3 | CODEC_ID_VORBIS => 0,
+        _ => track.delay.unwrap_or(0) as usize,
+    };
     let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(parameters, &AudioDecoderOptions::default().gapless(false))
+        .make_audio_decoder(parameters, &AudioDecoderOptions::default())
         .map_err(|error| format!("{}: {error}", path.display()))?;
 
     let mut planes: Vec<Vec<f32>> = Vec::new();
@@ -179,6 +184,9 @@ fn resample(planes: Vec<Vec<f32>>, rate: usize) -> Result<Vec<Vec<f32>>, Box<dyn
     if rate == 0 {
         return Err("audio sample rate must be positive".into());
     }
+    if planes.iter().flatten().any(|value| !value.is_finite()) {
+        return Err("non-finite reference audio before resampling".into());
+    }
     let source = planes[0].len();
     let target = usize::try_from(source as u128 * SAMPLE_RATE as u128 / rate as u128)?;
     if target == 0 {
@@ -253,10 +261,38 @@ mod tests {
         stream[33..42].copy_from_slice(b"LAME3.100");
         // Two 12-bit fields encode 576 samples of priming and 1,152 samples of padding.
         stream[54..57].copy_from_slice(&[0x24, 0x04, 0x80]);
-        std::fs::write(&path, stream).unwrap();
+        std::fs::write(&path, &stream).unwrap();
         let read = load_audio(&path).unwrap();
         assert_eq!(read.shape, vec![2, 5 * 1152 - 576 - 1152]);
         assert!(read.data.iter().all(|&sample| sample == 0.0));
+
+        // Damage the middle frame. Its loss must not expose the final packet's padding.
+        stream[3 * 576 + 6..3 * 576 + 12].fill(0xff);
+        std::fs::write(&path, stream).unwrap();
+        assert_eq!(
+            load_audio(&path).unwrap().shape,
+            vec![2, 4 * 1152 - 576 - 1152]
+        );
+    }
+
+    #[test]
+    fn vorbis_starts_on_the_same_sample_in_ogg_and_matroska() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        // The same 32 kHz packets carry an impulse at 250 ms. Only Ogg declares the end padding.
+        let ogg = load_audio(&fixtures.join("impulse.ogg")).unwrap();
+        let mkv = load_audio(&fixtures.join("impulse.mka")).unwrap();
+        assert_eq!(ogg.shape, vec![2, 32_000]);
+        assert_eq!(mkv.shape, vec![2, 32_832]);
+        let peak = ogg.data[..32_000]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .unwrap()
+            .0;
+        assert_eq!(peak, 8_000);
+        for (a, b) in ogg.data.chunks(32_000).zip(mkv.data.chunks(32_832)) {
+            assert_eq!(a, &b[..a.len()]);
+        }
     }
 
     #[test]
@@ -323,6 +359,7 @@ mod tests {
 
     #[test]
     fn rejects_short_or_unbounded_inputs_before_creating_fft_plans() {
+        assert!(resample(vec![vec![f32::NAN; 48]; CHANNELS], 48_000).is_err());
         for rate in [0, 48_000, 1_000_000_001] {
             assert!(resample(vec![vec![0.0]; CHANNELS], rate).is_err());
         }
