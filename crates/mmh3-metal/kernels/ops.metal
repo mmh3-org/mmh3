@@ -597,8 +597,18 @@ kernel void video_write_frames(device const float *canvas [[buffer(0)]],
     out[(c * p[3] + p[7] + f) * plane + pixel] = clamp(value * scale[c] + mean[c], 0.0f, 1.0f);
 }
 
+// A row's value at `c`, or with `gated` SwiGLU of its gate at `c` and its up half at `cols` + `c`,
+// as the swiglu kernel computes it.
+float gated_value(device const float *row, uint c, uint cols, uint gated) {
+    if (!gated)
+        return row[c];
+    const float gate = row[c];
+    return gate / (1 + exp(-gate)) * row[cols + c];
+}
+
 // One group per activation row. Normalizing before conversion avoids FP16 overflow
-// and gives INT8 a symmetric per-token scale. All-zero rows use unit scale.
+// and gives INT8 a symmetric per-token scale. All-zero rows use unit scale. With p[2],
+// computes SwiGLU of the row's two halves before packing (matching swiglu + pack_linear_input).
 kernel void pack_linear_input(device const float *x [[buffer(0)]],
                               device uchar *packed [[buffer(1)]],
                               device float *scales [[buffer(2)]], constant uint *p [[buffer(3)]],
@@ -606,11 +616,24 @@ kernel void pack_linear_input(device const float *x [[buffer(0)]],
                               uint tid [[thread_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]],
                               uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint PLAIN_KEEP = 16;
     threadgroup float maxima[8];
-    const uint cols = p[0];
-    float maximum = 0;
-    for (uint j = tid; j < cols; j += 256)
-        maximum = max(maximum, abs(x[row * cols + j]));
+    const uint cols = p[0], gated = p[2];
+    device const float *in = x + size_t(row) * size_t(cols) * (gated ? 2 : 1);
+    const bool kept = cols <= PLAIN_KEEP * 256;
+    float v[PLAIN_KEEP], maximum = 0;
+    if (kept) {
+        _Pragma("clang loop unroll(full)") for (uint k = 0; k < PLAIN_KEEP; ++k) {
+            const uint j = tid + k * 256;
+            if (j >= cols)
+                continue;
+            v[k] = gated_value(in, j, cols, gated);
+            maximum = max(maximum, abs(v[k]));
+        }
+    } else {
+        for (uint j = tid; j < cols; j += 256)
+            maximum = max(maximum, abs(gated_value(in, j, cols, gated)));
+    }
     maximum = simd_max(maximum);
     if (lane == 0)
         maxima[sg] = maximum;
@@ -619,13 +642,27 @@ kernel void pack_linear_input(device const float *x [[buffer(0)]],
     const float scale = maximum == 0 ? 1.0f : maximum;
     if (tid == 0)
         scales[row] = p[1] ? scale / 127.0f : scale;
-    for (uint j = tid; j < cols; j += 256) {
-        const uint i = row * cols + j;
-        const float normalized = x[i] / scale;
-        if (p[1])
-            ((device char *)packed)[i] = char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
-        else
-            ((device half *)packed)[i] = half(normalized);
+    if (kept) {
+        _Pragma("clang loop unroll(full)") for (uint k = 0; k < PLAIN_KEEP; ++k) {
+            const uint j = tid + k * 256;
+            if (j >= cols)
+                continue;
+            const size_t i = size_t(row) * size_t(cols) + j;
+            const float normalized = v[k] / scale;
+            if (p[1])
+                ((device char *)packed)[i] = char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
+            else
+                ((device half *)packed)[i] = half(normalized);
+        }
+    } else {
+        for (uint j = tid; j < cols; j += 256) {
+            const size_t i = size_t(row) * size_t(cols) + j;
+            const float normalized = gated_value(in, j, cols, gated) / scale;
+            if (p[1])
+                ((device char *)packed)[i] = char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
+            else
+                ((device half *)packed)[i] = half(normalized);
+        }
     }
 }
 
@@ -787,15 +824,6 @@ void hadamard_registers(thread float *x, uint lane) {
     }
     for (uint j = 0; j < 8; ++j)
         x[j] *= 1.0f / 16.0f;
-}
-
-// A row's value at `c`, or with `gated` SwiGLU of its gate at `c` and its up half at `cols` + `c`,
-// as the swiglu kernel computes it.
-float gated_value(device const float *row, uint c, uint cols, uint gated) {
-    if (!gated)
-        return row[c];
-    const float gate = row[c];
-    return gate / (1 + exp(-gate)) * row[cols + c];
 }
 
 // hadamard and pack_linear_input in one pass over a row: the first pass rotates each block to find

@@ -81,7 +81,7 @@ impl Memory {
         self.device.run(
             "pack_linear_input",
             &[&rotated.buffer, &packed, &scales.buffer],
-            &[cols as u32, 1],
+            &[cols as u32, 1, 0],
             rows,
             true,
         )?;
