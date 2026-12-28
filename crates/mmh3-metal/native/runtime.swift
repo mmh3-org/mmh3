@@ -30,6 +30,8 @@ private final class Context {
     lazy var fragmentLayout = probeFragments()
     var pipelines: [String: MTLComputePipelineState] = [:]
     var pending: MTLCommandBuffer?
+    var activeEncoder: MTLComputeCommandEncoder?
+    var activePipeline: MTLComputePipelineState?
     var operations = 0
     var allocatedSinceSync = 0
     var products: [String: MPSMatrixMultiplication] = [:]
@@ -38,15 +40,16 @@ private final class Context {
     /// Committed batches not known to be done, oldest first, each with the buffers let go of while
     /// it or one before it could still read them, which are free once it completes.
     var inFlight: [(command: MTLCommandBuffer, retired: [MTLBuffer])] = []
-    let inFlightLimit = 2
+    let inFlightLimit = 3
     var pooledBytes = 0 {
         didSet { pooled(pooledBytes - oldValue) }
     }
 
-    // The pool holds buffers up to half of what the device recommends one process fill, up to 8 GB.
-    // A DiT block allocates the same few outputs of gigabytes each, and a fresh one costs its pages
-    // on first touch, so the pool gains most when it holds all of them.
+    // The pool holds buffers up to a quarter of what the device recommends one process fill, up to
+    // 8 GB. A DiT block allocates the same few outputs of hundreds of megabytes each, and a fresh
+    // one costs its pages on first touch, so the pool gains most when it holds them across steps.
     let poolLimit: Int
+    let syncBudget: Int
     var submissions: UInt64 = 0
     var allocations: UInt64 = 0
     var reuses: UInt64 = 0
@@ -62,7 +65,8 @@ private final class Context {
 
         self.device = device
         self.queue = queue
-        poolLimit = min(Int(device.recommendedMaxWorkingSetSize) / 2, 8 << 30)
+        poolLimit = min(Int(device.recommendedMaxWorkingSetSize) / 4, 8 << 30)
+        syncBudget = min(max(256 << 20, poolLimit / 8), 512 << 20)
         let options = MTLCompileOptions()
         options.mathMode = .safe
         library = try device.makeLibrary(source: source, options: options)
@@ -133,9 +137,31 @@ private final class Context {
         return command
     }
 
+    func endActiveEncoder() {
+        if let encoder = activeEncoder {
+            encoder.endEncoding()
+            activeEncoder = nil
+            activePipeline = nil
+        }
+    }
+
+    func computeEncoder() throws -> MTLComputeCommandEncoder {
+        if let activeEncoder {
+            return activeEncoder
+        }
+        let command = try self.command()
+        guard let encoder = command.makeComputeCommandEncoder() else {
+            throw BridgeError.message("Could not create Metal compute command")
+        }
+        activeEncoder = encoder
+        activePipeline = nil
+        return encoder
+    }
+
     /// Commits the batch being encoded, if any, without waiting for it, and waits for the oldest
     /// batches until no more than `limit` are in flight.
     func flush(leaving limit: Int) throws {
+        endActiveEncoder()
         if let executionError {
             throw executionError
         }
@@ -172,7 +198,7 @@ private final class Context {
 
     func encoded() throws {
         operations += 1
-        if operations >= 64 {
+        if operations >= 128 {
             try flush(leaving: inFlightLimit)
         }
     }
@@ -184,12 +210,12 @@ private final class Context {
         // The oldest free buffers make room in bytes and in number, so a text encoder's many small
         // outputs cannot crowd out the DiT's. Retired buffers stay, since the GPU may still read
         // them.
-        while pooledBytes + buffer.length > poolLimit || reusable.count + retired.count >= 128,
+        while pooledBytes + buffer.length > poolLimit || reusable.count + retired.count >= 256,
               !reusable.isEmpty
         {
             pooledBytes -= reusable.removeFirst().length
         }
-        guard pooledBytes + buffer.length <= poolLimit, reusable.count + retired.count < 128
+        guard pooledBytes + buffer.length <= poolLimit, reusable.count + retired.count < 256
         else {
             return
         }
@@ -459,12 +485,6 @@ func metalAlloc(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: Unsafe
                 if let error = ctx.executionError {
                     throw error
                 }
-
-                // The batches before this one hand back the buffers let go of while they ran, so
-                // an allocation this large waits for them, but not for the batch being encoded.
-                if ctx.pending != nil, ctx.allocatedSinceSync + bytes > 256 * 1024 * 1024 {
-                    try ctx.flush(leaving: 1)
-                }
             } catch {
                 _ = fail(error)
                 return nil
@@ -476,27 +496,86 @@ func metalAlloc(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: Unsafe
                 ctx.pooledBytes -= bytes
                 ctx.reuses += 1
             } else {
-                // Pooled buffers count as free, so they go before an allocation takes the device
-                // past what one process should fill.
-                let share = Int(ctx.device.recommendedMaxWorkingSetSize)
-                while !ctx.reusable.isEmpty, ctx.device.currentAllocatedSize + bytes > share {
-                    ctx.pooledBytes -= ctx.reusable.removeFirst().length
+                // Only flush on a pool miss when fresh allocations since the last sync exceed the
+                // budget; waiting for older in-flight batches returns retired buffers for reuse.
+                if (ctx.pending != nil || !ctx.inFlight.isEmpty),
+                   ctx.allocatedSinceSync + bytes > ctx.syncBudget
+                {
+                    do {
+                        try ctx.flush(leaving: 1)
+                    } catch {
+                        _ = fail(error)
+                        return nil
+                    }
                 }
-                guard let allocated = ctx.device.makeBuffer(length: bytes, options: .storageModeShared)
-                else {
-                    _ = fail(
-                        BridgeError.message("Metal buffer allocation failed (\(bytes) bytes)"),
-                        outOfMemory: true
-                    )
-                    return nil
-                }
+                if let index = ctx.reusable.lastIndex(where: { $0.length == bytes }) {
+                    result = ctx.reusable.remove(at: index)
+                    ctx.pooledBytes -= bytes
+                    ctx.reuses += 1
+                } else {
+                    // Pooled buffers count as free, so they go before an allocation takes the
+                    // device past what one process should fill. If in-flight batches still pin
+                    // buffers over the working-set limit, drain them once before allocating.
+                    let share = Int(ctx.device.recommendedMaxWorkingSetSize)
+                    let evictToFit = {
+                        while !ctx.reusable.isEmpty, ctx.device.currentAllocatedSize + bytes > share {
+                            ctx.pooledBytes -= ctx.reusable.removeFirst().length
+                        }
+                    }
+                    evictToFit()
+                    if ctx.device.currentAllocatedSize + bytes > share,
+                       ctx.pending != nil || !ctx.inFlight.isEmpty
+                    {
+                        do {
+                            try ctx.synchronize()
+                        } catch {
+                            _ = fail(error)
+                            return nil
+                        }
+                    }
+                    if let index = ctx.reusable.lastIndex(where: { $0.length == bytes }) {
+                        result = ctx.reusable.remove(at: index)
+                        ctx.pooledBytes -= bytes
+                        ctx.reuses += 1
+                    } else {
+                        evictToFit()
+                        var allocated = ctx.device.makeBuffer(
+                            length: bytes, options: .storageModeShared
+                        )
+                        if allocated == nil, ctx.pending != nil || !ctx.inFlight.isEmpty {
+                            do {
+                                try ctx.synchronize()
+                            } catch {
+                                _ = fail(error)
+                                return nil
+                            }
+                            if let index = ctx.reusable.lastIndex(where: { $0.length == bytes }) {
+                                allocated = ctx.reusable.remove(at: index)
+                                ctx.pooledBytes -= bytes
+                                ctx.reuses += 1
+                            } else {
+                                evictToFit()
+                                allocated = ctx.device.makeBuffer(
+                                    length: bytes, options: .storageModeShared
+                                )
+                            }
+                        }
+                        guard let buffer = allocated else {
+                            _ = fail(
+                                BridgeError.message("Metal buffer allocation failed (\(bytes) bytes)"),
+                                outOfMemory: true
+                            )
+                            return nil
+                        }
 
-                result = allocated
-                ctx.allocations += 1
-                ctx.peakBytes = max(ctx.peakBytes, UInt64(ctx.device.currentAllocatedSize))
+                        result = buffer
+                        ctx.allocations += 1
+                        ctx.allocatedSinceSync += bytes
+                        ctx.peakBytes = max(ctx.peakBytes, UInt64(ctx.device.currentAllocatedSize))
+                    }
+                }
             }
 
-            ctx.allocatedSinceSync += bytes
             if let data {
                 result.contents().copyMemory(from: data, byteCount: bytes)
                 // A model's weights go back to the device with the model rather than into the pool.
@@ -619,14 +698,15 @@ func metalDispatch(
                     throw BridgeError.message("Tiled attention requires 32-thread SIMD groups")
                 }
 
-                let command = try ctx.command()
-                guard groupSize <= pipeline.maxTotalThreadsPerThreadgroup,
-                      let encoder = command.makeComputeCommandEncoder()
-                else {
+                guard groupSize <= pipeline.maxTotalThreadsPerThreadgroup else {
                     throw BridgeError.message("Could not create Metal compute command")
                 }
+                let encoder = try ctx.computeEncoder()
 
-                encoder.setComputePipelineState(pipeline)
+                if ctx.activePipeline !== pipeline {
+                    encoder.setComputePipelineState(pipeline)
+                    ctx.activePipeline = pipeline
+                }
                 for i in 0 ..< count {
                     encoder.setBuffer(buffer(buffers[i]), offset: 0, index: i)
                 }
@@ -640,7 +720,6 @@ func metalDispatch(
                     encoder.dispatchThreads(grid, threadsPerThreadgroup: group)
                 }
 
-                encoder.endEncoding()
                 try ctx.encoded()
                 return 0
             } catch {
@@ -692,6 +771,7 @@ func metalMatmul(
                     ctx.products[key] = multiply
                 }
 
+                ctx.endActiveEncoder()
                 let command = try ctx.command()
                 multiply.encode(
                     commandBuffer: command, leftMatrix: left, rightMatrix: right, resultMatrix: result
