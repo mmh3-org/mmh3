@@ -66,8 +66,14 @@ impl DirectFile {
         // SAFETY: plain advice on an open descriptor. A file system that refuses it is read
         // through the cache.
         #[cfg(target_os = "macos")]
-        unsafe {
-            fcntl(file.as_raw_fd(), F_NOCACHE, 1);
+        {
+            let use_cache =
+                std::env::var_os("MMH3_USE_PAGE_CACHE").is_some_and(|v| !v.is_empty() && v != "0");
+            if !use_cache {
+                unsafe {
+                    fcntl(file.as_raw_fd(), F_NOCACHE, 1);
+                }
+            }
         }
         Ok(DirectFile {
             file,
