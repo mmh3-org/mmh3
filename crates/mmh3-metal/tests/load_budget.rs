@@ -1,0 +1,58 @@
+#![cfg(target_os = "macos")]
+//! The allocation limit is process-wide, so exercise the loaders in their own binary.
+
+use mmh3_core::safetensors::{SafeTensors, write_f32};
+use mmh3_metal::{allocated_bytes, dit::MetalDit, set_allocation_limit};
+use std::path::Path;
+
+#[test]
+fn loading_with_room_only_for_the_final_weights() {
+    let file = SafeTensors::open(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/dit_tiny.safetensors"
+    )))
+    .unwrap();
+    let mut dit = MetalDit::load(&file, "weight.").unwrap();
+    let weight = file.get("weight.blocks.0.attn.out_proj.weight").unwrap();
+    let [outputs, inputs] = weight.shape[..] else {
+        panic!("expected a matrix");
+    };
+    let rank = 3;
+    let path = std::env::temp_dir().join(format!(
+        "mmh3-metal-budget-{}.safetensors",
+        std::process::id()
+    ));
+    write_f32(
+        &path,
+        &[
+            (
+                "diffusion_model.blocks.0.attn.out_proj.lora_A.weight",
+                &[rank, inputs],
+                &vec![0.25; rank * inputs],
+            ),
+            (
+                "diffusion_model.blocks.0.attn.out_proj.lora_B.weight",
+                &[outputs, rank],
+                &vec![0.5; outputs * rank],
+            ),
+            ("diffusion_model.blocks.0.attn.out_proj.alpha", &[], &[1.0]),
+        ],
+        &[],
+    )
+    .unwrap();
+    let lora = SafeTensors::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let bytes = if dit.device().supports_tensor_ops() {
+        2
+    } else {
+        4
+    };
+    let limit = allocated_bytes() + bytes * rank * (inputs + outputs);
+    set_allocation_limit(limit - 1);
+    assert!(dit.add_lora(&lora, 0.5).unwrap_err().is_out_of_memory());
+    set_allocation_limit(limit);
+    assert_eq!(dit.add_lora(&lora, 0.5).unwrap(), 1);
+    assert_eq!(allocated_bytes(), limit);
+    set_allocation_limit(0);
+}

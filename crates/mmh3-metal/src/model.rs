@@ -3,6 +3,7 @@ use crate::{
     ops::{Array, Finish, Lora, PackedRows, Packing, convert, dtype_code},
 };
 use mmh3_core::{
+    numeric::f32_to_f16,
     safetensors::{DType, SafeTensors, TensorInfo, check_int8_convrot},
     streaming::{Arrangement, Files, UnitReader},
     tensor::Tensor,
@@ -82,8 +83,74 @@ enum Adapter {
 }
 
 impl Adapter {
+    fn load(
+        device: &Device,
+        file: &SafeTensors,
+        down: &TensorInfo,
+        up: &TensorInfo,
+        scale: f32,
+        convrot: bool,
+    ) -> Result<Self> {
+        let half = device.supports_tensor_ops();
+        let rank = down.shape[0];
+        let outputs = up.shape[0];
+        let d = down.element_count();
+        let u = up.element_count();
+        Self::check_sizes(d, u, half)?;
+
+        // Keep room for both FP32 matrices used by the rotation, its packed rows
+        // and scales, as well as the checkpoint and the final FP16 weights.
+        let rotation = if convrot { 9 * d + 4 * rank } else { 0 };
+        let staging = down.byte_count() + up.byte_count() + (d + u) * 2 + rotation;
+        if half && crate::streaming::fits(staging)? {
+            let (down, rotated) = {
+                let raw = Weight::floating(device, file, down)?;
+                let rotated = convrot
+                    .then(|| Self::rotate(raw.array(device)?))
+                    .transpose()?;
+                (raw.scaled_half(device, 1.0)?, rotated)
+            };
+            let up = Weight::floating(device, file, up)?.scaled_half(device, scale)?;
+            return Ok(Self::Fp16 {
+                down,
+                up,
+                rank,
+                outputs,
+                rotated,
+            });
+        }
+
+        let down = Tensor::load(file, down).map_err(Error::new)?;
+        let up = Tensor::load(file, up).map_err(Error::new)?;
+        Self::new(
+            device,
+            (&down.data, rank, down.shape[1]),
+            (&up.data, outputs, rank),
+            scale,
+            half,
+            convrot,
+        )
+    }
+
+    fn check_sizes(down: usize, up: usize, half: bool) -> Result<()> {
+        // The fused up projection uses signed offsets, even when its FP16 weights
+        // need no conversion.
+        let limit = if half {
+            i32::MAX as usize
+        } else {
+            u32::MAX as usize
+        };
+        if down == 0 || up == 0 || down > limit || up > limit {
+            return Err(Error::new("empty or oversized LoRA projection".into()));
+        }
+        Ok(())
+    }
+
+    fn rotate(down: Array) -> Result<PackedRows> {
+        down.rotate()?.pack(Packing::Plain, LinearPrecision::Int8)
+    }
+
     /// `down` is `rank × inputs` and `up` is `outputs × rank`, row-major.
-    #[cfg(test)]
     fn new(
         device: &Device,
         down: (&[f32], usize, usize),
@@ -92,43 +159,27 @@ impl Adapter {
         half: bool,
         convrot: bool,
     ) -> Result<Self> {
-        let weight = |(data, rows, cols)| -> Result<Weight> {
-            Ok(Weight {
-                buffer: Array::from_f32(device, rows, cols, data)?.buffer,
-                shape: vec![rows, cols],
-                dtype: DType::F32,
-            })
-        };
-        Self::from_weights(device, &weight(down)?, &weight(up)?, scale, half, convrot)
-    }
-
-    fn from_weights(
-        device: &Device,
-        down: &Weight,
-        up: &Weight,
-        scale: f32,
-        half: bool,
-        convrot: bool,
-    ) -> Result<Self> {
         if !half {
             return Ok(Self::Fp32 {
-                down: down.array(device)?,
-                up: up.array(device)?,
+                down: Array::from_f32(device, down.1, down.2, down.0)?,
+                up: Array::from_f32(device, up.1, up.2, up.0)?,
                 scale,
             });
         }
+
+        let halves = |values: &mut dyn Iterator<Item = f32>| -> Vec<u8> {
+            values.flat_map(|v| f32_to_f16(v).to_le_bytes()).collect()
+        };
+        let down_bytes = halves(&mut down.0.iter().copied());
+        let up_bytes = halves(&mut up.0.iter().map(|&v| v * scale));
         let rotated = convrot
-            .then(|| {
-                down.array(device)?
-                    .rotate()?
-                    .pack(Packing::Plain, LinearPrecision::Int8)
-            })
+            .then(|| Self::rotate(Array::from_f32(device, down.1, down.2, down.0)?))
             .transpose()?;
         Ok(Self::Fp16 {
-            down: down.scaled_half(device, 1.0)?,
-            up: up.scaled_half(device, scale)?,
-            rank: down.shape[0],
-            outputs: up.shape[0],
+            down: device.alloc(down_bytes.len(), Some(&down_bytes))?,
+            up: device.alloc(up_bytes.len(), Some(&up_bytes))?,
+            rank: down.1,
+            outputs: up.1,
             rotated,
         })
     }
@@ -1156,12 +1207,12 @@ impl Weights {
 
             adapters.push((
                 layer.to_owned(),
-                Adapter::from_weights(
+                Adapter::load(
                     &self.device,
-                    &Weight::floating(&self.device, file, down)?,
-                    &Weight::floating(&self.device, file, up)?,
+                    file,
+                    down,
+                    up,
                     strength * alpha.data[0] / down.shape[0] as f32,
-                    self.device.supports_tensor_ops(),
                     self.is_int8(layer) && shape[1].is_multiple_of(256),
                 )?,
             ));
@@ -1199,6 +1250,16 @@ fn gather_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_sizes_fit_the_indices_used_by_the_product() {
+        let long = 33_024 * 65_536;
+        let short = 256 * 65_536;
+        assert!(Adapter::check_sizes(short, long, true).is_err());
+        assert!(Adapter::check_sizes(long, short, true).is_err());
+        assert!(Adapter::check_sizes(short, long, false).is_ok());
+        assert!(Adapter::check_sizes(i32::MAX as usize, short, true).is_ok());
+    }
 
     #[test]
     fn adapter_weights_round_once_after_scaling() {
