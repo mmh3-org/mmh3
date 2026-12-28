@@ -410,12 +410,12 @@ impl MetalDit {
     fn attention(
         &self,
         project: &dyn Fn(&str) -> Result<Array>,
+        prepacked: Option<(&PackedRows, Option<&Array>)>,
         prefix: &str,
         angles: Option<&Array>,
         sparse: Option<BlockSparse>,
     ) -> Result<Array> {
         let c = &self.config;
-        let qkv = project(&format!("{prefix}.attn.qkv_proj"))?;
         let norm = |name: &str| -> Result<Array> {
             let name = format!("{prefix}.attn.{name}_norm");
             if self.weights.contains(&format!("{name}.bias")) {
@@ -423,17 +423,46 @@ impl MetalDit {
             }
             self.weights.vector(&format!("{name}.weight"))
         };
+        let (q_norm, k_norm) = (norm("q")?, norm("k")?);
         let half = attends_in_half(self.device(), self.weights.attention_precision, c.head_dim);
-        let inputs = qkv.attention_inputs(
-            c.heads,
-            (&norm("q")?, &norm("k")?),
-            c.norm_eps,
-            angles,
-            half,
-            false,
-            half && self.weights.attention_precision == AttentionPrecision::Int8
-                && c.head_dim == 128,
-        )?;
+        let int8 = half
+            && self.weights.attention_precision == AttentionPrecision::Int8
+            && c.head_dim == 128;
+        let qkv_name = format!("{prefix}.attn.qkv_proj");
+        let inputs = if let (Some((packed, normed)), true, false, 128) =
+            (prepacked, half, int8, c.head_dim)
+        {
+            match self.weights.qkv_prepacked(
+                packed,
+                normed,
+                &qkv_name,
+                c.heads,
+                (&q_norm, &k_norm),
+                c.norm_eps,
+                angles,
+            )? {
+                Some(inputs) => inputs,
+                None => project(&qkv_name)?.attention_inputs(
+                    c.heads,
+                    (&q_norm, &k_norm),
+                    c.norm_eps,
+                    angles,
+                    half,
+                    false,
+                    int8,
+                )?,
+            }
+        } else {
+            project(&qkv_name)?.attention_inputs(
+                c.heads,
+                (&q_norm, &k_norm),
+                c.norm_eps,
+                angles,
+                half,
+                false,
+                int8,
+            )?
+        };
         let attended = match sparse {
             Some(BlockSparse::Pass(sparse)) => {
                 let gate = format!("{prefix}.attn.to_gate_compress");
@@ -772,7 +801,13 @@ impl MetalDit {
                 pass.enter(layer)?;
             }
             let normed = w.norm(&text, &format!("{p}.norm1"), c.norm_eps)?;
-            text = text.add(&self.attention(&|name| w.linear(&normed, name), &p, None, None)?)?;
+            text = text.add(&self.attention(
+                &|name| w.linear(&normed, name),
+                None,
+                &p,
+                None,
+                None,
+            )?)?;
             text = text.add(&self.mlp(&w.norm(&text, &format!("{p}.norm2"), c.norm_eps)?, &p)?)?;
             if let Some(pass) = &mut pass {
                 pass.leave(layer);
@@ -1103,6 +1138,7 @@ impl MetalDit {
                 }
                 let attended = self.attention(
                     &|name| w.linear_prepacked(&packed, normed.as_ref(), name),
+                    Some((&packed, normed.as_ref())),
                     &p,
                     Some(&angles),
                     block_sparse(layer),
@@ -1132,6 +1168,7 @@ impl MetalDit {
                     Some(context) => self.sharded_attention(&norm, &p, Some(&angles), context)?,
                     None => self.attention(
                         &|name| w.linear(&norm, name),
+                        None,
                         &p,
                         Some(&angles),
                         block_sparse(layer),
@@ -1828,7 +1865,13 @@ mod tests {
         let x = Array::from_f32(&device, tokens, c.hidden, &values).unwrap();
 
         let whole = dit
-            .attention(&|name| dit.weights.linear(&x, name), "blocks.0", None, None)
+            .attention(
+                &|name| dit.weights.linear(&x, name),
+                None,
+                "blocks.0",
+                None,
+                None,
+            )
             .unwrap()
             .to_f32()
             .unwrap();

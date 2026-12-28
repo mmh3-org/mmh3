@@ -1450,6 +1450,124 @@ impl PackedRows {
         )
     }
 
+    pub(crate) fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// Whether `qkv_attention_inputs` can run `mpp_int8_qkv_inside` for these rows and `heads`
+    /// 128-dim attention heads.
+    pub(crate) fn can_fuse_qkv(&self, heads: usize) -> bool {
+        let Some(inner) = heads.checked_mul(128) else {
+            return false;
+        };
+        let Some(outputs) = inner.checked_mul(3) else {
+            return false;
+        };
+        self.precision == LinearPrecision::Int8
+            && heads > 0
+            && self.scales.device().supports_tensor_ops()
+            && self.rows >= INT8_GROUP.0
+            && self.cols > 0
+            && self.cols.is_multiple_of(INT8_PRODUCT_DEPTH)
+            && self.cols <= i32::MAX as usize / 16256
+            && self
+                .rows
+                .checked_mul(self.cols)
+                .is_some_and(|n| n <= i32::MAX as usize)
+            && outputs
+                .checked_mul(self.cols)
+                .is_some_and(|n| n <= i32::MAX as usize)
+            && self
+                .rows
+                .checked_mul(inner)
+                .is_some_and(|n| n <= i32::MAX as usize)
+    }
+
+    /// Fused INT8 qkv_proj + per-head Q/K RMSNorm + RoPE + FP16 packing for 128-dim heads.
+    /// Produces `AttentionInputs` directly without materializing the FP32 qkv projection matrix.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qkv_attention_inputs(
+        &self,
+        weight: &Buffer,
+        heads: usize,
+        (q_norm, k_norm): (&Array, &Array),
+        epsilon: f32,
+        angles: Option<&Array>,
+        finish: Finish,
+    ) -> Result<AttentionInputs> {
+        const HEAD_DIM: usize = 128;
+        let inner = heads
+            .checked_mul(HEAD_DIM)
+            .ok_or_else(|| Error::new("invalid fused QKV head count".into()))?;
+        let outputs = inner
+            .checked_mul(3)
+            .ok_or_else(|| Error::new("invalid fused QKV output width".into()))?;
+        let pairs = angles.map_or(0, |a| a.cols);
+        if !self.can_fuse_qkv(heads)
+            || outputs.checked_mul(self.cols) != Some(weight.0.bytes)
+            || finish.addend.is_some()
+            || finish.swiglu
+            || q_norm.len() != HEAD_DIM
+            || k_norm.len() != HEAD_DIM
+            || angles.is_some_and(|a| a.rows != self.rows || 2 * pairs > HEAD_DIM)
+        {
+            return Err(Error::new("invalid fused QKV attention shapes".into()));
+        }
+        finish.check(self.rows, outputs)?;
+        let device = self.scales.device();
+        let bytes = self.rows * inner * 2;
+        let (query, key, value) = (
+            device.alloc(bytes, None)?,
+            device.alloc(bytes, None)?,
+            device.alloc(bytes, None)?,
+        );
+        let unused = &self.scales.buffer;
+        let (mid, up, rank) = match &finish.lora {
+            Some(lora) => (&lora.mid.buffer, lora.up, lora.mid.cols),
+            None => (unused, unused, 0),
+        };
+        device.run(
+            "mpp_int8_qkv_inside",
+            &[
+                &self.buffer,
+                weight,
+                &self.scales.buffer,
+                finish.scales.map_or(unused, |s| &s.buffer),
+                finish.bias.map_or(unused, |b| &b.buffer),
+                mid,
+                up,
+                &q_norm.buffer,
+                &k_norm.buffer,
+                &angles.unwrap_or(q_norm).buffer,
+                &query,
+                &key,
+                &value,
+            ],
+            &[
+                self.rows as u32,
+                heads as u32,
+                self.cols as u32,
+                finish.flags(),
+                rank as u32,
+                INT8_PRODUCT_BAND,
+                pairs as u32,
+                epsilon.to_bits(),
+            ],
+            self.rows.div_ceil(INT8_PRODUCT_TILE) * (3 * heads),
+            true,
+        )?;
+        Ok(AttentionInputs {
+            query,
+            key,
+            value,
+            rows: self.rows,
+            heads,
+            dim: HEAD_DIM,
+            half: true,
+            quantized: None,
+        })
+    }
+
     /// The product of these FP16 rows with FP16 `weight` of `outputs` rows, plus `bias`, on the
     /// matrix units: `mpp_fp16` for a model whose weights are FP16 rather than INT8.
     pub(crate) fn product_half(
@@ -1812,6 +1930,125 @@ pub(crate) fn convert(
 mod tests {
     use super::*;
     use mmh3_core::numeric::{f32_to_bf16, f32_to_f16};
+
+    /// `mpp_int8_qkv_inside` matches separate `mpp_int8_inside` + `attention_inputs` bit-for-bit
+    /// across edge row counts (including `M == 64`, `64 < M < 128`, `band > 0`), `pairs == 64`,
+    /// bias, and FP16 LoRA (aligned and unaligned ranks).
+    #[test]
+    fn fused_qkv_matches_unfused_projection_and_attention_inputs() {
+        let device = Device::new().unwrap();
+        if !device.supports_tensor_ops() {
+            return;
+        }
+        let (cols, heads, dim) = (512, 3, 128);
+        let inner = heads * dim;
+        let outputs = 3 * inner;
+        let fill = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i * seed + 7) % 89) as f32 / 44.0 - 1.0)
+                .collect()
+        };
+        let weight_bytes: Vec<u8> = (0..outputs * cols)
+            .map(|i| (((i * 19 + 5) % 251) as i32 - 125) as i8 as u8)
+            .collect();
+        let weight = device
+            .alloc(weight_bytes.len(), Some(&weight_bytes))
+            .unwrap();
+        let out_scales = Array::from_f32(&device, 1, outputs, &fill(outputs, 11)).unwrap();
+        let bias = Array::from_f32(&device, 1, outputs, &fill(outputs, 29)).unwrap();
+        let q_norm = Array::from_f32(&device, 1, dim, &fill(dim, 17)).unwrap();
+        let k_norm = Array::from_f32(&device, 1, dim, &fill(dim, 13)).unwrap();
+        let read_bytes = |buf: &Buffer| -> Vec<u8> { buf.to_bytes().unwrap() };
+
+        for (rows, pairs, use_bias, lora_rank) in [
+            (64usize, 0usize, false, 0usize),
+            (100, 64, true, 0),
+            (150, 48, false, 0),
+            (150, 48, true, 16),
+            (150, 48, false, 12),
+            (1100, 48, true, 0),
+        ] {
+            let x = Array::from_f32(&device, rows, cols, &fill(rows * cols, 23)).unwrap();
+            let packed = x.pack(Packing::Rotate, LinearPrecision::Int8).unwrap();
+            let angles = (pairs > 0)
+                .then(|| Array::from_f32(&device, rows, pairs, &fill(rows * pairs, 7)).unwrap());
+            let (mid_a, mid_b, up_buf) = if lora_rank > 0 {
+                let mid_vals = fill(rows * lora_rank, 37);
+                let up_vals: Vec<u8> = fill(outputs * lora_rank, 41)
+                    .into_iter()
+                    .flat_map(|v| f32_to_f16(v).to_le_bytes())
+                    .collect();
+                (
+                    Some(Array::from_f32(&device, rows, lora_rank, &mid_vals).unwrap()),
+                    Some(Array::from_f32(&device, rows, lora_rank, &mid_vals).unwrap()),
+                    Some(device.alloc(up_vals.len(), Some(&up_vals)).unwrap()),
+                )
+            } else {
+                (None, None, None)
+            };
+            let qkv = packed
+                .product(
+                    &weight,
+                    outputs,
+                    Finish {
+                        scales: Some(&out_scales),
+                        bias: use_bias.then_some(&bias),
+                        addend: None,
+                        lora: mid_a.map(|mid| Lora {
+                            mid,
+                            up: up_buf.as_ref().unwrap(),
+                        }),
+                        swiglu: false,
+                    },
+                )
+                .unwrap();
+            let expected = qkv
+                .attention_inputs(
+                    heads,
+                    (&q_norm, &k_norm),
+                    1e-5,
+                    angles.as_ref(),
+                    true,
+                    false,
+                    false,
+                )
+                .unwrap();
+            let got = packed
+                .qkv_attention_inputs(
+                    &weight,
+                    heads,
+                    (&q_norm, &k_norm),
+                    1e-5,
+                    angles.as_ref(),
+                    Finish {
+                        scales: Some(&out_scales),
+                        bias: use_bias.then_some(&bias),
+                        addend: None,
+                        lora: mid_b.map(|mid| Lora {
+                            mid,
+                            up: up_buf.as_ref().unwrap(),
+                        }),
+                        swiglu: false,
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                read_bytes(&got.query),
+                read_bytes(&expected.query),
+                "query mismatch (rows={rows}, pairs={pairs}, bias={use_bias}, rank={lora_rank})"
+            );
+            assert_eq!(
+                read_bytes(&got.key),
+                read_bytes(&expected.key),
+                "key mismatch (rows={rows}, pairs={pairs}, bias={use_bias}, rank={lora_rank})"
+            );
+            assert_eq!(
+                read_bytes(&got.value),
+                read_bytes(&expected.value),
+                "value mismatch (rows={rows}, pairs={pairs}, bias={use_bias}, rank={lora_rank})"
+            );
+        }
+    }
 
     /// The fused pass gives what slicing the projection, normalizing, rotating and attending give
     /// one step at a time, in both precisions and with and without angles.
