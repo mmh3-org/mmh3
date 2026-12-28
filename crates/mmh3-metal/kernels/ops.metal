@@ -22,6 +22,12 @@ kernel void convert_float(device const uchar *x [[buffer(0)]], device float *y [
         y[i] = load_value(x, i + p[2], p[1]);
 }
 
+kernel void scaled_half_weight(device const uchar *x [[buffer(0)]], device half *y [[buffer(1)]],
+                               constant uint *p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < p[0])
+        y[i] = half(load_value(x, i, p[1]) * as_type<float>(p[2]));
+}
+
 kernel void binary_op(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]],
                       device float *y [[buffer(2)]], constant uint *p [[buffer(3)]],
                       uint i [[thread_position_in_grid]]) {
