@@ -41,7 +41,12 @@ pub fn load_audio_if_any(path: &Path) -> Result<Option<Tensor>, Box<dyn Error>> 
     let mut data = Vec::with_capacity(CHANNELS * samples);
     for channel in &waveform {
         // Float files may carry samples outside the range the VAE was trained on.
-        data.extend(channel.iter().map(|value| value.clamp(-1.0, 1.0)));
+        for &value in channel {
+            if !value.is_finite() {
+                return Err(format!("{}: non-finite reference audio", path.display()).into());
+            }
+            data.push(value.clamp(-1.0, 1.0));
+        }
     }
     Ok(Some(Tensor::new(vec![CHANNELS, samples], data)))
 }
@@ -83,8 +88,9 @@ fn decode(path: &Path) -> Result<Option<Decoded>, Box<dyn Error>> {
                 path.display()
             )
         })?;
+    // Apply the track trim once below. Otherwise MP3 and Vorbis decoders also remove it per packet.
     let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(parameters, &AudioDecoderOptions::default())
+        .make_audio_decoder(parameters, &AudioDecoderOptions::default().gapless(false))
         .map_err(|error| format!("{}: {error}", path.display()))?;
 
     let mut planes: Vec<Vec<f32>> = Vec::new();
@@ -128,7 +134,7 @@ fn decode(path: &Path) -> Result<Option<Decoded>, Box<dyn Error>> {
             channel.extend_from_slice(decoded);
         }
     }
-    if rate == 0 || planes.iter().all(|channel| channel.is_empty()) {
+    if rate == 0 || planes.is_empty() {
         return Err(format!("{}: the audio track has no samples", path.display()).into());
     }
     if let Ok(Some((skip, samples))) = mmh3_input::mp4::audio_trim_for(path, track_id, rate as u32)
@@ -141,6 +147,9 @@ fn decode(path: &Path) -> Result<Option<Decoded>, Box<dyn Error>> {
         if let Some(length) = length {
             channel.truncate(length);
         }
+    }
+    if planes[0].is_empty() {
+        return Err(format!("{}: the audio track has no samples", path.display()).into());
     }
     Ok(Some(Decoded { planes, rate }))
 }
@@ -228,6 +237,45 @@ mod tests {
         let mut writer = BufWriter::new(file);
         write_wav(&mut writer, waveform, rate).unwrap();
         path
+    }
+
+    #[test]
+    fn trims_mp3_priming_and_padding_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("silence.mp3");
+        // An Info frame and five silent MPEG-1 Layer III frames, mono at 32 kHz and 128 kbps.
+        let mut frame = [0; 576];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x98, 0xc0]);
+        let mut stream = frame.repeat(6);
+        stream[21..25].copy_from_slice(b"Info");
+        stream[25..29].copy_from_slice(&1u32.to_be_bytes());
+        stream[29..33].copy_from_slice(&5u32.to_be_bytes());
+        stream[33..42].copy_from_slice(b"LAME3.100");
+        // Two 12-bit fields encode 576 samples of priming and 1,152 samples of padding.
+        stream[54..57].copy_from_slice(&[0x24, 0x04, 0x80]);
+        std::fs::write(&path, stream).unwrap();
+        let read = load_audio(&path).unwrap();
+        assert_eq!(read.shape, vec![2, 5 * 1152 - 576 - 1152]);
+        assert!(read.data.iter().all(|&sample| sample == 0.0));
+    }
+
+    #[test]
+    fn rejects_non_finite_float_audio_and_clips_finite_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("float.wav");
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.5, -1.5] {
+            let mut wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x03\0\x01\0".to_vec();
+            wav.extend_from_slice(&32_000u32.to_le_bytes());
+            wav.extend_from_slice(&128_000u32.to_le_bytes());
+            wav.extend_from_slice(b"\x04\0\x20\0data\x04\0\0\0");
+            wav.extend_from_slice(&value.to_le_bytes());
+            std::fs::write(&path, wav).unwrap();
+            if value.is_finite() {
+                assert_eq!(load_audio(&path).unwrap().data, vec![value.signum(); 2]);
+            } else {
+                assert!(load_audio(&path).is_err());
+            }
+        }
     }
 
     #[test]
