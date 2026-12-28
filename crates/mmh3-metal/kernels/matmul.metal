@@ -795,6 +795,149 @@ INT8_PRODUCT(mpp_int8_halves, false, true)
 INT8_PRODUCT(mpp_int8_halves_inside, true, true)
 #undef INT8_PRODUCT
 
+// Fused INT8 qkv_proj + per-head Q/K RMSNorm + RoPE + FP16 packing for 128-dim heads.
+// Each 128 × 128 output tile is one complete attention head (`tensor = col_tile / heads`,
+// `head = col_tile % heads`), so V writes FP16 directly from registers and Q/K normalize and
+// rotate 16 rows at a time in 16 KB of threadgroup memory without writing the FP32 qkv matrix.
+[[kernel, max_total_threads_per_threadgroup(256)]] void mpp_int8_qkv_inside(
+    device int8_t *a [[buffer(0)]], device int8_t *b [[buffer(1)]],
+    device const float *scales [[buffer(2)]], device const float *outputs [[buffer(3)]],
+    device const float *bias [[buffer(4)]], device float *mid [[buffer(5)]],
+    device half *up [[buffer(6)]], device const float *q_norm [[buffer(7)]],
+    device const float *k_norm [[buffer(8)]], device const float *angles [[buffer(9)]],
+    device half *q [[buffer(10)]], device half *k [[buffer(11)]], device half *v [[buffer(12)]],
+    constant uint *p [[buffer(13)]], uint g [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr int GROUP_COLUMNS = PRODUCT_TILE / PRODUCT_GROUP_COLS;
+    threadgroup float head_tile[2][FRAGMENT][128];
+
+    const int M = int(p[0]), heads = int(p[1]), K = int(p[2]), rank = int(p[4]);
+    const uint flags = p[3];
+    const int N = 3 * heads * 128;
+    const int tiles = 3 * heads;
+    const int row_tiles = (M + PRODUCT_TILE - 1) / PRODUCT_TILE, BAND = max(int(p[5]), 1);
+    const int band = int(g) / (BAND * tiles), in_band = int(g) % (BAND * tiles);
+    const int band_rows = min(BAND, row_tiles - band * BAND);
+    const int col_tile = in_band / band_rows;
+    const int tensor = col_tile / heads, head = col_tile % heads;
+    const int row_group = int(simd / GROUP_COLUMNS), col_group = int(simd % GROUP_COLUMNS);
+    const int own_row =
+        (band * BAND + in_band % band_rows) * PRODUCT_TILE + row_group * PRODUCT_GROUP_ROWS;
+    const int col = col_tile * PRODUCT_TILE + col_group * PRODUCT_GROUP_COLS;
+    const int row = min(own_row, M - PRODUCT_GROUP_ROWS);
+    const int rows = M - row, cols = N - col;
+    const short2 at = fragment_coord(lane);
+
+    vec<int, 8> acc[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAGMENT_COLS];
+    _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
+        _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
+            acc[m][n] = 0;
+    device const int8_t *left = a + max(row, 0) * K, *right = b + col * K;
+    for (int depth = 0; depth < K; depth += PRODUCT_DEPTH) {
+        threadgroup_barrier(mem_flags::mem_none);
+        product_whole_depth(acc, left + depth, right + depth, K, at, FRAGMENT);
+    }
+
+    fragment_float result[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAGMENT_COLS];
+    _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m) {
+        _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n) {
+            _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
+                const int r = row + m * FRAGMENT + at.y + i * 8;
+                const float row_scale = r < M ? scales[r] : 0.0f;
+                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
+                    const int column = col + n * FRAGMENT + at.x + fragment_column(j);
+                    float value = float(acc[m][n][i * 4 + j]) * row_scale;
+                    if (flags & SCALE_OUTPUTS)
+                        value *= outputs[column];
+                    if (flags & ADD_BIAS)
+                        value += bias[column];
+                    result[m][n][i * 4 + j] = value;
+                }
+            }
+        }
+    }
+    if (flags & ADD_LORA) {
+        if (rank % FRAGMENT == 0)
+            lora_up<false>(result, mid, up, rank, row, col, rows, cols, at, FRAGMENT);
+        else
+            lora_up<true>(result, mid, up, rank, row, col, rows, cols, at, FRAGMENT);
+    }
+
+    if (tensor == 2) {
+        _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m) {
+            _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n) {
+                _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
+                    const int r = row + m * FRAGMENT + at.y + i * 8;
+                    if (r >= own_row && r < M) {
+                        const size_t base = (size_t(r) * size_t(heads) + size_t(head)) * 128;
+                        _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
+                            const int d = col_group * PRODUCT_GROUP_COLS + n * FRAGMENT + at.x +
+                                          fragment_column(j);
+                            v[base + size_t(d)] = half(result[m][n][i * 4 + j]);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const uint pairs = p[6];
+    const float epsilon = as_type<float>(p[7]);
+    device const float *norm_w = tensor == 0 ? q_norm : k_norm;
+    device half *out = tensor == 0 ? q : k;
+    for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m) {
+        _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n) {
+            _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
+                const int local_r = at.y + i * 8;
+                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
+                    const int local_c =
+                        col_group * PRODUCT_GROUP_COLS + n * FRAGMENT + at.x + fragment_column(j);
+                    head_tile[row_group][local_r][local_c] = result[m][n][i * 4 + j];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int rr = 0; rr < 4; ++rr) {
+            const int local_r = col_group * 4 + rr;
+            const int r = row + m * FRAGMENT + local_r;
+            if (r >= own_row && r < M) {
+                float x[4], squares = 0.0f;
+                for (uint c = 0; c < 4; ++c) {
+                    const uint d = lane + c * 32;
+                    x[c] = head_tile[row_group][local_r][d];
+                    squares += x[c] * x[c];
+                }
+                const float inverse = rsqrt(simd_sum(squares) / 128.0f + epsilon);
+                for (uint c = 0; c < 4; ++c)
+                    x[c] *= inverse * norm_w[lane + c * 32];
+                if (pairs) {
+                    for (uint c = 0; c < 4; ++c)
+                        head_tile[row_group][local_r][lane + c * 32] = x[c];
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint c = 0; c < 4; ++c) {
+                        const uint d = lane + c * 32, pair = d % pairs;
+                        if (d >= 2 * pairs)
+                            continue;
+                        const float angle = angles[size_t(r) * size_t(pairs) + pair];
+                        const float first = head_tile[row_group][local_r][pair];
+                        const float second = head_tile[row_group][local_r][pair + pairs];
+                        x[c] = d < pairs ? first * cos(angle) - second * sin(angle)
+                                         : first * sin(angle) + second * cos(angle);
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                const size_t base = (size_t(r) * size_t(heads) + size_t(head)) * 128;
+                for (uint c = 0; c < 4; ++c) {
+                    const uint d = lane + c * 32;
+                    out[base + d] = half(x[c]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // A convolution of the video VAE's encoder as a product over im2col rows that are never written:
 // each SIMD group reads the taps of its output pixels straight from the FP16 activation
 // [sequences, frames, height, width, channels], so the nine or twenty-seven columns of every pixel

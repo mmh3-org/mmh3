@@ -633,6 +633,87 @@ impl Weights {
         self.project_prepacked(packed, normed, name, None)
     }
 
+    /// Fused `qkv_proj` + Q/K RMSNorm + RoPE + FP16 packing when `packed` and the layer's weights
+    /// satisfy `mpp_int8_qkv_inside`'s preconditions; returns `Ok(None)` when the caller should
+    /// fall back to separate projection + `attention_inputs`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qkv_prepacked(
+        &self,
+        packed: &PackedRows,
+        normed: Option<&Array>,
+        name: &str,
+        heads: usize,
+        norms: (&Array, &Array),
+        epsilon: f32,
+        angles: Option<&Array>,
+    ) -> Result<Option<crate::ops::AttentionInputs>> {
+        if self.linear_precision != LinearPrecision::Int8
+            || !packed.can_fuse_qkv(heads)
+            || matches!(self.adapters.get(name), Some(Adapter::Fp32 { .. }))
+        {
+            return Ok(None);
+        }
+        let w = self.weight(&format!("{name}.weight"))?;
+        if w.dtype != DType::I8 || w.shape != [3 * heads * 128, packed.cols()] {
+            return Ok(None);
+        }
+        let bias = format!("{name}.bias");
+        let bias = if self.contains(&bias) {
+            Some(self.vector(&bias)?)
+        } else {
+            None
+        };
+        let lora = match (self.adapters.get(name), normed) {
+            (None, _) => None,
+            (
+                Some(Adapter::Fp16 {
+                    up,
+                    rank,
+                    rotated: Some(rotated),
+                    ..
+                }),
+                _,
+            ) => {
+                let (down, scales) = rotated.as_weight()?;
+                let finish = Finish {
+                    scales: Some(&scales),
+                    ..Finish::default()
+                };
+                Some(Lora {
+                    mid: packed.product(down, *rank, finish)?,
+                    up,
+                })
+            }
+            (Some(Adapter::Fp16 { down, up, rank, .. }), Some(x)) => Some(Lora {
+                mid: x.linear_half(down, *rank)?,
+                up,
+            }),
+            (Some(Adapter::Fp16 { .. }), None) => {
+                return Err(Error::new(format!(
+                    "{name}: an adapter needs the rows before their rotation"
+                )));
+            }
+            (Some(Adapter::Fp32 { .. }), _) => return Ok(None),
+        };
+        let scales = self.vector(&format!("{name}.weight_scale"))?;
+        packed
+            .qkv_attention_inputs(
+                &w.buffer,
+                heads,
+                norms,
+                epsilon,
+                angles,
+                Finish {
+                    scales: Some(&scales),
+                    bias: bias.as_ref(),
+                    addend: None,
+                    lora,
+                    swiglu: None,
+                },
+            )
+            .map(Some)
+    }
+
     pub(crate) fn mlp_prepacked(
         &self,
         packed: &PackedRows,
