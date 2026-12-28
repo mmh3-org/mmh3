@@ -650,7 +650,8 @@ kernel void pack_linear_input(device const float *x [[buffer(0)]],
             const size_t i = size_t(row) * size_t(cols) + j;
             const float normalized = v[k] / scale;
             if (p[1])
-                ((device char *)packed)[i] = char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
+                ((device char *)packed)[i] =
+                    char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
             else
                 ((device half *)packed)[i] = half(normalized);
         }
@@ -659,7 +660,8 @@ kernel void pack_linear_input(device const float *x [[buffer(0)]],
             const size_t i = size_t(row) * size_t(cols) + j;
             const float normalized = gated_value(in, j, cols, gated) / scale;
             if (p[1])
-                ((device char *)packed)[i] = char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
+                ((device char *)packed)[i] =
+                    char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
             else
                 ((device half *)packed)[i] = half(normalized);
         }
