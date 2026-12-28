@@ -835,8 +835,12 @@ mpp_video_convolution(device const half *x [[buffer(0)]], device const half *w [
     _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
         _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
             acc[m][n] = 0;
-    const int kernel_taps = taps * size * size;
-    for (int tap = 0; tap < kernel_taps; ++tap) {
+    // For a still image the other temporal planes multiply only padding. The upscaler
+    // keeps the centre plane and the causal encoder keeps the last one.
+    const bool still = input_frames == 1 && output_frames == 1;
+    const int first = still ? (zero_padding ? taps / 2 : taps - 1) * size * size : 0;
+    const int end = still ? first + size * size : taps * size * size;
+    for (int tap = first; tap < end; ++tap) {
         threadgroup_barrier(mem_flags::mem_none);
         const int kt = tap / (size * size), ky = tap / size % size, kx = tap % size;
         // Where each of the lane's rows reads this tap, and whether it is a frame of its sequence

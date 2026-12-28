@@ -122,6 +122,76 @@ mod tests {
     use mmh3_core::safetensors::write_f32;
 
     #[test]
+    fn one_frame_uses_the_correct_temporal_plane_for_each_padding() {
+        let device = Device::new().unwrap();
+        if !device.supports_tensor_ops() {
+            return;
+        }
+        let mut weights = vec![0.0f32; 27 * CHANNEL_CHUNK];
+        for t in 0..3 {
+            weights[(t * 9 + 4) * CHANNEL_CHUNK] = (1 << t) as f32;
+        }
+        let w = Array::from_f32(&device, 1, weights.len(), &weights)
+            .unwrap()
+            .to_half()
+            .unwrap();
+        let bias = Array::from_f32(&device, 1, 1, &[0.5]).unwrap();
+        for frames in [1, 3] {
+            let rows = 2 * frames * 9;
+            let mut values = vec![0.0; rows * CHANNEL_CHUNK];
+            for r in 0..rows {
+                values[r * CHANNEL_CHUNK] = (r / 9 + 1) as f32;
+            }
+            let x = Array::from_f32(&device, rows, CHANNEL_CHUNK, &values)
+                .unwrap()
+                .to_half()
+                .unwrap();
+            let y = device.alloc(rows * 2, None).unwrap();
+            for centred in [false, true] {
+                let f = frames as u32;
+                device
+                    .run(
+                        "mpp_video_convolution",
+                        &[&x, &w, &bias.buffer, &x, &y],
+                        &[
+                            rows as u32,
+                            1,
+                            CHANNEL_CHUNK as u32,
+                            f,
+                            3,
+                            3,
+                            f,
+                            3,
+                            3,
+                            3,
+                            3,
+                            1,
+                            1,
+                            0,
+                            u32::from(centred),
+                        ],
+                        1,
+                        true,
+                    )
+                    .unwrap();
+                let mut expected = Vec::new();
+                for r in 0..rows {
+                    let time = r / 9 % frames;
+                    let mut value = 0.5;
+                    for t in 0..3 {
+                        let pos = (time + t) as isize - if centred { 1 } else { 2 };
+                        if (0..frames as isize).contains(&pos) {
+                            value += (r / 9 - time + pos as usize + 1) as f32 * (1 << t) as f32;
+                        }
+                    }
+                    expected.extend(f32_to_f16(value).to_le_bytes());
+                }
+                assert_eq!(y.to_bytes().unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn products_take_padded_channels_in_tap_order() {
         let path = std::env::temp_dir().join(format!("mmh3-convolution-{}", std::process::id()));
         let values: Vec<f32> = (0..2 * 3 * 27).map(|i| (i as f32 - 80.0) / 91.0).collect();
