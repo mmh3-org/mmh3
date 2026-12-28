@@ -47,6 +47,19 @@ fn size(rows: usize, cols: usize) -> Result<usize> {
         .ok_or_else(|| Error::new("Metal allocation size overflow".into()))
 }
 
+// TensorOps uses signed offsets. Bound the INT32 accumulation too: activations
+// are in [-127, 127] and the weights can include -128.
+fn product_fits(rows: usize, outputs: usize, cols: usize, precision: LinearPrecision) -> bool {
+    let fits = |a: usize, b: usize| {
+        a.checked_mul(b)
+            .is_some_and(|n| n > 0 && n <= i32::MAX as usize)
+    };
+    fits(rows, cols)
+        && fits(outputs, cols)
+        && fits(rows, outputs)
+        && (precision != LinearPrecision::Int8 || cols <= i32::MAX as usize / (127 * 128))
+}
+
 /// Queries one threadgroup of `flash_attention` answers.
 const TENSOR_ATTENTION_QUERIES: usize = 64;
 
@@ -90,10 +103,11 @@ impl Finish<'_> {
                 .addend
                 .as_ref()
                 .is_some_and(|a| a.shape() != [rows, outputs])
-            || self
-                .lora
-                .as_ref()
-                .is_some_and(|l| l.mid.rows != rows || l.up.0.bytes != outputs * l.mid.cols * 2)
+            || self.lora.as_ref().is_some_and(|l| {
+                l.mid.rows != rows
+                    || !product_fits(rows, outputs, l.mid.cols, LinearPrecision::Fp16)
+                    || l.up.0.bytes != outputs * l.mid.cols * 2
+            })
             || (self.swiglu
                 && (self.addend.is_some()
                     || self.lora.is_some()
@@ -396,16 +410,9 @@ impl Array {
         }
 
         size(outputs, cols)?;
-        // TensorOps uses signed extents/indices. Bound the INT32 worst-case sum too:
-        // quantized input is [-127,127], checkpoint weights can contain -128.
         if precision == LinearPrecision::Fp32
             || self.len() > i32::MAX as usize
-            || outputs * cols > i32::MAX as usize
-            || self
-                .rows
-                .checked_mul(outputs)
-                .is_none_or(|n| n > i32::MAX as usize)
-            || (precision == LinearPrecision::Int8 && cols > i32::MAX as usize / (127 * 128))
+            || !product_fits(self.rows, outputs, cols, precision)
         {
             let input = match packing {
                 Packing::Plain => self.clone(),
@@ -520,6 +527,9 @@ impl Array {
         precision: LinearPrecision,
         finish: Finish,
     ) -> Result<Self> {
+        if !product_fits(rows, outputs, cols, precision) {
+            return Err(Error::new("packed product too large".into()));
+        }
         finish.check(rows, outputs)?;
         if finish.swiglu && precision != LinearPrecision::Int8 {
             return Err(Error::new("SwiGLU is the INT8 product's own".into()));
@@ -640,11 +650,7 @@ impl Array {
         {
             return Err(Error::new("FP16 weight shape or device mismatch".into()));
         }
-        // TensorOps uses signed extents and indices.
-        if [self.len(), outputs * self.cols, self.rows * outputs]
-            .iter()
-            .any(|&n| n > i32::MAX as usize)
-        {
+        if !product_fits(self.rows, outputs, self.cols, LinearPrecision::Fp16) {
             return Err(Error::new("FP16 weight product too large".into()));
         }
 
@@ -1433,15 +1439,7 @@ impl PackedRows {
 
     /// The product of these rows with a ConvRot layer's INT8 `weight` of `outputs` rows.
     pub(crate) fn product(&self, weight: &Buffer, outputs: usize, finish: Finish) -> Result<Array> {
-        if outputs.checked_mul(self.cols) != Some(weight.0.bytes)
-            || [
-                self.rows * self.cols,
-                outputs * self.cols,
-                self.rows * outputs,
-            ]
-            .iter()
-            .any(|&n| n > i32::MAX as usize)
-        {
+        if outputs.checked_mul(self.cols) != Some(weight.0.bytes) {
             return Err(Error::new("packed matrix shape mismatch".into()));
         }
         Array::product_of_packed(
@@ -1468,13 +1466,7 @@ impl PackedRows {
         if self.precision != LinearPrecision::Fp16
             || outputs.checked_mul(self.cols * 2) != Some(weight.0.bytes)
             || bias.is_some_and(|bias| bias.shape() != [1, outputs])
-            || [
-                self.rows * self.cols,
-                outputs * self.cols,
-                self.rows * outputs,
-            ]
-            .iter()
-            .any(|&n| n > i32::MAX as usize)
+            || !product_fits(self.rows, outputs, self.cols, self.precision)
         {
             return Err(Error::new("FP16 product shape mismatch".into()));
         }
@@ -2512,6 +2504,20 @@ mod tests {
             .zip(exact.iter())
             .fold(0.0f32, |m, (&found, &want)| m.max((found - want).abs()));
         eprintln!("quantization costs {worst:.6} of {largest:.6}");
+    }
+
+    #[test]
+    fn packed_products_fit_signed_offsets_and_their_accumulators() {
+        let fits = |m, n, k| product_fits(m, n, k, LinearPrecision::Int8);
+        assert!(fits(63, 32_767, 65_536));
+        assert!(!fits(63, 32_768, 65_536));
+        assert!(!fits(32_768, 63, 65_536));
+        assert!(!fits(32_768, 65_536, 256));
+        assert!(!fits(usize::MAX, 2, 2));
+        let max_depth = i32::MAX as usize / (127 * 128);
+        assert!(fits(1, 32, max_depth));
+        assert!(!fits(1, 32, max_depth + 1));
+        assert!(product_fits(1, 32, max_depth + 1, LinearPrecision::Fp16));
     }
 
     /// The exchange carries a block's input already rotated and quantized, so a rank projecting a
