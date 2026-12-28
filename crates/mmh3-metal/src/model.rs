@@ -429,6 +429,25 @@ impl Weights {
         )
     }
 
+    /// `linear_fp16` of SwiGLU of `x`'s two halves, fusing the gate into `pack_linear_input`.
+    pub(crate) fn linear_fp16_gated(&self, x: &Array, name: &str) -> Result<Array> {
+        let w = self.weight(&format!("{name}.weight"))?;
+        if w.dtype != DType::F16 || w.shape.len() != 2 || w.shape[1].checked_mul(2) != Some(x.cols)
+        {
+            return Err(Error::new(format!(
+                "{name}: a gated FP16 product needs FP16 weights of half the input's width"
+            )));
+        }
+        let bias = format!("{name}.bias");
+        let bias = if self.contains(&bias) {
+            Some(self.vector(&bias)?)
+        } else {
+            None
+        };
+        x.pack(Packing::GatedPlain, LinearPrecision::Fp16)?
+            .product_half(&w.buffer, w.shape[0], bias.as_ref())
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.tensors.contains_key(name) || self.absent.contains_key(name)
     }

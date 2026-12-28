@@ -454,6 +454,7 @@ ATTENTION(64, 64, false)
 ATTENTION(96, 96, false)
 ATTENTION(128, 128, false)
 // Keep the original register footprint on GPUs without Neural Accelerators.
+ATTENTION(unmasked_64, 64, !FRAGMENT_PAIRS)
 ATTENTION(unmasked_128, 128, !FRAGMENT_PAIRS)
 #undef ATTENTION
 

@@ -402,14 +402,12 @@ impl Array {
         precision: LinearPrecision,
         finish: Finish,
     ) -> Result<Self> {
-        if packing == Packing::GatedRotate && !self.cols.is_multiple_of(2) {
+        let gated = matches!(packing, Packing::GatedPlain | Packing::GatedRotate);
+        let rotated = matches!(packing, Packing::Rotate | Packing::GatedRotate);
+        if gated && !self.cols.is_multiple_of(2) {
             return Err(Error::new("SwiGLU requires two equal halves".into()));
         }
-        let cols = if packing == Packing::GatedRotate {
-            self.cols / 2
-        } else {
-            self.cols
-        };
+        let cols = if gated { self.cols / 2 } else { self.cols };
         if !std::sync::Arc::ptr_eq(&self.device().0, &weight.0.device.0)
             || outputs.checked_mul(cols) != Some(weight.0.bytes)
         {
@@ -426,12 +424,13 @@ impl Array {
         {
             let input = match packing {
                 Packing::Plain => self.clone(),
+                Packing::GatedPlain => self.swiglu()?,
                 Packing::Rotate => self.rotate()?,
                 Packing::GatedRotate => self.swiglu()?.rotate()?,
             };
             return finish.apply(input.linear_packed(weight, outputs, DType::I8)?);
         }
-        if packing != Packing::Plain && !cols.is_multiple_of(256) {
+        if rotated && !cols.is_multiple_of(256) {
             return Err(Error::new(
                 "ConvRot requires a multiple of 256 features".into(),
             ));
@@ -1230,16 +1229,15 @@ impl Array {
     }
 
     /// These rows packed for a product at `precision`, INT8 or FP16 with one scale a row, as
-    /// `packing` has them: as they are, rotated, or SwiGLU of their halves rotated.
+    /// `packing` has them: as they are, SwiGLU of their halves, rotated, or SwiGLU of their
+    /// halves rotated.
     pub(crate) fn pack(&self, packing: Packing, precision: LinearPrecision) -> Result<PackedRows> {
-        let cols = if packing == Packing::GatedRotate {
-            self.cols / 2
-        } else {
-            self.cols
-        };
+        let gated = matches!(packing, Packing::GatedPlain | Packing::GatedRotate);
+        let rotated = matches!(packing, Packing::Rotate | Packing::GatedRotate);
+        let cols = if gated { self.cols / 2 } else { self.cols };
         if precision == LinearPrecision::Fp32
-            || (packing == Packing::GatedRotate && !self.cols.is_multiple_of(2))
-            || (packing != Packing::Plain && !cols.is_multiple_of(256))
+            || (gated && !self.cols.is_multiple_of(2))
+            || (rotated && !cols.is_multiple_of(256))
         {
             return Err(Error::new("rows that cannot be packed".into()));
         }
@@ -1249,17 +1247,13 @@ impl Array {
             .alloc(self.rows * cols * if int8 { 1 } else { 2 }, None)?;
         let scales = Self::empty(self.device(), self.rows, 1)?;
         self.device().run(
-            if packing == Packing::Plain {
-                "pack_linear_input"
-            } else {
+            if rotated {
                 "rotate_pack_linear_input"
+            } else {
+                "pack_linear_input"
             },
             &[&self.buffer, &packed, &scales.buffer],
-            &[
-                cols as u32,
-                int8 as u32,
-                (packing == Packing::GatedRotate) as u32,
-            ],
+            &[cols as u32, int8 as u32, gated as u32],
             self.rows,
             true,
         )?;
@@ -1649,6 +1643,8 @@ const ADD_NORM_PACK_WIDTH: usize = 3 * 8 * 256;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Packing {
     Plain,
+    /// SwiGLU of the rows' two halves, without rotation.
+    GatedPlain,
     /// ConvRot's Hadamard rotation.
     Rotate,
     /// SwiGLU of the rows' two halves, then the rotation.
@@ -1700,13 +1696,13 @@ fn half_attention(
     causal: bool,
 ) -> Result<Array> {
     let out = Array::empty(device, queries * windows, heads * dim)?;
-    let kernel = if dim == 128 && !causal {
-        "mpp_attention_unmasked_128"
+    let kernel = if !causal && (dim == 128 || dim == 64) {
+        format!("mpp_attention_unmasked_{dim}")
     } else {
-        &format!("mpp_attention_{dim}")
+        format!("mpp_attention_{dim}")
     };
     device.run(
-        kernel,
+        &kernel,
         &[q, k, v, &out.buffer],
         &[
             keys as u32,
@@ -1952,6 +1948,35 @@ pub(crate) fn convert(
 mod tests {
     use super::*;
     use mmh3_core::numeric::{f32_to_bf16, f32_to_f16};
+
+    /// `Packing::GatedPlain` matches `swiglu()` followed by `Packing::Plain` bit-for-bit across
+    /// non-multiple-of-256 widths and both sides of the `PLAIN_KEEP` (4096) threshold.
+    #[test]
+    fn gated_plain_pack_matches_swiglu_then_pack() {
+        let device = Device::new().unwrap();
+        for cols in [300usize, 4096, 4097] {
+            let rows = 5;
+            let values: Vec<f32> = (0..rows * 2 * cols)
+                .map(|i| ((i * 29 + 3) % 197) as f32 / 98.0 - 1.0)
+                .collect();
+            let x = Array::from_f32(&device, rows, 2 * cols, &values).unwrap();
+            let gated = x.swiglu().unwrap();
+            for precision in [LinearPrecision::Fp16, LinearPrecision::Int8] {
+                let expected = gated.pack(Packing::Plain, precision).unwrap();
+                let actual = x.pack(Packing::GatedPlain, precision).unwrap();
+                assert_eq!(
+                    actual.buffer.to_bytes().unwrap(),
+                    expected.buffer.to_bytes().unwrap(),
+                    "packed bytes mismatch (cols={cols})"
+                );
+                assert_eq!(
+                    actual.scales.buffer.to_bytes().unwrap(),
+                    expected.scales.buffer.to_bytes().unwrap(),
+                    "scales mismatch (cols={cols})"
+                );
+            }
+        }
+    }
 
     /// `mpp_int8_qkv_inside` matches separate `mpp_int8_inside` + `attention_inputs` bit-for-bit
     /// across edge row counts (including `M == 64`, `64 < M < 128`, `band > 0`), `pairs == 64`,
@@ -2841,7 +2866,7 @@ mod tests {
             .run(
                 "pack_linear_input",
                 &[&rotated.buffer, &packed, &scales.buffer],
-                &[cols as u32, 1],
+                &[cols as u32, 1, 0],
                 rows,
                 true,
             )
@@ -2914,7 +2939,7 @@ mod tests {
             .run(
                 "pack_linear_input",
                 &[&x.buffer, &packed, &scales.buffer],
-                &[cols as u32, 1],
+                &[cols as u32, 1, 0],
                 rows,
                 true,
             )

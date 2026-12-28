@@ -473,6 +473,7 @@ impl Device {
         let group_size = match name {
             "mpp_lora"
             | "mpp_attention_64"
+            | "mpp_attention_unmasked_64"
             | "mpp_attention_96"
             | "mpp_attention_128"
             | "mpp_attention_unmasked_128"

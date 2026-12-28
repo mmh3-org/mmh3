@@ -411,7 +411,7 @@ impl MetalVideoDecoder {
                 let delta = if w.is_int8(&w1) {
                     w.linear(&w.linear_swiglu(&normed, &w1)?, &w2)?
                 } else if fp16 && w.is_half(&w2) {
-                    linear(&linear(&normed, &w1)?.swiglu()?, &w2)?
+                    w.linear_fp16_gated(&linear(&normed, &w1)?, &w2)?
                 } else {
                     w.linear_gated(&linear(&normed, &w1)?, &w2)?
                 };
