@@ -610,12 +610,23 @@ void product_depth(thread vec<int, 8> (&acc)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAG
 // product_depth<false> over one whole PRODUCT_DEPTH from `a` and `b`, which point at its start.
 // With the depth's length known and the offsets taken from its own start, the compiler keeps the
 // loads' addresses simple and overlaps four steps' loads with the products before them.
+template <bool SHORT>
 void product_whole_depth(thread vec<int, 8> (&acc)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAGMENT_COLS],
-                         device const int8_t *a, device const int8_t *b, int K, short2 at) {
+                         device const int8_t *a, device const int8_t *b, int K, short2 at,
+                         int rows) {
     _Pragma("clang loop unroll_count(4)") for (int k = 0; k < PRODUCT_DEPTH; k += FRAGMENT) {
         vec<int8_t, 8> left[PRODUCT_FRAGMENT_ROWS], right[PRODUCT_FRAGMENT_COLS];
-        _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
-            left[m] = load_block<false, false, int8_t>(a + m * FRAGMENT * K + k, K, 0, 0, at);
+        _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m) {
+            if constexpr (SHORT) {
+                _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
+                    const int r = min(m * FRAGMENT + at.y + i * 8, rows - 1);
+                    _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j)
+                        left[m][i * 4 + j] = a[r * K + k + at.x + fragment_column(j)];
+                }
+            } else {
+                left[m] = load_block<false, false, int8_t>(a + m * FRAGMENT * K + k, K, 0, 0, at);
+            }
+        }
         _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
             right[n] = load_block<false, true, int8_t>(b + n * FRAGMENT * K + k, K, 0, 0, at);
         _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
@@ -651,8 +662,9 @@ void lora_up(thread fragment_float (&result)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAG
 // a depth of whole PRODUCT_DEPTHs. A group whose outputs run past the last row or column moves back
 // until they end there and writes only those of its own outputs it did not move over, so it reads
 // whole fragments and the product needs no checked loads, which slow the loop down by a tenth even
-// where they never run. Without INSIDE, the checked loads take any shape.
-template <bool INSIDE>
+// where they never run. With SHORT fewer rows than a group takes are available. Place all
+// eight groups side by side and repeat the last row for lanes that never write.
+template <bool INSIDE, bool SHORT>
 void int8_product(device int8_t *a, device int8_t *b, device float *c, device const float *scales,
                   device const float *outputs, device const float *bias, device float *mid,
                   device half *up, constant uint *p, uint g, uint simd, uint lane) {
@@ -664,12 +676,15 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     const int band = g / (BAND * tiles), in_band = g % (BAND * tiles);
     const int band_rows = min(BAND, row_tiles - band * BAND);
     // The group's own first output row and column, and those it reads from.
-    const int own_row = (band * BAND + in_band % band_rows) * PRODUCT_TILE +
-                        int(simd / GROUP_COLUMNS) * PRODUCT_GROUP_ROWS;
-    const int own_col =
-        (in_band / band_rows) * PRODUCT_TILE + int(simd % GROUP_COLUMNS) * PRODUCT_GROUP_COLS;
+    constexpr int GROUPS = (PRODUCT_TILE / PRODUCT_GROUP_ROWS) * GROUP_COLUMNS;
+    const int own_row = SHORT ? 0
+                              : (band * BAND + in_band % band_rows) * PRODUCT_TILE +
+                                    int(simd / GROUP_COLUMNS) * PRODUCT_GROUP_ROWS;
+    const int own_col = SHORT ? (int(g) * GROUPS + int(simd)) * PRODUCT_GROUP_COLS
+                              : (in_band / band_rows) * PRODUCT_TILE +
+                                    int(simd % GROUP_COLUMNS) * PRODUCT_GROUP_COLS;
     const int row = INSIDE ? min(own_row, M - PRODUCT_GROUP_ROWS) : own_row;
-    const int col = INSIDE ? min(own_col, N - PRODUCT_GROUP_COLS) : own_col;
+    const int col = INSIDE || SHORT ? min(own_col, N - PRODUCT_GROUP_COLS) : own_col;
     // A group past the last rows or columns still takes every depth, since the eight take it
     // together; its checked loads read nothing, or with INSIDE it reads the last outputs again.
     const int rows = M - row, cols = N - col;
@@ -684,8 +699,8 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     device const int8_t *left = a + max(row, 0) * K, *right = b + max(col, 0) * K;
     for (int depth = 0; depth < K; depth += PRODUCT_DEPTH) {
         threadgroup_barrier(mem_flags::mem_none);
-        if (INSIDE) {
-            product_whole_depth(acc, left + depth, right + depth, K, at);
+        if constexpr (INSIDE || SHORT) {
+            product_whole_depth<SHORT>(acc, left + depth, right + depth, K, at, rows);
             continue;
         }
         const int end = min(depth + PRODUCT_DEPTH, K);
@@ -755,7 +770,7 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     }
 }
 
-#define INT8_PRODUCT(NAME, INSIDE)                                                                 \
+#define INT8_PRODUCT(NAME, INSIDE, SHORT)                                                          \
     [[kernel, max_total_threads_per_threadgroup(256)]] void NAME(                                  \
         device int8_t *a [[buffer(0)]], device int8_t *b [[buffer(1)]],                            \
         device float *c [[buffer(2)]], device const float *scales [[buffer(3)]],                   \
@@ -763,10 +778,11 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
         device float *mid [[buffer(6)]], device half *up [[buffer(7)]],                            \
         constant uint *p [[buffer(8)]], uint g [[threadgroup_position_in_grid]],                   \
         uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {   \
-        int8_product<INSIDE>(a, b, c, scales, outputs, bias, mid, up, p, g, simd, lane);           \
+        int8_product<INSIDE, SHORT>(a, b, c, scales, outputs, bias, mid, up, p, g, simd, lane);    \
     }
-INT8_PRODUCT(mpp_int8, false)
-INT8_PRODUCT(mpp_int8_inside, true)
+INT8_PRODUCT(mpp_int8, false, false)
+INT8_PRODUCT(mpp_int8_inside, true, false)
+INT8_PRODUCT(mpp_int8_short, false, true)
 #undef INT8_PRODUCT
 
 // A convolution of the video VAE's encoder as a product over im2col rows that are never written:

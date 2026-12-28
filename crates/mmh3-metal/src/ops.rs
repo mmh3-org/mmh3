@@ -584,17 +584,26 @@ impl Array {
             None if finish.swiglu => Self::empty(device, rows, outputs / 2)?,
             None => Self::empty(device, rows, outputs)?,
         };
-        device.run(
-            if precision != LinearPrecision::Int8 {
-                "mpp_fp16"
-            } else if rows >= INT8_GROUP.0
-                && outputs >= INT8_GROUP.1
-                && cols.is_multiple_of(INT8_PRODUCT_DEPTH)
-            {
-                "mpp_int8_inside"
+        let (kernel, groups) = if precision != LinearPrecision::Int8 {
+            (
+                "mpp_fp16",
+                rows.div_ceil(PRODUCT_TILE.0) * outputs.div_ceil(PRODUCT_TILE.1),
+            )
+        } else {
+            let whole = outputs >= INT8_GROUP.1 && cols.is_multiple_of(INT8_PRODUCT_DEPTH);
+            // Once a full height fits, the inside kernel can use unchecked loads on both sides.
+            if whole && rows < INT8_GROUP.0 {
+                ("mpp_int8_short", outputs.div_ceil(INT8_SHORT_COLUMNS))
             } else {
-                "mpp_int8"
-            },
+                let name = if whole { "mpp_int8_inside" } else { "mpp_int8" };
+                (
+                    name,
+                    rows.div_ceil(INT8_PRODUCT_TILE) * outputs.div_ceil(INT8_PRODUCT_TILE),
+                )
+            }
+        };
+        device.run(
+            kernel,
             &[
                 packed,
                 weight,
@@ -617,11 +626,7 @@ impl Array {
                     product_band(rows, outputs, cols)
                 },
             ],
-            if precision == LinearPrecision::Int8 {
-                rows.div_ceil(INT8_PRODUCT_TILE) * outputs.div_ceil(INT8_PRODUCT_TILE)
-            } else {
-                rows.div_ceil(PRODUCT_TILE.0) * outputs.div_ceil(PRODUCT_TILE.1)
-            },
+            groups,
             true,
         )?;
         Ok(out)
@@ -1377,6 +1382,8 @@ const INT8_PRODUCT_TILE: usize = 128;
 /// least one group's outputs and whole depths runs `mpp_int8_inside`, which needs no checked loads.
 const INT8_GROUP: (usize, usize) = (64, 32);
 const INT8_PRODUCT_DEPTH: usize = 256;
+/// A short product uses all eight SIMD groups for columns.
+const INT8_SHORT_COLUMNS: usize = 8 * INT8_GROUP.1;
 /// The row tiles the threadgroups of the INT8 product go down before taking the next column tile.
 /// Bands of 4 were the fastest for every product of a MiniMax H3 block.
 const INT8_PRODUCT_BAND: u32 = 4;
@@ -2604,11 +2611,20 @@ mod tests {
             return;
         }
 
-        for (rows, outputs, cols) in [(3, 5, 37), (65, 73, 257), (3, 7, 5376)] {
+        for (rows, outputs, cols) in [
+            (3, 5, 37),
+            (65, 73, 257),
+            (3, 7, 5376),
+            (1, 32, 256),
+            (19, 259, 512),
+            (63, 257, 256),
+            (64, 257, 256),
+            (65, 257, 256),
+        ] {
             let input: Vec<f32> = (0..rows * cols)
                 .map(|i| {
                     let r = i / cols;
-                    if r == 0 {
+                    if r == 0 && rows > 1 {
                         0.0
                     } else {
                         let range = if r == 1 { 1e8 } else { 1e-8 };
@@ -2699,13 +2715,20 @@ mod tests {
         if !device.supports_tensor_ops() {
             return;
         }
-        let (rows, outputs, cols, rank) = (150usize, 200usize, 272usize, 20usize);
+        for (rows, outputs, cols, rank) in
+            [(150, 200, 272, 20), (31, 267, 256, 20), (64, 259, 256, 16)]
+        {
+            check_finish(&device, rows, outputs, cols, rank);
+        }
+    }
+
+    fn check_finish(device: &Device, rows: usize, outputs: usize, cols: usize, rank: usize) {
         let fill = |n: usize, seed: usize| -> Vec<f32> {
             (0..n)
                 .map(|i| ((i * seed + 7) % 89) as f32 / 44.0 - 1.0)
                 .collect()
         };
-        let x = Array::from_f32(&device, rows, cols, &fill(rows * cols, 31)).unwrap();
+        let x = Array::from_f32(device, rows, cols, &fill(rows * cols, 31)).unwrap();
         let bytes: Vec<u8> = (0..outputs * cols).map(|i| (i * 37 % 251) as u8).collect();
         let weight = device.alloc(bytes.len(), Some(&bytes)).unwrap();
         let plain = x
@@ -2721,7 +2744,7 @@ mod tests {
             fill(outputs * rank, 23),
         );
         let upload =
-            |values: &[f32], r: usize, c: usize| Array::from_f32(&device, r, c, values).unwrap();
+            |values: &[f32], r: usize, c: usize| Array::from_f32(device, r, c, values).unwrap();
         let up_bytes: Vec<u8> = up
             .iter()
             .flat_map(|&v| f32_to_f16(v).to_le_bytes())
