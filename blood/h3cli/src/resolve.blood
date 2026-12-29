@@ -165,9 +165,9 @@ pub fn graph_precision(o: Options, backend: str, tensor_ops: bool) -> Precision 
     match attention {
         "fp16" | "fp32" | "int8-fp16" => ()
         "bf16" | "int8-fp8" => {
-            if backend != "cuda" || !o.workers.is_empty() ||
+            if (backend != "cuda" && !o.remote_cuda_steps()) ||
                 !(o.attention.is_empty() || o.attention == "dense" || o.attention == "sol" || o.attention == "vsa") {
-                fail bad("$attention requires local CUDA denoising with dense, Sol or VSA attention")
+                fail bad("$attention requires CUDA denoising with dense, Sol or VSA attention")
             }
         }
         _ => fail bad("unsupported graph attention precision $attention")

@@ -1100,6 +1100,8 @@ impl Table {
     ) -> Result<(Dit, DitKey), Box<dyn Error>> {
         #[cfg(feature = "metal")]
         let (linear, attention) = crate::metal::step_precision(options)?;
+        #[cfg(feature = "cuda")]
+        let attention = crate::models::cuda_attention_precision(options)?;
         let path = crate::models::option_path(options, "dit", default_file)?;
         let file = SafeTensors::open(Path::new(&path))?;
         let (key, adapters) = dit_key(&file, options)?;
@@ -1134,6 +1136,8 @@ impl Table {
             dit.set_linear_precision(linear)?;
             dit.set_attention_precision(attention)?;
         }
+        #[cfg(feature = "cuda")]
+        dit.set_attention_precision(attention);
         Ok((dit, key))
     }
 

@@ -73,22 +73,34 @@ incoming weights.
 
 ## CUDA attention
 
-Use `--attention-precision bf16` to run the local denoiser and its token
+Use `--attention-precision bf16` to run the denoiser and its token
 refiner with the BF16 CUDA kernels used by Rust. The refiner always uses
 dense attention. For video, the denoiser supports `--attention dense`,
 `--attention sol` and `--attention vsa`. With no explicit method it uses
 VSA for a checkpoint with gates and dense attention otherwise. Images
 default to dense attention. Switching methods or precision can change the output.
 
-For a local build targeting compute capability 8.9 or later, you can also try
+For a CUDA build targeting compute capability 8.9 or later, you can also try
 `--attention-precision int8-fp8` with the same choice of dense, Sol or VSA
 attention, including automatic selection. It quantises the denoiser's
 queries and keys to INT8 and values to FP8. The refiner stays in BF16. This
 option can change the result. The executable checks the device against the
 build target before loading the model.
 
-Both modes require local CUDA execution without workers. The default is FP16.
-Prompt encoding and decoding still use their existing precision.
+For distributed video, both leaders can send either setting to CUDA step
+workers. A Metal leader can still encode the prompt and decode the result
+locally. Each selected step worker must support the chosen precision.
+Each explicit setting requires a separate capability in the protocol 5
+handshake. Upgrade older workers before requesting either one. A CUDA
+worker built without FP8 support can still accept BF16. Use dense
+attention for multiple Blood ranks. One Blood rank
+can also run Sol or VSA. If no step worker accepts a request, the Blood
+leader reports the error. Rust can fall back to a compatible local GPU.
+
+Without an explicit setting, each rank keeps its own default. CUDA workers
+use FP16 in Blood and BF16 in Rust. For mixed hosts, request BF16 explicitly
+to use the same attention precision. Prompt encoding and media decoding
+retain their own settings.
 
 Build for the target GPU, for example `make -C blood CUDA_ARCH=sm_89 app tools`
 on Linux with the CUDA toolkit. The native attention code needs a machine target.

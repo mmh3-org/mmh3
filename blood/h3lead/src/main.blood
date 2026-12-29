@@ -5,8 +5,11 @@ fn require_workers(o: h3cli.Options) fails { h3cli.Error } {
         fail h3cli.Error { message: "generate requires at least one --worker" }
     }
     for flag in ["local-worker","devices","first-frame","last-frame","latent-upscaler","dwd","veda-predictor","veda-sparsity","veda-reference-sparsity","vram-budget",
-        "text-encoder","audio-vae","video-vae","attention-precision","linear-precision"] {
+        "text-encoder","audio-vae","video-vae","linear-precision"] {
         if o.raw.contains(flag) { fail h3cli.Error { message: "--$flag requires a local backend" } }
+    }
+    if !o.attention_precision.is_empty() && !o.remote_cuda_steps() {
+        fail h3cli.Error { message: "remote precision requires bf16 or int8-fp8 with CUDA steps" }
     }
     if !o.references.is_empty() || !o.reference_video.is_empty() || !o.reference_audio.is_empty() {
         fail h3cli.Error { message: "reference media requires a local encoder" }

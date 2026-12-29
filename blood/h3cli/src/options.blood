@@ -89,11 +89,22 @@ priv fn allowed(name: str, image: bool) -> bool {
     }
 }
 
+pub fn Options.remote_cuda_steps(o: Options) -> bool {
+    if o.command != "generate" || o.attention == "veda" ||
+        !(o.attention_precision == "bf16" || o.attention_precision == "int8-fp8") { return false }
+    for worker in o.workers {
+        if !worker.local && worker.units & STEP_UNIT != 0 { return true }
+    }
+    false
+}
+
+priv const STEP_UNIT: u32 = 8
+
 priv fn units(value: str) -> u32 fails { Error } {
     let bits = 0u32
     for part in value.split(",") {
         let bit: u32 = match part.trim() {
-            "prompt" => 1, "video" => 2, "audio" => 4, "steps" => 8,
+            "prompt" => 1, "video" => 2, "audio" => 4, "steps" => STEP_UNIT,
             _ => fail bad("--worker-units takes prompt, video, audio or steps"),
         }
         bits = bits | bit

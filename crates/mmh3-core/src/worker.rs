@@ -17,6 +17,8 @@ pub const CAPABILITY_DIT_SHARD: u32 = 1 << 3;
 pub const PEER_LISTENER_LOOPBACK: u32 = 1 << 4;
 /// This rank can distinguish explicit BF16 from its historical attention default.
 pub const CAPABILITY_EXPLICIT_BF16: u32 = 1 << 5;
+/// The selected card and the worker binary can run INT8 QK and FP8 PV.
+pub const CAPABILITY_INT8_FP8: u32 = 1 << 6;
 pub const TRANSPORT_TCP: u32 = 1 << 0;
 pub const TRANSPORT_RDMA: u32 = 1 << 1;
 
@@ -36,9 +38,11 @@ pub const ATTENTION_DEFAULT: u8 = 0;
 pub const ATTENTION_INT8_FP8: u8 = 1;
 pub const ATTENTION_BF16: u8 = 2;
 
-pub fn step_capabilities(backend: u8) -> u32 {
+pub fn step_capabilities(backend: u8, int8_fp8: bool) -> u32 {
     if backend == BACKEND_CUDA {
-        CAPABILITY_DIT_SHARD | CAPABILITY_EXPLICIT_BF16
+        CAPABILITY_DIT_SHARD
+            | CAPABILITY_EXPLICIT_BF16
+            | if int8_fp8 { CAPABILITY_INT8_FP8 } else { 0 }
     } else {
         CAPABILITY_DIT_SHARD
     }
@@ -48,7 +52,7 @@ pub fn step_capabilities(backend: u8) -> u32 {
 pub fn accepts_precision(backend: u8, capabilities: u32, precision: u8) -> bool {
     match precision {
         ATTENTION_DEFAULT => true,
-        ATTENTION_INT8_FP8 => backend == BACKEND_CUDA,
+        ATTENTION_INT8_FP8 => backend == BACKEND_CUDA && capabilities & CAPABILITY_INT8_FP8 != 0,
         ATTENTION_BF16 => backend == BACKEND_CUDA && capabilities & CAPABILITY_EXPLICIT_BF16 != 0,
         _ => false,
     }
@@ -1456,14 +1460,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_bf16_requires_an_opt_in_from_each_cuda_rank() {
+    fn explicit_precision_requires_an_opt_in_from_each_cuda_rank() {
         let old = CAPABILITY_DIT_SHARD | PEER_LISTENER_LOOPBACK;
-        let cuda = step_capabilities(BACKEND_CUDA);
-        let metal = step_capabilities(BACKEND_METAL);
-        assert_eq!(cuda, CAPABILITY_DIT_SHARD | CAPABILITY_EXPLICIT_BF16);
+        let cuda = step_capabilities(BACKEND_CUDA, true);
+        let bf16 = step_capabilities(BACKEND_CUDA, false);
+        let metal = step_capabilities(BACKEND_METAL, true);
+        assert_eq!(bf16, CAPABILITY_DIT_SHARD | CAPABILITY_EXPLICIT_BF16);
+        assert_eq!(cuda, bf16 | CAPABILITY_INT8_FP8);
         assert_eq!(metal, CAPABILITY_DIT_SHARD);
         for (backend, flags, supported) in [
-            (BACKEND_CUDA, old, &[0, 1][..]),
+            (BACKEND_CUDA, old, &[0][..]),
+            (BACKEND_CUDA, bf16, &[0, 2]),
+            (BACKEND_CUDA, old | CAPABILITY_INT8_FP8, &[0, 1]),
             (BACKEND_CUDA, cuda, &[0, 1, 2]),
             (BACKEND_METAL, metal, &[0]),
             (BACKEND_METAL, cuda, &[0]),

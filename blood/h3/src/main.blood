@@ -25,7 +25,7 @@ pub fn configure(mut d: h3gpu.Device, o: h3cli.Options) needs { h3gpu.Gpu } fail
     d.limit(o.vram_budget)?
     let backend = if h3gpu.Gpu.backend() == 2 { "cuda" } else { "metal" }
     let precision = h3cli.graph_precision(o, backend, d.fast)?
-    if precision.attention == "int8-fp8" && !d.supports_int8_fp8() {
+    if precision.attention == "int8-fp8" && !o.remote_cuda_steps() && !d.supports_int8_fp8() {
         fail h3cli.Error { message: "int8-fp8 requires a matching CUDA build and device with compute capability 8.9 or later" }
     }
 }

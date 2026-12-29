@@ -679,10 +679,7 @@ impl Held {
         {
             return Err("a server keeps the DiT with INT8 linear layers".into());
         }
-        #[allow(unused_mut)]
-        let (mut dit, key) = table.local_dit(options, IMAGE_DIT_FILE)?;
-        #[cfg(feature = "cuda")]
-        dit.set_attention_precision(attention_precision(options)?);
+        let (dit, key) = table.local_dit(options, IMAGE_DIT_FILE)?;
         Ok((dit, Some(key)))
     }
 
@@ -922,24 +919,6 @@ fn decode_timed(
     {
         let pixels = decoder.decode(latent, false)?.pixels;
         Ok((pixels, started.elapsed().as_secs_f64(), 0.0))
-    }
-}
-
-/// The attention precision of `--attention-precision`, BF16 by default.
-#[cfg(feature = "cuda")]
-fn attention_precision(
-    options: &std::collections::HashMap<&str, &str>,
-) -> Result<mmh3_cuda::attention::AttentionPrecision, Box<dyn Error>> {
-    use mmh3_cuda::attention::AttentionPrecision;
-
-    match options
-        .get("attention-precision")
-        .copied()
-        .unwrap_or("bf16")
-    {
-        "bf16" => Ok(AttentionPrecision::Bf16),
-        "int8-fp8" => Ok(AttentionPrecision::Int8Fp8),
-        other => Err(format!("--attention-precision must be bf16 or int8-fp8, not {other}").into()),
     }
 }
 

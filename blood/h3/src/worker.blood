@@ -142,7 +142,10 @@ priv layer Inference(slot: u32, count: u32, card: h3gpu.Device, models: str, off
             checkpoints.push(model.checkpoint.clone())
         }
         let cuda = h3gpu.Gpu.backend() == 2
-        if cuda && steps { capabilities = capabilities | h3wire.CAPABILITY_EXPLICIT_BF16 }
+        if cuda && steps {
+            capabilities = capabilities | h3wire.CAPABILITY_EXPLICIT_BF16
+            if card.supports_int8_fp8() { capabilities = capabilities | h3wire.CAPABILITY_INT8_FP8 }
+        }
         let memory = card.memory() ?? fail invalid_work("cannot query GPU memory")
         let automatic = std.sync.Shared.with_mutex(state,{ mut held => held.auto_transport })
         let transports = h3wire.TRANSPORT_TCP | if automatic { h3wire.TRANSPORT_RDMA } else { 0u32 }

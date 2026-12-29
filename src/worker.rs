@@ -1866,7 +1866,7 @@ fn session(
                         // A share of a step goes over the connection where the path has one and
                         // down the socket where it has not, so what it asks for is the weights.
                         | if models.join("diffusion_models").is_dir() {
-                            worker::step_capabilities(BACKEND)
+                            step_capabilities()
                         } else {
                             0
                         },
@@ -2299,6 +2299,15 @@ fn host_of(address: &str) -> String {
         Some((host, _)) => host.to_owned(),
         None => address.to_owned(),
     }
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn step_capabilities() -> u32 {
+    #[cfg(feature = "cuda")]
+    let int8_fp8 = mmh3_cuda::attention::supports_int8_fp8();
+    #[cfg(feature = "metal")]
+    let int8_fp8 = false;
+    worker::step_capabilities(BACKEND, int8_fp8)
 }
 
 /// The card this thread computes on, which is also what the speeds measured on it are kept under.
@@ -4052,7 +4061,7 @@ fn session_dit<'a>(
     models: &Path,
     open: &OpenSession,
 ) -> Result<&'a mut Dit, Box<dyn Error>> {
-    if !worker::accepts_precision(BACKEND, worker::step_capabilities(BACKEND), open.precision) {
+    if !worker::accepts_precision(BACKEND, step_capabilities(), open.precision) {
         return Err(format!("unsupported worker attention precision {}", open.precision).into());
     }
     let wanted = dit_key(open);

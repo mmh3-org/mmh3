@@ -18,11 +18,11 @@ priv fn test_dit(path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Ma
     h3file.write_f32(path,tensors,[])?
 }
 
-priv layer TestWorker(digest: u64, capabilities: u32, decline: bool): h3net.Model {
+priv layer TestWorker(digest: u64, capabilities: u32, decline: bool, backend: u8, expected: u8): h3net.Model {
     fn select(device: u32, consistent: bool) -> h3wire.Welcome {
         assert device == 0 && consistent
         h3wire.Welcome {
-            backend: h3wire.BACKEND_METAL, device: "fixture", memory_bytes: 0,
+            backend, device: "fixture", memory_bytes: 0,
             capabilities, transports: h3wire.TRANSPORT_TCP, speed: .None,
             checkpoints: [
                 h3wire.Checkpoint { role: "text_encoder.h3.int8_convrot", digest: 1 },
@@ -63,6 +63,7 @@ priv layer TestWorker(digest: u64, capabilities: u32, decline: bool): h3net.Mode
     }
 
     fn open(request: h3wire.OpenSession, context: [u8]) -> Vec<h3wire.PeerLink> {
+        assert request.precision == expected
         assert request.rank == 0 && request.ranks == 1 && request.steps == 1
         assert request.checkpoint.role == "dit.h3" && request.checkpoint.digest == digest
         assert request.processes == [10] && request.shard[0].tokens == [0,19]
@@ -101,14 +102,21 @@ priv fn run_fixture(o: h3cli.Options)
 }
 
 test "a leader needs only the DiT to request prompt, steps, whole video and audio" {
-    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), SocketRoute, h3numeric.HostMath, h3server.Status.Silent } { check_leader(false)? }
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), SocketRoute, h3numeric.HostMath, h3server.Status.Silent } { check_leader(false,h3wire.ATTENTION_DEFAULT)? }
+}
+
+test "a leader sends the requested precision to CUDA diffusion workers over protocol 5" {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), SocketRoute, h3numeric.HostMath, h3server.Status.Silent } {
+        check_leader(false,h3wire.ATTENTION_BF16)?
+        check_leader(false,h3wire.ATTENTION_INT8_FP8)?
+    }
 }
 
 test "a leader skips unavailable addresses, tries the next video worker and prefers spare audio capacity" {
-    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), SocketRoute, h3numeric.HostMath, h3server.Status.Silent } { check_leader(true)? }
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), SocketRoute, h3numeric.HostMath, h3server.Status.Silent } { check_leader(true,h3wire.ATTENTION_DEFAULT)? }
 }
 
-priv fn check_leader(with_spares: bool)
+priv fn check_leader(with_spares: bool, precision: u8)
     needs { h3rdma.Native, std.tasks.Tasks, std.sys.Poll, h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Env }
     fails { std.sys.IoError, std.Malformed, h3cli.Error } {
     let temp = std.r#test.TempDir.new()?
@@ -123,7 +131,10 @@ priv fn check_leader(with_spares: bool)
         ["--worker","127.0.0.1:0","--worker",address.clone(),"--worker",address.clone(),"--worker-units","video,audio"]
     } else { ["--worker",address.clone()] }
     workers.append_move(["--consistent","--dit",dit,"--prompt","test","--out","result.mp4",
-        "--steps","1","--width","32","--height","32","--frames","5","--ffmpeg"])
+        "--steps","1","--width","32","--height","32","--frames","5"])
+    if precision == h3wire.ATTENTION_BF16 { workers.append_move(["--attention-precision","bf16"]) }
+    if precision == h3wire.ATTENTION_INT8_FP8 { workers.append_move(["--attention-precision","int8-fp8"]) }
+    workers.push("--ffmpeg")
     let o = resolve_remote(h3cli.parse("generate",workers)?)?
     scope {
         let client = fork { let ok: Option<()> = try run_fixture(o); ok.is_some() }
@@ -131,7 +142,13 @@ priv fn check_leader(with_spares: bool)
             [(15,false),(15,false),(15,true),(6,false),(15,true),(6,false)]
         } else { [(15,false),(15,false),(15,false),(15,false)] }
         for (caps,decline) in replies {
-            provide { TestWorker(digest,caps,decline) } {
+            let backend = if precision == h3wire.ATTENTION_DEFAULT { h3wire.BACKEND_METAL } else { h3wire.BACKEND_CUDA }
+            let flags = match precision {
+                h3wire.ATTENTION_BF16 => h3wire.CAPABILITY_EXPLICIT_BF16
+                h3wire.ATTENTION_INT8_FP8 => h3wire.CAPABILITY_INT8_FP8
+                _ => 0u32
+            }
+            provide { TestWorker(digest,caps|flags,decline,backend,precision) } {
                 let served: Option<()> = try h3net.serve_one(listener,"",2097152)
                 assert served.is_some()
             }
@@ -144,6 +161,7 @@ test "a leader refuses missing or local stages before it reads a checkpoint" {
     let cases: Vec<Vec<str>> = [
         ["--local-worker"], ["--first-frame","x"], ["--reference","x"], ["--reference-audio","x"],
         ["--reference-video","x"], ["--attention","veda"], ["--lora-mode","merge"], ["--steps","10001"],
+        ["--attention-precision","fp16"], ["--attention-precision","fp32"], ["--attention-precision","int8-fp16"],
         ["--worker-units","steps,video,audio"], ["--worker-units","prompt,video,audio"],
         ["--worker-units","steps,prompt,audio"], ["--worker-units","steps,prompt,video"]
     ]
@@ -189,6 +207,68 @@ priv fn test_options(address: str) -> h3cli.Options {
     }
 }
 
+test "an incompatible second CUDA rank prevents a session on the first" {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS),
+              SocketRoute, h3numeric.HostMath, h3server.Status.Silent } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dit = temp.join("dit.safetensors")?
+        test_dit(dit)?
+        let current = h3net.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close(move current)?
+        let legacy = h3net.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close(move legacy)?
+        let o = resolve_remote(h3cli.parse("generate",[
+            "--worker","127.0.0.1:${std.sys.Net.local_port(current)?}",
+            "--worker","127.0.0.1:${std.sys.Net.local_port(legacy)?}",
+            "--consistent","--dit",dit,"--prompt","test","--out","result.mp4","--steps","1",
+            "--width","32","--height","32","--frames","5","--ffmpeg"
+        ])?)?
+        let plan = session_plan(o)?
+        let shape = dimensions(o)?
+        let prompt = Vec.filled<f32>(5120,1.0)
+        let steps = h3wire.CAPABILITY_DIT_SHARD
+        let capable = steps | h3wire.CAPABILITY_EXPLICIT_BF16 | h3wire.CAPABILITY_INT8_FP8
+        scope {
+            let first = fork {
+                provide { TestWorker(0,capable,false,h3wire.BACKEND_CUDA,255) } {
+                    let served: Option<()> = try h3net.serve_one(current,"",2097152)
+                    served.is_some()
+                }
+            }
+            let second = fork {
+                provide { TestWorker(0,steps,false,h3wire.BACKEND_CUDA,255) } {
+                    let served: Option<()> = try h3net.serve_one(legacy,"",2097152)
+                    served.is_some()
+                }
+            }
+            let peers = Vec.new_linear<h3net.Worker>()
+            assert (try step_workers(.Configured,o,mut peers)).is_ok()
+            assert peers.len() == 2
+            assert (try session_precision(o,peers)) is .Ok(value) && value == h3wire.ATTENTION_DEFAULT
+            for (name,reason) in [
+                ("int8-fp8","a diffusion rank does not support INT8/FP8 sessions"),
+                ("bf16","a diffusion rank does not support explicit BF16 sessions")
+            ] {
+                o.attention_precision = name.clone()
+                let refused = try {
+                    let _ = sample_on(mut peers,o,plan,shape,prompt,Conditions {},{ current,move latent =>
+                        try resize_draft(current,move latent)
+                    })?
+                    false
+                } catch {
+                    h3graph.Problem { message } => message == reason
+                    _ => { std.sys.Stdio.eprintln("expected a precision error before opening the session"); false }
+                }
+                assert refused
+            }
+            finish_workers(move peers)
+            assert std.tasks.Task.join_ok(move first)
+            assert std.tasks.Task.join_ok(move second)
+        }
+    }
+}
+
 test "only the remote-only leader can skip an unavailable first slot" {
     provide { std.sys.Host, std.tasks.PoolTasks, h3net.Timed(50000000,h3net.OPERATION_NS) } {
         let listener = h3net.listen(std.sys.SocketAddr.localhost(0))?
@@ -224,7 +304,7 @@ test "the last live diffusion worker can decode audio without reconnecting to th
                 data is .Some(.Some(samples)) && samples.len() == 12800
             }
             for decline in [true,false] {
-                provide { h3rdma.Native, TestWorker(0,12,decline) } {
+                provide { h3rdma.Native, TestWorker(0,12,decline,h3wire.BACKEND_METAL,h3wire.ATTENTION_DEFAULT) } {
                     let served: Option<()> = try h3net.serve_one(listener,"",2097152)
                     assert served.is_some()
                 }
@@ -235,7 +315,7 @@ test "the last live diffusion worker can decode audio without reconnecting to th
 }
 
 test "an exhausted video decoder and a rejected handshake are errors in either application" {
-    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), TestWorker(0,15,true) } {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), TestWorker(0,15,true,h3wire.BACKEND_METAL,h3wire.ATTENTION_DEFAULT) } {
         let listener = h3net.listen(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close(move listener)?
         let address = "127.0.0.1:${std.sys.Net.local_port(listener)?}"

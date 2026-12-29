@@ -120,6 +120,8 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
         batch.as_ref(),
         |seed, video, audio| {
             #[cfg(feature = "metal")]
+            let options = crate::generation::supporting_options(&settings.workers, &options);
+            #[cfg(feature = "metal")]
             let more = batch.as_ref().is_some_and(|seeds| seeds.has_next(seed));
             #[cfg(feature = "cuda")]
             let more = false;

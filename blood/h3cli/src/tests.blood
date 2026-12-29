@@ -217,8 +217,23 @@ test "local CUDA BF16 accepts dense, Sol and VSA with or without automatic selec
     let auto = parse("generate", ["--prompt","boat","--out","a.mp4","--attention-precision","bf16"])?
     assert graph_precision(auto,"cuda",true)?.attention == "bf16"
     assert attention_method(auto,true) == "vsa" && attention_method(auto,false) == "dense"
-    let worker = parse("generate", ["--prompt","boat","--out","a.mp4","--attention","dense","--attention-precision","bf16","--worker","w"])?
-    assert (try graph_precision(worker,"cuda",true)).is_err()
+}
+
+test "remote CUDA attention depends on the configured step workers" {
+    for name in ["bf16","int8-fp8"] {
+        let args: Vec<str> = ["--prompt","boat","--out","a.mp4","--attention","dense","--attention-precision",name.clone(),"--worker","w"]
+        let worker = parse("generate",args.clone())?
+        assert worker.remote_cuda_steps()
+        for backend in ["metal","cuda"] { assert graph_precision(worker,backend,true)?.attention == name }
+        args.append_move(["--worker-units","audio,video"])
+        let decode = parse("generate",args)?
+        assert !decode.remote_cuda_steps()
+        assert (try graph_precision(decode,"metal",true)).is_err()
+        assert graph_precision(decode,"cuda",true)?.attention == name
+        let local = parse("generate",["--prompt","boat","--out","a.mp4","--attention-precision",name.clone(),"--local-worker"])?
+        assert !local.remote_cuda_steps()
+        assert (try graph_precision(local,"metal",true)).is_err()
+    }
 }
 
 test "the graph keeps FP16 as the default and restricts FP8 to local CUDA" {
@@ -323,6 +338,4 @@ test "CUDA INT8 and FP8 attention accept automatic and explicit local video atte
     o.attention = "vsa"
     assert (try graph_precision(o,"metal",true)).is_err()
     assert (try graph_precision(o,"cuda",false)).is_err()
-    let worker = parse("generate", ["--prompt","boat","--out","a.mp4","--attention","dense","--attention-precision","int8-fp8","--worker","w"])?
-    assert (try graph_precision(worker,"cuda",true)).is_err()
 }

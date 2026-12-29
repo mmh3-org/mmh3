@@ -187,8 +187,8 @@ fn bench_vsa(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     use mmh3_core::numeric::f32_to_bf16;
     use mmh3_cuda::DeviceBuffer;
     use mmh3_cuda::attention::{
-        self, AttentionInputs, AttentionLayout, AttentionOffsets, AttentionPrecision, HEAD_DIM,
-        HeadNorm, PreparedAttention, VsaWorkspace,
+        self, AttentionInputs, AttentionLayout, AttentionOffsets, HEAD_DIM, HeadNorm,
+        PreparedAttention, VsaWorkspace,
     };
     use std::time::Instant;
 
@@ -212,19 +212,7 @@ fn bench_vsa(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     )?;
     let heads = option_number(&options, "heads", 56)?;
     let iterations = runs(&options, 10)?;
-    let precision = match options
-        .get("attention-precision")
-        .copied()
-        .unwrap_or("bf16")
-    {
-        "bf16" => AttentionPrecision::Bf16,
-        "int8-fp8" => AttentionPrecision::Int8Fp8,
-        other => {
-            return Err(
-                format!("--attention-precision must be bf16 or int8-fp8, not {other}").into(),
-            );
-        }
-    };
+    let precision = mmh3::models::cuda_attention_precision(&options)?;
     let video = shape.video_latent_shape();
     let layout = PackedLayout::text_to_video(
         36,

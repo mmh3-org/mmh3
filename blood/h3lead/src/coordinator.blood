@@ -30,9 +30,46 @@ fn session_plan(o: h3cli.Options) -> SessionPlan needs { std.sys.Fs }
     SessionPlan { model: move model, gated, digest, adapters: move adapters }
 }
 
+priv fn require_cuda_rank(precision: u8, backend: u8, capabilities: u32) fails { h3graph.Problem } {
+    if backend != h3wire.BACKEND_CUDA {
+        fail h3graph.Problem { message: "explicit CUDA attention requires CUDA on every diffusion rank" }
+    }
+    if precision == h3wire.ATTENTION_INT8_FP8 && capabilities & h3wire.CAPABILITY_INT8_FP8 == 0 {
+        fail h3graph.Problem { message: "a diffusion rank does not support INT8/FP8 sessions" }
+    }
+    if precision == h3wire.ATTENTION_BF16 && capabilities & h3wire.CAPABILITY_EXPLICIT_BF16 == 0 {
+        fail h3graph.Problem { message: "a diffusion rank does not support explicit BF16 sessions" }
+    }
+}
+
+test "explicit CUDA precision checks both the rank backend and the supported formats" {
+    let cuda = h3wire.BACKEND_CUDA
+    let bf16 = h3wire.CAPABILITY_DIT_SHARD | h3wire.CAPABILITY_EXPLICIT_BF16
+    let capable = bf16 | h3wire.CAPABILITY_INT8_FP8
+    for precision in [h3wire.ATTENTION_BF16,h3wire.ATTENTION_INT8_FP8] {
+        assert (try require_cuda_rank(precision,h3wire.BACKEND_METAL,capable)).is_err()
+        assert (try require_cuda_rank(precision,cuda,capable)).is_ok()
+    }
+    assert (try require_cuda_rank(h3wire.ATTENTION_BF16,cuda,h3wire.CAPABILITY_DIT_SHARD)).is_err()
+    assert (try require_cuda_rank(h3wire.ATTENTION_INT8_FP8,cuda,h3wire.CAPABILITY_DIT_SHARD)).is_err()
+    assert (try require_cuda_rank(h3wire.ATTENTION_INT8_FP8,cuda,bf16)).is_err()
+    assert (try require_cuda_rank(h3wire.ATTENTION_BF16,cuda,bf16)).is_ok()
+}
+
+fn session_precision(o: h3cli.Options, peers: [h3net.Worker]) -> u8 fails { h3graph.Problem } {
+    let precision = match o.attention_precision {
+        "bf16" => h3wire.ATTENTION_BF16
+        "int8-fp8" => h3wire.ATTENTION_INT8_FP8
+        _ => return h3wire.ATTENTION_DEFAULT
+    }
+    for p in peers { require_cuda_rank(precision,p.welcome.backend,p.welcome.capabilities)? }
+    precision
+}
+
 fn plan_session(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32], conditions: Conditions,
                 peers: [h3net.Worker], plan: SessionPlan, layout: h3layout.PackedLayout, steps: u64, draft: bool)
     -> (h3wire.OpenSession,Vec<u8>) fails { std.Malformed, h3graph.Problem } {
+    let precision = session_precision(o,peers)?
     let (named,payload) = encode_session_inputs(shape,prompt,conditions)?
     let method = h3cli.attention_method(o,plan.gated)
     let mode = if method == "sol" { h3wire.SOL } else if method == "vsa" { h3wire.VSA } else { h3wire.DENSE }
@@ -51,7 +88,7 @@ fn plan_session(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32]
         audio_shape: [32,2,shape.audio_frames.to_u32()],
         context_shape: [(prompt.len()/CONTEXT_WIDTH).to_u32(),CONTEXT_WIDTH.to_u32()],
         shift_video: o.shift_video, shift_audio: o.shift_audio, steps: steps.to_u32(), sparse,
-        precision: 0, conditions: move named, adapters: plan.adapters.clone(), shard: move shard.spans,
+        precision, conditions: move named, adapters: plan.adapters.clone(), shard: move shard.spans,
         run: std.perf.now_ns(), processes: move processes
     }
     (move request, move payload)
@@ -97,7 +134,10 @@ pub fn shared_sample(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: 
     let peers = Vec.new_linear<h3net.Worker>()
     defer finish_workers(move peers)
     step_workers(.Configured,o,mut peers)?
-    if peers.is_empty() { return .None }
+    if peers.is_empty() {
+        if o.remote_cuda_steps() { fail h3graph.Problem { message: "no reachable worker is eligible for CUDA diffusion steps" } }
+        return .None
+    }
     let plan = session_plan(o)?
     .Some(sample_on(mut peers,o,plan,shape,prompt,conditions,resize)?)
 }

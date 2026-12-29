@@ -733,6 +733,8 @@ pub(crate) fn sample_videos(
                         );
                         #[cfg(any(feature = "cuda", feature = "metal"))]
                         {
+                            #[cfg(feature = "metal")]
+                            let options = &supporting_options(&settings.workers, options);
                             let (context, modalities) = encode_local_prompt(
                                 options,
                                 &prompt,
@@ -923,7 +925,7 @@ pub(crate) fn sample_videos(
         let mut target = shard_target(
             settings,
             options,
-            &config,
+            config.heads,
             sparse.as_ref(),
             &context,
             &context_modalities,
@@ -1622,7 +1624,7 @@ fn keep_prompt_together(shard: &mut mmh3_core::shard::Shard, text: usize) -> Opt
 fn shard_target(
     settings: &Settings,
     options: &HashMap<&str, &str>,
-    config: &mmh3_core::dit::config::DitConfig,
+    heads: usize,
     sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
     context: &Tensor,
     context_modalities: &[mmh3_core::dit::timestep::Modality],
@@ -1704,6 +1706,20 @@ fn shard_target(
         println!("no worker can take a share of a step, so the DiT stays here");
         return None;
     }
+    let precision = session_precision(options);
+    if let Some(rank) = workers.iter().find(|rank| {
+        !mmh3_core::worker::accepts_precision(
+            rank.welcome.backend,
+            rank.welcome.capabilities,
+            precision,
+        )
+    }) {
+        eprintln!(
+            "warning: {} cannot accept the requested CUDA attention precision, keeping the steps here",
+            rank.name()
+        );
+        return None;
+    }
     // A rank that cannot be filled is one the run does without: the ranks are what the machines
     // that answered add up to, not what the arguments named.
     let ranks = workers.len();
@@ -1758,10 +1774,10 @@ fn shard_target(
             say("tokens by", &products),
             say("heads by", &attentions)
         );
-        Shard::weighted(0, &products, &attentions, tokens, config.heads, 1)
+        Shard::weighted(0, &products, &attentions, tokens, heads, 1)
     } else {
         println!("every machine takes the same share, since none of them measures itself");
-        Shard::even(0, ranks, tokens, config.heads, 1)
+        Shard::even(0, ranks, tokens, heads, 1)
     };
     keep_prompt_together(
         &mut shard,
@@ -1800,7 +1816,7 @@ fn shard_target(
             conditions: session_conditions(keyframes, references),
             adapters: adapters.clone(),
             shard: spans.clone(),
-            precision: attention_precision(options),
+            precision,
             run,
             processes: processes.clone(),
         })
@@ -1870,23 +1886,173 @@ enum Sharing<'a> {
 /// How a session says this run attends, which only one backend offers a choice about. It comes
 /// from the option rather than from a loaded DiT, since a leader that hands every step out has
 /// none to ask.
-#[cfg(feature = "cuda")]
-fn attention_precision(options: &HashMap<&str, &str>) -> u8 {
+fn session_precision(options: &HashMap<&str, &str>) -> u8 {
+    use mmh3_core::worker::{ATTENTION_BF16, ATTENTION_DEFAULT, ATTENTION_INT8_FP8};
     match options.get("attention-precision").copied() {
-        Some("int8-fp8") => 1,
-        _ => 0,
+        Some("int8-fp8") => ATTENTION_INT8_FP8,
+        Some("bf16") => ATTENTION_BF16,
+        _ => ATTENTION_DEFAULT,
     }
 }
 
-#[cfg(not(feature = "cuda"))]
-fn attention_precision(_options: &HashMap<&str, &str>) -> u8 {
-    0
+/// CUDA precision belongs to the remote steps. Local Metal encoders and decoders
+/// keep their defaults. A local fallback still validates the original options.
+#[cfg(any(feature = "metal", test))]
+pub fn supporting_options<'a, 'v>(
+    workers: &[Machine],
+    options: &'a HashMap<&'v str, &'v str>,
+) -> std::borrow::Cow<'a, HashMap<&'v str, &'v str>> {
+    use mmh3_core::worker::{ATTENTION_DEFAULT, CAPABILITY_DIT_SHARD};
+    let mut local = std::borrow::Cow::Borrowed(options);
+    if session_precision(options) != ATTENTION_DEFAULT
+        && workers.iter().any(|m| m.units & CAPABILITY_DIT_SHARD != 0)
+    {
+        local.to_mut().remove("attention-precision");
+    }
+    local
 }
 
 #[cfg(test)]
 mod sampling_tests {
     use super::*;
     use mmh3_core::random::NormalSampler;
+
+    #[test]
+    fn cuda_precision_applies_only_to_delegated_steps() {
+        use mmh3_core::worker::{
+            ATTENTION_BF16, ATTENTION_DEFAULT, ATTENTION_INT8_FP8, CAPABILITY_DECODE_AUDIO,
+            CAPABILITY_DIT_SHARD,
+        };
+        let machine = |units| Machine {
+            address: "fixture".into(),
+            units,
+        };
+        assert_eq!(session_precision(&HashMap::new()), ATTENTION_DEFAULT);
+        for (name, tag) in [
+            ("int8-fp8", ATTENTION_INT8_FP8),
+            ("bf16", ATTENTION_BF16),
+            ("int8-fp16", ATTENTION_DEFAULT),
+            ("fp16", ATTENTION_DEFAULT),
+            ("fp32", ATTENTION_DEFAULT),
+        ] {
+            let options = HashMap::from([("attention-precision", name), ("steps", "2")]);
+            assert_eq!(session_precision(&options), tag);
+            for ranks in [vec![], vec![machine(CAPABILITY_DECODE_AUDIO)]] {
+                assert_eq!(*supporting_options(&ranks, &options), options);
+            }
+            let local = supporting_options(&[machine(CAPABILITY_DIT_SHARD)], &options);
+            assert_eq!(local.get("steps"), Some(&"2"));
+            assert_eq!(
+                local.contains_key("attention-precision"),
+                tag == ATTENTION_DEFAULT
+            );
+            assert_eq!(options["attention-precision"], name);
+        }
+    }
+
+    #[test]
+    fn only_open_steps_on_ranks_that_support_the_requested_precision() {
+        use mmh3_core::dit::timestep::Modality;
+        use mmh3_core::worker::{self, BACKEND_CUDA, BACKEND_METAL, CAPABILITY_DIT_SHARD, Kind};
+        use std::net::TcpListener;
+
+        let rank = |backend, capabilities| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let peer = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (header, _) = worker::receive(&mut stream, 1 << 20).unwrap();
+                assert_eq!(header.kind, Kind::Hello);
+                let welcome = worker::Welcome {
+                    protocol: worker::PROTOCOL,
+                    backend,
+                    device: "fixture".into(),
+                    memory_bytes: 0,
+                    capabilities,
+                    transports: worker::TRANSPORT_TCP,
+                    speed: None,
+                    checkpoints: vec![],
+                    rdma: None,
+                    devices: 1,
+                    card: 0,
+                    process: 1,
+                };
+                worker::send(
+                    &mut stream,
+                    Kind::Welcome,
+                    header.request,
+                    &welcome.encode(),
+                    &[],
+                )
+                .unwrap();
+            });
+            let worker = crate::worker::Worker::connect(&address, "").unwrap();
+            peer.join().unwrap();
+            worker
+        };
+
+        let checkpoint = tempfile::NamedTempFile::new().unwrap();
+        mmh3_core::safetensors::write_f32(checkpoint.path(), &[("weight", &[1], &[1.0])], &[])
+            .unwrap();
+        let settings = Settings {
+            shape: GenerationShape::new(32, 32, 5).unwrap(),
+            keyframes: vec![],
+            references: vec![],
+            sounds: vec![],
+            clips: vec![],
+            schedule: Schedule::uniform(1, 1.0, 1.0),
+            sampler: Sampler::Euler,
+            draft_steps: 0,
+            steps: 1,
+            seed: 1,
+            shift_video: 1.0,
+            shift_audio: 1.0,
+            workers: vec![Machine {
+                address: "fixture".into(),
+                units: CAPABILITY_DIT_SHARD,
+            }],
+            token: String::new(),
+        };
+        let both = worker::step_capabilities(BACKEND_CUDA, true);
+        let bf16 = worker::step_capabilities(BACKEND_CUDA, false);
+        let plan = |requested: Option<&str>, backend, caps| {
+            let mut options = HashMap::from([("dit", checkpoint.path().to_str().unwrap())]);
+            if let Some(name) = requested {
+                options.insert("attention-precision", name);
+            }
+            shard_target(
+                &settings,
+                &options,
+                4,
+                None,
+                &Tensor::new(vec![1, 1], vec![1.0]),
+                &[Modality::Text],
+                &Tensor::new(vec![24, 2, 2, 2], vec![0.0; 192]),
+                &Tensor::new(vec![32, 2, 8], vec![0.0; 512]),
+                &[],
+                &[],
+                vec![rank(BACKEND_CUDA, both), rank(backend, caps)],
+            )
+            .map(|target| {
+                target
+                    .open
+                    .into_iter()
+                    .map(|request| request.precision)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            plan(None, BACKEND_METAL, CAPABILITY_DIT_SHARD).unwrap(),
+            [0, 0]
+        );
+        assert_eq!(plan(Some("bf16"), BACKEND_CUDA, bf16).unwrap(), [2, 2]);
+        assert_eq!(plan(Some("int8-fp8"), BACKEND_CUDA, both).unwrap(), [1, 1]);
+        assert!(plan(Some("int8-fp8"), BACKEND_CUDA, bf16).is_none());
+        for mode in ["bf16", "int8-fp8"] {
+            assert!(plan(Some(mode), BACKEND_CUDA, CAPABILITY_DIT_SHARD).is_none());
+            assert!(plan(Some(mode), BACKEND_METAL, both).is_none());
+        }
+    }
 
     #[test]
     fn the_prompt_stays_on_rank_zero_without_rebalancing_heads() {
