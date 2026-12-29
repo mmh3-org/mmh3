@@ -1,20 +1,17 @@
 # Blood graph operations on CUDA
 
-Run from the repository root with Python 3 and a C++17 compiler. The generator resolves its inputs relative to its own location and uses only the standard library.
+Run from the repository root with Make, Python 3 and a C++17 compiler. The generator resolves its inputs relative to its own location and uses only the standard library.
 
 ```sh
-ops=blood/h3cuda/graph/ops
-out=target/tenx/cudaops-work
-mkdir -p "$out"
-python3 "$ops/generate.py" "$out/ops.cu"
-c++ -std=c++17 -I"$ops/tests" -I"$out" "$ops/tests/host.cpp" -o "$out/test"
-"$out/test"
+make -C blood ops-host-test
 ```
+
+Keep Metal-only kernels in separate source files, such as `int4.metal`. Everything in `ops.metal` must also compile through the CUDA translator.
 
 For a CUDA build, compile the generated file with the target architecture and link the object with the graph runtime and CUDA runtime. Keep the fixture include directory off the CUDA include path.
 
 ```sh
-nvcc -std=c++17 -c "$out/ops.cu" -o "$out/ops.o"
+nvcc -std=c++17 -arch=sm_89 -c blood/build/host-ops/ops.cu -o blood/build/host-ops/ops.o
 ```
 
 Regenerate after changes to the generator, either adjacent CUDA template, `crates/mmh3-metal/kernels/ops.metal`, or the Blood model sources `h3audio/prepare.metal`, `h3reference/prepare.metal` and `h3upscale/layout.metal`. The translator recognises the declarations, literal parameter indices and attention macro used by those files. New Metal syntax may require extending it. Matrix operations from `matmul.metal` have a separate implementation. There is no runtime Python, Rust or CPU execution path.
