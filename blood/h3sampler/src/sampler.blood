@@ -5,6 +5,8 @@ pub struct Schedule { video: Vec<f32>, audio: Vec<f32> }
 pub fn Schedule.steps(grid: Schedule) -> u64 { grid.video.len() - 1 }
 
 pub fn time_shift_sigma(sigma: f32, from_shift: f32, to_shift: f32) -> f32 {
+    // Subtracting and adding one can round a fractional shift away at the noise endpoint.
+    if sigma == 1.0 && from_shift > 0.0 && from_shift.is_finite() && to_shift > 0.0 && to_shift.is_finite() { return 1.0 }
     let base = sigma / (from_shift + sigma * (1.0 - from_shift))
     to_shift * base / (1.0 + (to_shift - 1.0) * base)
 }

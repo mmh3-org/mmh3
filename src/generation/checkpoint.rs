@@ -358,9 +358,25 @@ mod tests {
     }
 
     #[test]
+    fn fractional_shifts_keep_the_initial_noise_with_and_without_drafts() {
+        let mut options = options();
+        options.insert("shift-video", "0.2");
+        options.insert("shift-audio", "1e-20");
+        for draft_steps in ["2", "0"] {
+            options.insert("draft-steps", draft_steps);
+            let settings = Settings::parse(&options, &[]).unwrap();
+            for sigmas in [&settings.schedule.video, &settings.schedule.audio] {
+                assert_eq!(sigmas[0], 1.0);
+                assert_eq!(sigmas[4], 0.0);
+                assert!(sigmas.windows(2).all(|pair| pair[0] > pair[1]));
+            }
+        }
+    }
+
+    #[test]
     fn invalid_shifts_cannot_start_a_draft() {
         for flag in ["shift-video", "shift-audio"] {
-            for value in ["0", "-1", "1e-20"] {
+            for value in ["0", "-1", "NaN", "inf"] {
                 let mut options = options();
                 options.insert(flag, value);
                 assert!(Settings::parse(&options, &[]).is_err(), "{flag} {value}");
