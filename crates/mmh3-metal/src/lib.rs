@@ -560,6 +560,7 @@ impl Device {
 
         // The tensor kernels run on the number of SIMD groups their products share.
         let group_size = match name {
+            "mpp_int8_narrow" => 32,
             "mpp_lora"
             | "mpp_attention_64"
             | "mpp_attention_unmasked_64"

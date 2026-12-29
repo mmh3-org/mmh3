@@ -695,25 +695,29 @@ void lora_up(thread fragment_float (&result)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAG
 // whole fragments and the product needs no checked loads, which slow the loop down by a tenth even
 // where they never run. With SHORT fewer rows than a group takes are available. Place all
 // eight groups side by side and repeat the last row for lanes that never write.
-template <bool INSIDE, bool HALVES, bool SHORT>
+// Narrow projections such as LoRA down have few column tiles. Give each SIMD group
+// its own threadgroup so it can run independently and skip empty columns.
+template <bool INSIDE, bool HALVES, bool SHORT, bool NARROW>
 void int8_product(device int8_t *a, device int8_t *b, device float *c, device const float *scales,
                   device const float *outputs, device const float *bias, device float *mid,
                   device half *up, constant uint *p, uint g, uint simd, uint lane) {
-    constexpr int GROUP_COLUMNS = PRODUCT_TILE / PRODUCT_GROUP_COLS;
+    constexpr int TM = NARROW ? PRODUCT_GROUP_ROWS : PRODUCT_TILE;
+    constexpr int TN = NARROW ? PRODUCT_GROUP_COLS : PRODUCT_TILE;
+    constexpr int GROUP_COLUMNS = TN / PRODUCT_GROUP_COLS;
     const int M = p[0], N = p[1], K = p[2], rank = p[4];
     const uint flags = p[3];
-    const int tiles = (N + PRODUCT_TILE - 1) / PRODUCT_TILE;
-    const int row_tiles = (M + PRODUCT_TILE - 1) / PRODUCT_TILE, BAND = max(int(p[5]), 1);
+    const int tiles = (N + TN - 1) / TN;
+    const int row_tiles = (M + TM - 1) / TM, BAND = NARROW ? 1 : max(int(p[5]), 1);
     const int band = g / (BAND * tiles), in_band = g % (BAND * tiles);
     const int band_rows = min(BAND, row_tiles - band * BAND);
     // The group's own first output row and column, and those it reads from.
-    constexpr int GROUPS = (PRODUCT_TILE / PRODUCT_GROUP_ROWS) * GROUP_COLUMNS;
+    constexpr int GROUPS = (TM / PRODUCT_GROUP_ROWS) * GROUP_COLUMNS;
     const int own_row = SHORT ? 0
-                              : (band * BAND + in_band % band_rows) * PRODUCT_TILE +
+                              : (band * BAND + in_band % band_rows) * TM +
                                     int(simd / GROUP_COLUMNS) * PRODUCT_GROUP_ROWS;
-    const int own_col = SHORT ? (int(g) * GROUPS + int(simd)) * PRODUCT_GROUP_COLS
-                              : (in_band / band_rows) * PRODUCT_TILE +
-                                    int(simd % GROUP_COLUMNS) * PRODUCT_GROUP_COLS;
+    const int own_col =
+        SHORT ? (int(g) * GROUPS + int(simd)) * PRODUCT_GROUP_COLS
+              : (in_band / band_rows) * TN + int(simd % GROUP_COLUMNS) * PRODUCT_GROUP_COLS;
     const int row = INSIDE ? min(own_row, M - PRODUCT_GROUP_ROWS) : own_row;
     const int col = INSIDE || SHORT ? min(own_col, N - PRODUCT_GROUP_COLS) : own_col;
     // A group past the last rows or columns still takes every depth, since the eight take it
@@ -733,7 +737,8 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     const int weight_step = HALVES ? N / 2 : FRAGMENT;
     device const int8_t *left = a + max(row, 0) * K, *right = b + max(weight_col, 0) * K;
     for (int depth = 0; depth < K; depth += PRODUCT_DEPTH) {
-        threadgroup_barrier(mem_flags::mem_none);
+        if constexpr (!NARROW)
+            threadgroup_barrier(mem_flags::mem_none);
         if constexpr (INSIDE || SHORT) {
             product_whole_depth<SHORT>(acc, left + depth, right + depth, K, at, weight_step, rows);
             continue;
@@ -805,23 +810,24 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     }
 }
 
-#define INT8_PRODUCT(NAME, INSIDE, HALVES, SHORT)                                                  \
-    [[kernel, max_total_threads_per_threadgroup(256)]] void NAME(                                  \
+#define INT8_PRODUCT(NAME, INSIDE, HALVES, SHORT, THREADS)                                         \
+    [[kernel, max_total_threads_per_threadgroup(THREADS)]] void NAME(                              \
         device int8_t *a [[buffer(0)]], device int8_t *b [[buffer(1)]],                            \
         device float *c [[buffer(2)]], device const float *scales [[buffer(3)]],                   \
         device const float *outputs [[buffer(4)]], device const float *bias [[buffer(5)]],         \
         device float *mid [[buffer(6)]], device half *up [[buffer(7)]],                            \
         constant uint *p [[buffer(8)]], uint g [[threadgroup_position_in_grid]],                   \
         uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {   \
-        int8_product<INSIDE, HALVES, SHORT>(a, b, c, scales, outputs, bias, mid, up, p, g, simd,   \
-                                            lane);                                                 \
+        int8_product<INSIDE, HALVES, SHORT, THREADS == 32>(a, b, c, scales, outputs, bias, mid,    \
+                                                           up, p, g, simd, lane);                  \
     }
-INT8_PRODUCT(mpp_int8, false, false, false)
-INT8_PRODUCT(mpp_int8_inside, true, false, false)
-INT8_PRODUCT(mpp_int8_halves, false, true, false)
-INT8_PRODUCT(mpp_int8_halves_inside, true, true, false)
-INT8_PRODUCT(mpp_int8_short, false, false, true)
-INT8_PRODUCT(mpp_int8_halves_short, false, true, true)
+INT8_PRODUCT(mpp_int8, false, false, false, 256)
+INT8_PRODUCT(mpp_int8_inside, true, false, false, 256)
+INT8_PRODUCT(mpp_int8_narrow, true, false, false, 32)
+INT8_PRODUCT(mpp_int8_halves, false, true, false, 256)
+INT8_PRODUCT(mpp_int8_halves_inside, true, true, false, 256)
+INT8_PRODUCT(mpp_int8_short, false, false, true, 256)
+INT8_PRODUCT(mpp_int8_halves_short, false, true, true, 256)
 #undef INT8_PRODUCT
 
 // DiT stores [3, heads, 128]. DWD stores [heads, 3, 64], so its 128-column

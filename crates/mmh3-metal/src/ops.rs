@@ -642,6 +642,11 @@ impl Array {
                     "mpp_int8_short"
                 };
                 (kernel, outputs.div_ceil(INT8_SHORT_COLUMNS))
+            } else if whole && outputs <= INT8_PRODUCT_TILE && finish.swiglu.is_none() {
+                (
+                    "mpp_int8_narrow",
+                    rows.div_ceil(INT8_GROUP.0) * outputs.div_ceil(INT8_GROUP.1),
+                )
             } else {
                 let name = match (finish.swiglu, whole) {
                     (Some(SwiGlu::Halves), true) => "mpp_int8_halves_inside",
@@ -1422,8 +1427,9 @@ impl Array {
 /// Outputs a side of one threadgroup of the INT8 product, `PRODUCT_TILE` in matmul.metal.
 const INT8_PRODUCT_TILE: usize = 128;
 /// The rows and weights one SIMD group of the INT8 product answers, `PRODUCT_GROUP_ROWS` and
-/// `PRODUCT_GROUP_COLS`, and the depth its groups take together, `PRODUCT_DEPTH`. A product of at
-/// least one group's outputs and whole depths runs `mpp_int8_inside`, which needs no checked loads.
+/// `PRODUCT_GROUP_COLS`, and the depth its groups take together, `PRODUCT_DEPTH`. Whole depths
+/// with at least one group's outputs can use unchecked loads in the inside and narrow kernels.
+/// The short kernel handles fewer than one group's rows.
 const INT8_GROUP: (usize, usize) = (64, 32);
 const INT8_PRODUCT_DEPTH: usize = 256;
 /// A short product uses all eight SIMD groups for columns.
@@ -3125,6 +3131,11 @@ mod tests {
             (1, 32, 256),
             (19, 259, 512),
             (63, 257, 256),
+            (64, 32, 256),
+            (65, 64, 512),
+            (129, 73, 256),
+            (257, 128, 256),
+            (65, 129, 256),
             (64, 257, 256),
             (65, 257, 256),
         ] {
@@ -3139,9 +3150,7 @@ mod tests {
                     }
                 })
                 .collect();
-            let weights: Vec<i8> = (0..outputs * cols)
-                .map(|i| ((i * 29 % 256) as i32 - 128) as i8)
-                .collect();
+            let weights: Vec<i8> = (0..outputs * cols).map(|i| (i * 29 % 263) as i8).collect();
             let bytes: Vec<u8> = weights.iter().map(|&v| v as u8).collect();
             let weight = device.alloc(bytes.len(), Some(&bytes)).unwrap();
             let x = Array::from_f32(&device, rows, cols, &input).unwrap();
@@ -3222,9 +3231,12 @@ mod tests {
         if !device.supports_tensor_ops() {
             return;
         }
-        for (rows, outputs, cols, rank) in
-            [(150, 200, 272, 20), (31, 267, 256, 20), (64, 259, 256, 16)]
-        {
+        for (rows, outputs, cols, rank) in [
+            (150, 200, 272, 20),
+            (31, 267, 256, 20),
+            (64, 259, 256, 16),
+            (131, 97, 512, 19),
+        ] {
             check_finish(&device, rows, outputs, cols, rank);
         }
     }
@@ -3302,8 +3314,7 @@ mod tests {
     }
 
     /// The INT8 product's tiles are 128 rows of eight SIMD groups, so rows past the first 64 of
-    /// a tile are another group's. A product that ran on too few groups left them unwritten, and
-    /// every smaller test here fits in one group's rows.
+    /// a tile are another group's. A product that ran on too few groups left them unwritten.
     #[test]
     fn the_int8_product_covers_whole_tiles() {
         let device = Device::new().unwrap();
