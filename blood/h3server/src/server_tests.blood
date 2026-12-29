@@ -38,6 +38,18 @@ test "queued jobs can be deleted while the worker holds an earlier job" {
     assert claim(mut jobs).is_none()
 }
 
+test "multipart forwards the Sol threshold for images and videos" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let c = config([])?
+        let mime = "multipart/form-data; boundary=x"
+        let body = "--x\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nboat\r\n--x\r\nContent-Disposition: form-data; name=\"attention\"\r\n\r\nsol\r\n--x\r\nContent-Disposition: form-data; name=\"sparse-min-tokens\"\r\n\r\n5_544\r\n--x--\r\n"
+        for image in [false,true] {
+            let command = if image { "image" } else { "generate" }
+            assert form(c,image,"jobs",mime,body)? == [command,"--prompt","boat","--attention","sol","--sparse-min-tokens","5_544"]
+        }
+    }
+}
+
 test "multipart preserves literal text and rejects an option in a value" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         let c = config([])?

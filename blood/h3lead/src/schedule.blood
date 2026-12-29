@@ -55,9 +55,9 @@ pub fn setting(o: h3cli.Options, grid: h3sampler.Schedule, i: u64, tokens: u64, 
         cfg.dwd = !o.dwd.is_empty() && i + 1 == grid.steps()
     }
     if i.to_f32() >= o.sparse_start * grid.steps().to_f32() {
-        let method = h3cli.attention_method(o, gated)
+        let (method,_) = phase_method(o,gated,i < o.draft_steps,tokens)
         match method {
-            "sol" => { if tokens >= 12288 || i < o.draft_steps { cfg.sparse = .Some(.Sol { tau: o.sparse_tau }) } }
+            "sol" => { cfg.sparse = .Some(.Sol { tau: o.sparse_tau }) }
             "vsa" => { cfg.sparse = .Some(.Vsa { sparsity: o.vsa_sparsity }) }
             "veda" => { cfg.sparse = .Some(.Veda { sparsity: o.veda_sparsity, reference_sparsity: o.veda_reference_sparsity }) }
             "dense" => ()

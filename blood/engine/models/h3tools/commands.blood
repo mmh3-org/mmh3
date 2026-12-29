@@ -51,7 +51,7 @@ fn request(command: str, args: [str]) -> Request fails { h3graph.Problem, h3cli.
             "file" => mode == "clips"
             "vram-budget" => mode == "text-encoder" || mode == "dit"
             "patch" | "lora" | "lora-strength" | "lora-mode" | "attention" |
-            "linear-precision" | "sparse-tau" | "vsa-sparsity" => dit
+            "linear-precision" | "sparse-tau" | "sparse-min-tokens" | "vsa-sparsity" => dit
             "sparse-start" => mode == "sample"
             "shard" | "consistent" | "no-tma" => fail problem("the Blood graph does not expose $flag")
             _ => false
@@ -67,6 +67,8 @@ fn request(command: str, args: [str]) -> Request fails { h3graph.Problem, h3cli.
     }
     let dir = if bench { "" } else { values.get("golden") ?? fail problem("missing --golden") }
     let r = Request { mode: mode.clone(), dir, values: move values, options: h3cli.parse("generate",common)? }
+    // A captured DiT block has no warm-up phase. Only the sample check replays the schedule.
+    if mode == "dit" { r.options.sparse_start = 0.0 }
     if mode == "encoder" && r.number("tile-size",256)? != 256 { fail problem("h3reference requires --tile-size 256") }
     if bench {
         let runs: u64 = match mode {

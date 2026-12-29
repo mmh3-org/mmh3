@@ -188,6 +188,12 @@ pub fn parse(command: str, args: [str]) -> Options fails { Error } {
     o.lora_strength = real(m, "lora-strength", 1.0)?
     o.vram_budget = real(m, "vram-budget", 0.0)?
     if o.vram_budget < 0.0 { fail bad("negative --vram-budget") }
+    if m.contains("sparse-min-tokens") {
+        if o.attention != "sol" { fail bad("--sparse-min-tokens requires --attention sol") }
+        let limit = number(m, "sparse-min-tokens", 0)?
+        if limit > 4294967295 { fail bad("--sparse-min-tokens exceeds the worker token limit") }
+        o.sparse_min_tokens = .Some(limit.to_u32())
+    }
     o.sparse_tau = real(m, "sparse-tau", 1.3)?
     o.sparse_start = real(m, "sparse-start", if o.attention == "sol" { 0.2 } else { 0.0 })?
     if o.sparse_start < 0.0 || o.sparse_start > 1.0 { fail bad("--sparse-start must be between 0 and 1") }

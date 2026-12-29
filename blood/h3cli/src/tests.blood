@@ -33,6 +33,22 @@ test "benchmark pi-H3 DWD batch forwards rawvideo and PCM" {
     assert !single.use_ffmpeg && single.seed == 2
 }
 
+test "Sol accepts an explicit zero and the complete worker token range" {
+    for c in ["generate","image"] {
+        let out = if c == "image" { "a.png" } else { "a.mp4" }
+        for (value,n) in [("0",0u32),("5_544",5544),("+4294967295",4294967295)] {
+            let o = parse(c,["--prompt","boat","--out",out.clone(),"--attention","sol","--sparse-min-tokens",value.clone()])?
+            assert o.sparse_min_tokens is .Some(limit) && limit == n
+        }
+        for value in ["-1","_", "1.5","4294967296","18446744073709551616"] {
+            assert invalid(c,["--attention","sol","--sparse-min-tokens",value.clone()])
+        }
+        assert invalid(c,["--sparse-min-tokens","0"])
+        assert invalid(c,["--attention","dense","--sparse-min-tokens","0"])
+    }
+    assert invalid("generate",["--attention","vsa","--sparse-min-tokens","1"])
+}
+
 test "defaults, rounding, scalar repeats and explicit empty tail" {
     let v = parse("generate", ["--context","x","--out","a.WeBm"])?
     assert v.width == 1344 && v.height == 768 && v.frames == 124 && v.steps == 20
