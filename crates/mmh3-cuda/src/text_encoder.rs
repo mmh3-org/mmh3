@@ -21,8 +21,8 @@ use mmh3_core::tensor::Tensor;
 use mmh3_core::vision::VisionPrompt;
 use std::cell::{Cell, Ref, RefCell};
 use std::ffi::{c_int, c_void};
+use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
 use std::ptr;
 
 unsafe extern "C" {
@@ -147,7 +147,7 @@ pub struct CudaTextEncoder {
     tensors: RefCell<DeviceTensors>,
     stream: RefCell<Stream>,
     /// The checkpoint and the offset of the embedding table in it.
-    embedding: (PathBuf, u64),
+    embedding: (File, u64),
     embedding_on_device: Cell<bool>,
 }
 
@@ -289,7 +289,12 @@ impl CudaTextEncoder {
             config,
             tensors: RefCell::new(tensors),
             stream: RefCell::new(stream),
-            embedding: (file.path().to_owned(), file.file_offset(embedding)),
+            embedding: (
+                file.reader()
+                    .try_clone()
+                    .map_err(|error| Error::Model(format!("opening embeddings: {error}")))?,
+                file.file_offset(embedding),
+            ),
             embedding_on_device: Cell::new(whole),
         })
     }
@@ -389,10 +394,8 @@ impl CudaTextEncoder {
     /// The rows of the embedding table for `ids`, read from the checkpoint, `[tokens, hidden]`
     /// BF16.
     fn embedding_rows(&self, ids: &[u32]) -> Result<DeviceBuffer, Error> {
-        let (path, offset) = &self.embedding;
+        let (file, offset) = &self.embedding;
         let row_bytes = self.config.hidden * 2;
-        let file = std::fs::File::open(path)
-            .map_err(|error| Error::Model(format!("reading embeddings: {error}")))?;
         let mut rows = vec![0; ids.len() * row_bytes];
         for (&id, row) in ids.iter().zip(rows.chunks_exact_mut(row_bytes)) {
             file.read_exact_at(row, offset + (id as usize * row_bytes) as u64)

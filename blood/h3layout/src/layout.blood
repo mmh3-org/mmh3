@@ -1,0 +1,191 @@
+namespace h3layout
+
+@derive(Copy, std.Eq)
+pub enum SegmentKind {
+    Text, KeyframeVideo(u64), KeyframeAudio(u64), ReferenceVideo(u64), ReferenceAudio(u64), Audio, Video
+}
+
+@derive(Copy, std.Eq)
+pub struct Segment { kind: SegmentKind, start: u64, end: u64 }
+
+pub fn Segment.len(s: Segment) -> u64 { s.end - s.start }
+pub fn Segment.is_empty(s: Segment) -> bool { s.start == s.end }
+
+@derive(Copy, std.Eq)
+pub struct KeyframeShape { frame_index: u64, latent_frames: u64, audio_frames: u64 }
+
+@derive(Copy, std.Eq)
+pub enum ReferenceShape {
+    Picture { latent_height: u64, latent_width: u64 }
+    Video { latent_frames: u64, latent_height: u64, latent_width: u64, audio_frames: u64 }
+    Audio { audio_frames: u64 }
+}
+
+pub struct PackedLayout {
+    segments: Vec<Segment>
+    positions: Vec<f64>
+    text_modalities: Vec<Modality>
+    latent_frames: u64
+    latent_height: u64
+    latent_width: u64
+    audio_frames: u64
+}
+
+pub fn PackedLayout.len(layout: PackedLayout) -> u64 { layout.positions.len() / 3 }
+pub fn PackedLayout.is_empty(layout: PackedLayout) -> bool { layout.positions.len() == 0 }
+pub fn PackedLayout.has_conditions(layout: PackedLayout) -> bool { layout.segments.len() > 3 }
+
+pub fn PackedLayout.segment(layout: PackedLayout, kind: SegmentKind) -> Segment {
+    let i: u64 = 0
+    while i < layout.segments.len() && layout.segments[i].kind != kind { i = i + 1 }
+    assert i < layout.segments.len()
+    layout.segments[i]
+}
+
+pub fn PackedLayout.set_text_modalities(mut layout: PackedLayout, modalities: [Modality]) {
+    assert modalities.len() == layout.text_modalities.len()
+    for i in 0..modalities.len() { layout.text_modalities[i] = modalities[i] }
+}
+
+priv const FRAME_RESCALE: f64 = 5.0 / 3.0
+
+priv fn duration(frame: u64) -> f64 {
+    if frame % 5 == 0 { FRAME_RESCALE } else { FRAME_RESCALE * 4.0 }
+}
+
+priv fn ReferenceShape.span(ref_shape: ReferenceShape) -> f64 {
+    match ref_shape {
+        .Picture { .. } => 1.0,
+        .Audio { audio_frames } => audio_frames.to_f64(),
+        .Video { latent_frames, audio_frames, .. } => {
+            let time: f64 = 0.0
+            for i in 0..latent_frames { time = time + duration(i) }
+            time.max(audio_frames.to_f64())
+        },
+    }
+}
+
+priv struct Axes { y: Vec<f64>, x: Vec<f64> }
+
+priv fn axis(n: u64, root: f64) -> Vec<f64> {
+    let ratio = n.to_f64() / root
+    let count = n / 2
+    let coords = Vec.with_capacity<f64>(count)
+    for i in 0..count {
+        coords.push((i.to_f64() * (ratio / count.to_f64()) + (1.0 - ratio) / 2.0) * 32.0)
+    }
+    coords
+}
+
+priv fn axes(h: u64, w: u64) -> Axes {
+    assert h > 0 && w > 0 && h % 2 == 0 && w % 2 == 0
+    let root = (h * w).to_f64().sqrt()
+    Axes { y: axis(h, root), x: axis(w, root) }
+}
+
+priv fn PackedLayout.finish(mut layout: PackedLayout, kind: SegmentKind) {
+    let start = layout.segments[layout.segments.len() - 1].end
+    layout.segments.push(Segment { kind, start, end: layout.len() })
+}
+
+priv fn PackedLayout.video_rows(mut layout: PackedLayout, kind: SegmentKind, start: f64, frames: u64, grid: Axes) {
+    let time = start
+    for f in 0..frames {
+        for y in grid.y {
+            for x in grid.x {
+                layout.positions.push(time)
+                layout.positions.push(y)
+                layout.positions.push(x)
+            }
+        }
+        time = time + duration(f)
+    }
+    layout.finish(kind)
+}
+
+priv fn PackedLayout.audio_rows(mut layout: PackedLayout, kind: SegmentKind, start: f64, frames: u64, grid: Axes) {
+    for channel in 0..2 {
+        let x = grid.x[channel * (grid.x.len() - 1)]
+        for f in 0..frames {
+            layout.positions.push(start + f.to_f64())
+            layout.positions.push(0.0)
+            layout.positions.push(x)
+        }
+    }
+    layout.finish(kind)
+}
+
+pub fn PackedLayout.new(text_tokens: u64, latent_frames: u64, latent_height: u64, latent_width: u64,
+                        audio_frames: u64, keyframes: [KeyframeShape], references: [ReferenceShape]) -> PackedLayout {
+    let grid = axes(latent_height, latent_width)
+    let tokens = text_tokens + 2 * audio_frames + latent_frames * grid.y.len() * grid.x.len()
+    let layout = PackedLayout {
+        segments: [Segment { kind: .Text, start: 0, end: text_tokens }],
+        positions: Vec.with_capacity<f64>(tokens * 3),
+        text_modalities: Vec.with_capacity<Modality>(text_tokens),
+        latent_frames, latent_height, latent_width, audio_frames
+    }
+    for i in 0..text_tokens {
+        layout.positions.push(i.to_f64())
+        layout.positions.push(0.0)
+        layout.positions.push(0.0)
+        layout.text_modalities.push(.Text)
+    }
+    let cursor = text_tokens.to_f64()
+    let reference_times = Vec.with_capacity<f64>(references.len())
+    for r in references {
+        reference_times.push(cursor)
+        cursor = cursor + r.span()
+    }
+    for i in 0..keyframes.len() {
+        let k = keyframes[i]
+        let time = cursor + FRAME_RESCALE * k.frame_index.to_f64()
+        if k.latent_frames > 0 { layout.video_rows(.KeyframeVideo(i), time, k.latent_frames, grid) }
+        if k.audio_frames > 0 { layout.audio_rows(.KeyframeAudio(i), time, k.audio_frames, grid) }
+    }
+    for i in 0..references.len() {
+        let time = reference_times[i]
+        match references[i] {
+            .Picture { latent_height: h, latent_width: w } => {
+                layout.video_rows(.ReferenceVideo(i), time, 1, axes(h, w))
+            },
+            .Video { latent_frames: f, latent_height: h, latent_width: w, audio_frames: a } => {
+                let clip = axes(h, w)
+                if a > 0 { layout.audio_rows(.ReferenceAudio(i), time, a, clip) }
+                layout.video_rows(.ReferenceVideo(i), time, f, clip)
+            },
+            .Audio { audio_frames: a } => layout.audio_rows(.ReferenceAudio(i), time, a, grid),
+        }
+    }
+    layout.audio_rows(.Audio, cursor, audio_frames, grid)
+    layout.video_rows(.Video, cursor, latent_frames, grid)
+    layout
+}
+
+pub fn PackedLayout.text_to_video(text_tokens: u64, latent_frames: u64, latent_height: u64, latent_width: u64, audio_frames: u64) -> PackedLayout {
+    PackedLayout.new(text_tokens, latent_frames, latent_height, latent_width, audio_frames, [], [])
+}
+
+priv fn PackedLayout.rotation(layout: PackedLayout, token: u64, frequencies: [f32], mut angles: Vec<f32>) {
+    for i in 0..3 {
+        let coordinate = layout.positions[token * 3 + i].to_f32()
+        for frequency in frequencies { angles.push(coordinate * frequency) }
+    }
+}
+
+pub fn PackedLayout.rope_angles(layout: PackedLayout, inverse_frequencies: [f32]) -> Vec<f32> {
+    let angles = Vec.with_capacity<f32>(layout.positions.len() * inverse_frequencies.len())
+    for token in 0..layout.len() { layout.rotation(token, inverse_frequencies, mut angles) }
+    angles
+}
+
+pub fn VsaPlan.rope_angles(plan: VsaPlan, layout: PackedLayout, inverse_frequencies: [f32]) -> Vec<f32> {
+    let angles = Vec.with_capacity<f32>(layout.positions.len() * inverse_frequencies.len())
+    assert layout.segment(.Video).start == plan.video_start
+    assert layout.segment(.Video).len() == plan.video_order.len()
+    for token in 0..plan.video_start { layout.rotation(token, inverse_frequencies, mut angles) }
+    for index in plan.video_order {
+        layout.rotation(plan.video_start + index.to_u64(), inverse_frequencies, mut angles)
+    }
+    angles
+}

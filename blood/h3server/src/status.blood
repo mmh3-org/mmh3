@@ -1,0 +1,114 @@
+namespace h3server
+
+/// A model that `GET /v1/status` can list as loaded.
+@derive(Copy, Eq)
+pub enum Model { TextEncoder, VideoVae, ImageVae, AudioVae, Dwd, LatentUpscaler, Dit }
+
+fn Model.key(m: Model) -> str {
+    match m {
+        Model.TextEncoder => "text_encoder",
+        Model.VideoVae => "video_vae",
+        Model.ImageVae => "image_vae",
+        Model.AudioVae => "audio_vae",
+        Model.Dwd => "dwd",
+        Model.LatentUpscaler => "latent_upscaler",
+        Model.Dit => "dit"
+    }
+}
+
+/// `step` of `steps` sampling steps are complete.
+@derive(Copy, Eq)
+pub struct Progress { step: u64, steps: u64 }
+
+/// Device memory in bytes, summed over the devices in use.
+@derive(Copy, Eq, std.Json)
+pub struct Memory { free: u64, total: u64 }
+
+/// The latest value of each kind, or `.None` where nothing is known.
+pub struct Report {
+    progress: Option<Progress> = .None,
+    models: Option<Vec<Model>> = .None,
+    memory: Option<Memory> = .None
+}
+
+/// Carries what the thread that owns the GPU knows to the HTTP handlers. Provide [[Status.Live]]
+/// around both the [[Generate]] layer and [[run_resident]]. The default discards everything, so
+/// generation code can report without knowing whether a server is running.
+pub shareable service Status default Status.Silent {
+    /// Reports completed steps. The server clears this before each job.
+    fn progress(value: Option<Progress>)
+    /// Reports every model still loaded. The server clears this before each `render` and `unload`,
+    /// and clients see it only between jobs.
+    fn models(loaded: Option<Vec<Model>>)
+    /// Reports a memory reading, which clients see until the next one. The server clears it before
+    /// each `unload`.
+    fn memory(value: Option<Memory>)
+    fn report() -> Report
+}
+
+pub layer Status.Silent: Status {
+    fn progress(_value: Option<Progress>) {}
+    fn models(_loaded: Option<Vec<Model>>) {}
+    fn memory(_value: Option<Memory>) {}
+    fn report() -> Report { Report {} }
+}
+
+fn forget(move state: std.sync.Shared<std.sync.Mutex<Report>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub layer Status.Live: Status {
+    let state: std.sync.Shared<std.sync.Mutex<Report>> = std.sync.Shared.new_mutex<Report>(Report {})
+    defer forget(move state)
+    fn progress(value: Option<Progress>) { std.sync.Shared.with_mutex(state, { mut r => r.progress = value }) }
+    fn models(loaded: Option<Vec<Model>>) { std.sync.Shared.with_mutex(state, { mut r => r.models = loaded.clone() }) }
+    fn memory(value: Option<Memory>) { std.sync.Shared.with_mutex(state, { mut r => r.memory = value }) }
+    fn report() -> Report { std.sync.Shared.with_mutex(state, { mut r => r.clone() }) }
+}
+
+@derive(std.Json)
+struct Summary {
+    generating: Option<str>, generations: u64, memory: Option<Memory>,
+    models: Option<Vec<str>>, queued: u64
+}
+
+fn names(loaded: Vec<Model>) -> Vec<str> {
+    let keys = Vec.new<str>()
+    let order: Vec<Model> = [.TextEncoder, .VideoVae, .ImageVae, .AudioVae, .Dwd, .LatentUpscaler, .Dit]
+    for m in order { if loaded.contains(m) { keys.push(m.key()) } }
+    keys
+}
+
+fn summary(board: Board, report: Report) -> str {
+    let generating = Option<str>.None
+    let queued = 0u64
+    for job in board.jobs {
+        if job.info.state == "queued" { queued += 1 }
+        if job.info.state == "running" { generating = .Some(job.info.id.clone()) }
+    }
+    let models = Option<Vec<str>>.None
+    if generating.is_none() {
+        if report.models is .Some(loaded) { models = .Some(names(loaded)) }
+        else if !board.held { models = .Some([]) }
+    }
+    std.json.encode(Summary { generating, generations: board.jobs.len(), memory: report.memory, models, queued })
+}
+
+fn describe(info: Description, progress: Option<Progress>) -> str {
+    let shown = info.clone()
+    if shown.state == "running" {
+        if progress is .Some(p) {
+            shown.step = .Some(p.step)
+            shown.steps = .Some(p.steps)
+        }
+    }
+    std.json.encode(shown)
+}
+
+fn list(jobs: Vec<Job>, progress: Option<Progress>) -> str {
+    let shown = Vec.new<str>()
+    let n = jobs.len()
+    for offset in 0..n { shown.push(describe(jobs[n-1-offset].info, progress)) }
+    let joined = std.text.join(shown, ",")
+    "{\"generations\":[$joined]}"
+}

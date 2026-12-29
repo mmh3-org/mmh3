@@ -1,0 +1,120 @@
+namespace h3audio
+
+priv fn tensor(mut g: h3graph.Graph, key: str, move shape: Vec<u64>) {
+    let bytes: u64 = 4
+    for n in shape { bytes *= n }
+    g.tensors.insert(key.clone(), h3graph.Tensor { shape: move shape, bytes, offset: 0, dtype: "F32" })
+}
+
+priv fn layer(mut g: h3graph.Graph, key: str, move shape: Vec<u64>) {
+    tensor(mut g, "$key.bias", [shape[0]])
+    tensor(mut g, "$key.weight", move shape)
+}
+
+priv fn filters(mut g: h3graph.Graph, key: str, width: u64) {
+    tensor(mut g, "$key.act.alpha", [width])
+    tensor(mut g, "$key.act.beta", [width])
+    tensor(mut g, "$key.upsample.filter", [1, 1, 12])
+    tensor(mut g, "$key.downsample.lowpass.filter", [1, 1, 12])
+}
+
+priv fn decoder_fixture(mut g: h3graph.Graph) {
+    layer(mut g, "dec_in_proj", [2048, 32, 1])
+    layer(mut g, "decoder.conv_pre", [1024, 2048, 7])
+    let width: u64 = 1024
+    for stage in 0..7 {
+        let key = "decoder.ups.$stage.0"
+        tensor(mut g, "$key.weight", [width, width / 2, if stage < 2 { 9 } else { 4 }])
+        width /= 2
+        tensor(mut g, "$key.bias", [width])
+        for block in 0..3 {
+            let p = "decoder.resblocks.${stage * 3 + block}"
+            for unit in 0..6 { filters(mut g, "$p.activations.$unit", width) }
+            for unit in 0..3 {
+                for side in 1..3 {
+                    layer(mut g, "$p.convs$side.$unit", [width, width, 3 + block * 4])
+                }
+            }
+        }
+    }
+    filters(mut g, "decoder.activation_post", 8)
+    tensor(mut g, "decoder.conv_post.weight", [1, 8, 7])
+}
+
+priv fn encoder_fixture(mut g: h3graph.Graph) {
+    layer(mut g, "encoder.block.0", [64, 1, 7])
+    let width: u64 = 64
+    let strides: Vec<u64> = [2, 4, 4, 5, 5]
+    for stage in 0..5 {
+        let key = "encoder.block.${stage + 1}.block"
+        for unit in 0..3 {
+            let p = "$key.$unit.block"
+            tensor(mut g, "$p.0.alpha", [1, width, 1])
+            layer(mut g, "$p.1", [width, width, 7])
+            tensor(mut g, "$p.2.alpha", [1, width, 1])
+            layer(mut g, "$p.3", [width, width, 1])
+        }
+        tensor(mut g, "$key.3.alpha", [1, width, 1])
+        layer(mut g, "$key.4", [width * 2, width, strides[stage] * 2])
+        width *= 2
+    }
+    tensor(mut g, "encoder.block.6.alpha", [1, 2048, 1])
+    layer(mut g, "encoder.block.7", [2048, 2048, 3])
+    tensor(mut g, "pre_block.attn.qkv.weight", [6144, 2048])
+    for key in ["q_bias", "zero_k_bias", "v_bias"] { tensor(mut g, "pre_block.attn.$key", [2048]) }
+    layer(mut g, "pre_block.attn.proj", [32, 32])
+    layer(mut g, "pre_block.proj", [32, 2048])
+    layer(mut g, "pre_block.norm1", [2048])
+    layer(mut g, "pre_block.norm3", [2048])
+    layer(mut g, "pre_block.norm2", [32])
+    layer(mut g, "pre_block.mlp.norm", [32])
+    layer(mut g, "pre_block.mlp.w0", [64, 32])
+    layer(mut g, "pre_block.mlp.w1", [64, 32])
+    layer(mut g, "pre_block.mlp.w2", [32, 64])
+    layer(mut g, "mean_proj", [32, 32, 1])
+}
+
+test "stereo posterior mean and seven decoder stages preserve sequence boundaries" {
+    let g = h3graph.Graph.new()
+    tensor(mut g, "latents_mean", [32])
+    tensor(mut g, "latents_std", [32])
+    encoder_fixture(mut g)
+    decoder_fixture(mut g)
+    let wave = g.input("wave", 2, 97601)?
+    let latent = encode(mut g, wave)?
+    assert latent.rows == 64 && latent.cols == 123
+    let result = decode(mut g, latent)?
+    assert result.rows == 2 && result.cols == 98400
+    let snakes: u64 = 0
+    let causal: u64 = 0
+    let pads: u64 = 0
+    let slices: u64 = 0
+    for op in g.ops {
+        if op is .Kernel { name, params, count, groups, .. } {
+            if name == "audio_snake" { snakes += 1 }
+            if name == "attention_256" {
+                assert groups && count == 128 && params[4] == 1 && params[5] == 123
+                causal += 1
+            }
+            if name == "fill_zero" { assert count == 799; pads += 1 }
+            if name == "audio_columns" && params[8] != 0 { slices += 1 }
+        }
+    }
+    assert snakes == 127 && causal == 2 && pads == 2 && slices > 0
+}
+
+test "sample counts round up only for partial frames" {
+    assert latent_frames(0) == 0
+    assert latent_frames(1) == 1
+    assert latent_frames(800) == 1
+    assert latent_frames(801) == 2
+    assert latent_frames(SAMPLE_RATE) == 40
+}
+
+test "SnakeBeta parameters preserve the FP32 host rounding before resampling" {
+    provide { h3numeric.HostMath } {
+        let p = parameters([-0.29138851165771484], [0.09231111407279968])?
+        assert p[0].to_bits() == 0x3f3f4a29
+        assert p[1].to_bits() == 0x3f696d22
+    }
+}

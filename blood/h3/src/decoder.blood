@@ -1,0 +1,283 @@
+namespace h3
+
+struct Source {
+    role: h3server.Model
+    file: ModelFile
+    id: u64
+    header: h3file.Index
+    activations: Map<str,Vec<f32>>
+}
+
+linear struct MediaCache {
+    weights: h3gpu.Weights
+    keep: bool
+    encoder_reserve: Option<u64> = .None
+    dwd: h3dwd.Precision
+    sources: Vec<Source> = []
+}
+
+fn MediaCache.new(d: h3gpu.Device, keep: bool) -> MediaCache {
+    let dwd = h3dwd.Precision { linear: .Int8, half_attention: true, fused_qkv: d.fused_qkv }
+    MediaCache { weights: h3gpu.Weights.new(d, h3gpu.Files.new()), keep, dwd }
+}
+
+fn MediaCache.clear(mut media: MediaCache) needs { h3gpu.Gpu } {
+    media.weights.clear()
+}
+
+fn MediaCache.close(move media: MediaCache) needs { h3gpu.Gpu, h3gpu.Disk } {
+    let MediaCache { weights, .. } = move media
+    h3gpu.Weights.close(move weights)
+}
+
+fn MediaCache.forget(mut media: MediaCache, role: h3server.Model) needs { h3gpu.Gpu, h3gpu.Disk } {
+    for i in 0..media.sources.len() {
+        if media.sources[i].role != role { continue }
+        let id = media.sources[i].id
+        media.weights.forget(id,id+1)
+        media.sources.swap(i,media.sources.len()-1)
+        let _ = media.sources.pop() ?? return
+        return
+    }
+}
+
+fn MediaCache.forget_source(mut media: MediaCache, role: h3server.Model, path: str) needs { h3gpu.Gpu, h3gpu.Disk } {
+    for i in 0..media.sources.len() {
+        if media.sources[i].role == role && media.sources[i].file.path == path {
+            media.forget(role)
+            return
+        }
+    }
+}
+
+fn MediaCache.unload(mut media: MediaCache) needs { h3gpu.Gpu, h3gpu.Disk } {
+    media.weights.forget(0,media.weights.files.position())
+    media.sources.clear()
+}
+
+fn ModelFile.verify_descriptor(file: ModelFile, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    if !h3lead.same_version(file.version,std.sys.Fs.stat_fd(fd)?) {
+        fail h3graph.Problem { message: "checkpoint changed while opening" }
+    }
+}
+
+fn MediaCache.plan<T>(mut media: MediaCache, path: str, role: h3server.Model, expected: Option<std.sys.Stat>,
+    build: (h3file.Index,u64) -> Result<T,h3graph.Problem> from { build })
+    -> (u64,T) needs { h3numeric.HostMath, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
+    let file = {
+        errdefer media.forget_source(role,path)
+        let current = model_file(if role == .TextEncoder { "text_encoder" } else { "decoder" },path)?
+        if expected is .Some(version) && !h3lead.same_version(current.version,version) {
+            fail h3graph.Problem { message: "checkpoint changed, reconnect" }
+        }
+        current
+    }
+    for i in 0..media.sources.len() {
+        let old = media.sources[i]
+        if old.role != role || old.file.path != path { continue }
+        if h3lead.same_version(old.file.version,file.version) { return (i,build(old.header,old.id)?) }
+        media.forget(role)
+        break
+    }
+    // Keep a working alternative until the new graph has been planned.
+    // Its bindings use the next file number, but failures must not retain the descriptor.
+    let fd = std.sys.Fs.open(path,.Read)?
+    let (header,inputs,out) = {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        file.verify_descriptor(fd)?
+        let header = h3lead.checkpoint_from(fd)?
+        let inputs = if role == .AudioVae { activations(fd,header)? } else { Map.new<str,Vec<f32>>() }
+        let out = build(header,media.weights.files.position())?
+        file.verify_descriptor(fd)?
+        require_unchanged([file.clone()])?
+        (move header,move inputs,out)
+    }
+    let id = media.weights.files.adopt(move fd)?
+    media.forget(role)
+    media.sources.push(Source { role, file: move file, id, header: move header, activations: move inputs })
+    (media.sources.len()-1,out)
+}
+
+fn MediaCache.index_encoder(mut m: MediaCache, mut g: h3graph.Graph, path: str, identity: Option<PromptIdentity>) -> u64
+    needs { h3numeric.HostMath, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
+    let expected: Option<std.sys.Stat> = match identity { .Some(id) => .Some(id.files[0].version), .None => .None }
+    let (i,_) = m.plan(path,.TextEncoder,expected,{ header,id => try h3lead.index(mut g,header,id,"model.") })?
+    i
+}
+
+fn MediaCache.loaded(media: MediaCache) -> Vec<h3server.Model> {
+    let loaded = Vec.new<h3server.Model>()
+    if media.weights.stats().0 > 0 { loaded.push(.Dit) }
+    for source in media.sources {
+        if media.weights.retained(source.id) { loaded.push(source.role) }
+    }
+    loaded
+}
+
+fn video_role(shape: h3layout.GenerationShape, samples: h3lead.Samples) -> h3server.Model {
+    if !samples.features.is_empty() { .Dwd } else if shape.audio_frames == 0 { .ImageVae } else { .VideoVae }
+}
+
+pub fn vae_precision(d: h3gpu.Device, accelerated: bool, half: bool) -> h3vae.Precision needs { h3gpu.Gpu } {
+    let available = if d.fused_qkv && accelerated && half { d.available() ?? 0 } else { 0 }
+    h3vae.Precision { accelerated, half_attention: half, fused_qkv: d.fused_qkv, available }
+}
+
+fn MediaCache.video_graph(mut media: MediaCache, d: h3gpu.Device, mut g: h3graph.Graph, path: str, shape: h3layout.GenerationShape, samples: h3lead.Samples, half: bool)
+    -> (u64,h3graph.Buffer) needs { h3numeric.HostMath, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
+    let available = if d.fused_qkv && half { media.weights.available(d) ?? 0 } else { 0 }
+    let precision = h3vae.Precision { accelerated: true, half_attention: half, fused_qkv: d.fused_qkv, available }
+    let dwd = media.dwd
+    media.plan(path,video_role(shape,samples),.None,{ header,id =>
+        try video_plan(mut g,header,id,shape,samples,precision,dwd)
+    })?
+}
+
+fn MediaCache.run(mut media: MediaCache, d: h3gpu.Device, i: u64, g: h3graph.Graph, inputs: Map<str,Vec<f32>>, out: h3graph.Buffer) -> Vec<f32>
+    needs { h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader, std.sys.Fs } fails { h3graph.Problem } {
+    let role = media.sources[i].role
+    errdefer media.forget(role)
+    let result = if media.keep {
+        media.weights.decode(d,media.sources[i].id,g,inputs,out)?
+    } else {
+        run_one(d,media.weights.files,g,inputs,out)?
+    }
+    require_unchanged([media.sources[i].file.clone()])?
+    move result
+}
+
+fn MediaCache.output(mut media: MediaCache, d: h3gpu.Device, i: u64, g: h3graph.Graph, out: h3graph.Buffer) -> h3gpu.Output
+    needs { h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader, std.sys.Fs } fails { h3graph.Problem } {
+    let role = media.sources[i].role
+    errdefer media.forget(role)
+    let result = if media.keep {
+        media.weights.decode_output(d,media.sources[i].id,g,out)?
+    } else {
+        d.output(media.weights.files,g,out)?
+    }
+    errdefer h3gpu.Output.close(move result)
+    require_unchanged([media.sources[i].file.clone()])?
+    move result
+}
+
+fn MediaCache.decode_video(mut media: MediaCache, d: h3gpu.Device, path: str, shape: h3layout.GenerationShape, samples: h3lead.Samples, half: bool) -> Vec<f32>
+    needs { h3numeric.HostMath, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
+    let g = h3graph.Graph.new()
+    let (i,out) = media.video_graph(d, mut g, path, shape, samples, half)?
+    media.run(d,i,g,Map.new(),out)?
+}
+
+fn MediaCache.decode_audio(mut media: MediaCache, d: h3gpu.Device, path: str, expected: Option<std.sys.Stat>, frames: u64, audio: Vec<f32>) -> Vec<f32>
+    needs { h3numeric.HostMath, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
+    let g = h3graph.Graph.new()
+    let (i,out) = media.plan(path,.AudioVae,expected,{ header,id =>
+        try {
+            h3lead.index(mut g,header,id,"")?
+            let x = g.floats(64,frames,audio.clone())?
+            h3audio.decode(mut g,x)?
+        }
+    })?
+    let inputs = media.sources[i].activations.clone()
+    media.run(d,i,g,inputs,out)?
+}
+
+fn activations(fd: std.os.Fd, header: h3file.Index) -> Map<str, Vec<f32>> needs { h3numeric.HostMath, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    let inputs = Map.new<str,Vec<f32>>()
+    for t in header.tensors {
+        if t.name.starts_with("decoder.") && t.name.ends_with(".act.alpha") {
+            let name = t.name[0..t.name.len()-6]
+            let alpha = h3lead.values(fd, t)?
+            let beta = h3lead.tensor_values(fd, header, "$name.beta")?
+            inputs.insert(name.clone(), h3audio.parameters(alpha, beta)?)
+        }
+    }
+    inputs
+}
+
+pub fn decode_video(d: h3gpu.Device, path: str, shape: h3layout.GenerationShape, samples: h3lead.Samples, half: bool) -> Vec<f32> needs { h3numeric.HostMath, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
+    let media = MediaCache.new(d, false)
+    defer MediaCache.close(move media)
+    media.decode_video(d, path, shape, samples, half)?
+}
+
+fn video_plan(mut g: h3graph.Graph, header: h3file.Index, id: u64, shape: h3layout.GenerationShape, samples: h3lead.Samples, precision: h3vae.Precision, dwd: h3dwd.Precision) -> h3graph.Buffer
+    fails { h3graph.Problem } {
+    let h = shape.height / 16
+    let w = shape.width / 16
+    let features = !samples.features.is_empty()
+    h3lead.index(mut g, header, id, if features { "dwd_pixel_refiner." } else { "" })?
+    let out = if features {
+        let x = g.floats(shape.latent_frames * (h / 2) * (w / 2), 5376, samples.features.clone())?
+        h3dwd.decode_using(mut g, x, shape.latent_frames, h / 2, w / 2, dwd)?
+    } else {
+        let x = g.floats(24, shape.latent_frames * h * w, samples.video.clone())?
+        h3vae.decode_using(mut g, x, shape.latent_frames, h, w, 256, if shape.audio_frames == 0 { 64 } else { 32 }, precision)?
+    }
+    if out.len() != shape.width * shape.height * shape.frames * 3 { fail h3graph.Problem { message: "unexpected decoder output $out" } }
+    out
+}
+
+pub fn decode_audio(d: h3gpu.Device, path: str, frames: u64, audio: Vec<f32>) -> Vec<f32> needs { h3numeric.HostMath, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs } fails { std.sys.IoError, h3graph.Problem, std.Malformed } {
+    let media = MediaCache.new(d, false)
+    defer MediaCache.close(move media)
+    media.decode_audio(d,path,.None,frames,audio)?
+}
+
+fn write_media(d: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape, samples: h3lead.Samples, dest: str)
+    needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { h3media.Error, std.sys.IoError, h3graph.Problem, std.Malformed } {
+    let media = MediaCache.new(d, false)
+    defer MediaCache.close(move media)
+    write_media_using(d, mut media, o, shape, samples, dest)?
+}
+
+fn write_media_using(d: h3gpu.Device, mut media: MediaCache, o: h3cli.Options, shape: h3layout.GenerationShape, samples: h3lead.Samples, dest: str)
+    needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { h3media.Error, std.sys.IoError, h3graph.Problem, std.Malformed } {
+    let start = std.perf.now_ns()
+    let path = if o.command == "image" { o.vae.clone() } else if !o.dwd.is_empty() { o.dwd.clone() } else { o.video_vae.clone() }
+    let half = o.half_attention()
+    let native = !o.use_ffmpeg && h3cli.extension(dest, "mp4")
+    if h3lead.remote_video(.Configured,o,shape,samples.video)? is .Some(reply) {
+        let audio = soundtrack(d,mut media,o,shape.audio_frames,samples.audio)?
+        let frames = reply.body[reply.position..]
+        if native { h3codec.video_yuv(dest,frames,audio,shape.width,shape.height,shape.frames)? }
+        else { h3media.video_yuv(dest,frames,audio,shape.width,shape.height,shape.frames,o.ffmpeg)? }
+        return
+    }
+    if native && h3codec.Media.apple() != 0 {
+        // The retained GPU frames must not overlap the audio graph's working set.
+        let audio = soundtrack(d,mut media,o,shape.audio_frames,samples.audio)?
+        let video_start = std.perf.now_ns()
+        let g = h3graph.Graph.new()
+        let (i,out) = media.video_graph(d,mut g,path,shape,samples,half)?
+        let frames = media.output(d,i,g,out)?
+        defer h3gpu.Output.close(move frames)
+        std.sys.Stdio.eprintln("decoded ${shape.frames} frames on device in ${(std.perf.now_ns()-video_start)/1000000} ms")
+        h3codec.device_video(dest, frames, audio, shape.width, shape.height, shape.frames)?
+        return
+    }
+    if o.command != "image" && !native {
+        let g = h3graph.Graph.new()
+        let (i,out) = media.video_graph(d,mut g,path,shape,samples,half)?
+        let bytes = media.yuv(d,i,g,out,shape.width,shape.height,shape.frames)?
+        std.sys.Stdio.eprintln("decoded ${shape.frames} frames in ${(std.perf.now_ns()-start)/1000000} ms")
+        let audio = soundtrack(d,mut media,o,shape.audio_frames,samples.audio)?
+        h3media.video_yuv(dest,bytes,audio,shape.width,shape.height,shape.frames,o.ffmpeg)?
+        return
+    }
+    let pixels = media.decode_video(d, path, shape, samples, half)?
+    std.sys.Stdio.eprintln("decoded ${shape.frames} frames in ${(std.perf.now_ns()-start)/1000000} ms")
+    if o.command == "image" {
+        if shape.width == o.width && shape.height == o.height {
+            h3codec.image(dest, pixels, shape.width, shape.height)?
+        } else {
+            let picture = h3media.Picture { width: shape.width, height: shape.height, pixels: move pixels }
+            let scaled = h3picture.png_pixels(picture, o.width, o.height)
+            h3codec.image(dest, scaled.pixels, scaled.width, scaled.height)?
+        }
+    } else {
+        let audio = soundtrack(d, mut media, o, shape.audio_frames, samples.audio)?
+        h3codec.video(dest, pixels, audio, shape.width, shape.height, shape.frames)?
+    }
+}

@@ -1,0 +1,74 @@
+namespace h3audio
+
+pub fn parameters(alpha: [f32], beta: [f32]) -> Vec<f32> needs { h3numeric.HostMath } fails { h3graph.Problem } {
+    if alpha.len() == 0 || alpha.len() != beta.len() { fail h3graph.Problem { message: "invalid SnakeBeta parameters" } }
+    let out = Vec.with_capacity<f32>(2 * alpha.len())
+    for a in alpha { out.push(h3numeric.HostMath.exponential(a)) }
+    for b in beta { out.push(1.0 / (h3numeric.HostMath.exponential(b) + 0.000000001)) }
+    out
+}
+
+priv fn activate(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, length: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let parameters = g.input("$name.act", 2, x.cols)?
+    let up = vector(mut g, "$name.upsample.filter", 12)?
+    let down = vector(mut g, "$name.downsample.lowpass.filter", 12)?
+    let out = g.empty(x.rows, x.cols)?
+    g.run("audio_snake", [x, parameters, up, down, out], [x.len().to_u32(), length.to_u32(), x.cols.to_u32()], x.len(), false)?
+    out
+}
+
+priv fn upsample(mut g: h3graph.Graph, x: h3graph.Buffer, stage: u64, length: u64, rate: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let name = "decoder.ups.$stage.0"
+    let w = packed(mut g, name, x.cols, true)?
+    let taps: u64 = if rate == 5 { 9 } else { 4 }
+    if g.shape("$name.weight")?[2] != taps { fail h3graph.Problem { message: "wrong kernel for $name" } }
+    let product = g.matmul(x, w)?
+    let out = g.empty(x.rows * rate, w.rows / taps)?
+    let bias = vector(mut g, "$name.bias", out.cols)?
+    g.run("audio_transpose", [product, bias, out], [out.len().to_u32(), length.to_u32(), (length * rate).to_u32(),
+        out.cols.to_u32(), taps.to_u32(), rate.to_u32()], out.len(), false)?
+    out
+}
+
+priv fn branch(mut g: h3graph.Graph, x: h3graph.Buffer, block: u64, length: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let p = "decoder.resblocks.$block"
+    let running = x
+    for unit in 0..3 {
+        let a = activate(mut g, running, "$p.activations.${unit * 2}", length)?
+        let b = convolve(mut g, a, "$p.convs1.$unit", length, 1 + unit * 2, 1)?
+        let c = activate(mut g, b, "$p.activations.${unit * 2 + 1}", length)?
+        let d = convolve(mut g, c, "$p.convs2.$unit", length, 1, 1)?
+        running = g.add(running, d)?
+    }
+    running
+}
+
+pub fn decode(mut g: h3graph.Graph, latent: h3graph.Buffer) -> h3graph.Buffer fails { h3graph.Problem } {
+    if latent.rows % CHANNELS != 0 || latent.bytes != latent.len() * 4 {
+        fail h3graph.Problem { message: "expected FP32 [32 * sequences, frames]" }
+    }
+    let sequences = latent.rows / CHANNELS
+    let length = latent.cols
+    let rows = g.transpose(latent.reshape(CHANNELS, sequences * length)?)?
+    let mean = vector(mut g, "latents_mean", CHANNELS)?
+    let deviation = vector(mut g, "latents_std", CHANNELS)?
+    let scaled = g.mul(rows, deviation)?
+    let raw = g.add(scaled, mean)?
+    let initial = convolve(mut g, raw, "dec_in_proj", length, 1, 1)?
+    let x = convolve(mut g, initial, "decoder.conv_pre", length, 1, 1)?
+    for stage in 0..7 {
+        let rate: u64 = if stage < 2 { 5 } else { 2 }
+        let up = upsample(mut g, x, stage, length, rate)?
+        length *= rate
+        let a = branch(mut g, up, stage * 3, length)?
+        let b = branch(mut g, up, stage * 3 + 1, length)?
+        let c = branch(mut g, up, stage * 3 + 2, length)?
+        let ab = g.add(a, b)?
+        let total = g.add(ab, c)?
+        x = g.unary(total, 0, 1.0 / 3.0)?
+    }
+    let post = activate(mut g, x, "decoder.activation_post", length)?
+    let signal = convolve(mut g, post, "decoder.conv_post", length, 1, 1)?
+    let clipped = g.unary(signal, 2, 1.0)?
+    clipped.reshape(sequences, length)?
+}

@@ -1,0 +1,60 @@
+namespace h3net
+
+/// A connection for bandwidth probes and remote video chunks. Other requests use the socket.
+pub linear struct BulkWorker {
+    worker: Worker
+    priv memory: SessionMemory
+}
+
+pub fn BulkWorker.connect(address: std.sys.SocketAddr, move hello: h3wire.Hello, limit: u64, automatic: bool)
+    -> BulkWorker needs { h3rdma.Native, std.sys.Net, Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(hello.rdma.is_empty())?
+    let memory = SessionMemory {}
+    errdefer SessionMemory.close(move memory)
+    if automatic { memory.initiate(mut hello) }
+    let worker = greet(address,hello,limit)?
+    errdefer disconnect(move worker) ?? ()
+    memory.complete(worker.welcome)?
+    BulkWorker { worker: move worker, memory: move memory }
+}
+
+pub fn BulkWorker.close(move client: BulkWorker) needs { h3rdma.Native, std.sys.Net } fails { std.sys.IoError } {
+    let BulkWorker { worker, memory } = move client
+    SessionMemory.close(move memory)
+    disconnect(move worker)?
+}
+
+pub fn BulkWorker.registered(client: BulkWorker) -> bool { client.memory.connected() }
+
+priv fn finish_transfer(mut client: BulkWorker, c: h3wire.Canvas, write: bool) -> Vec<u8>
+    needs { h3rdma.Native, Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(client.worker.request < std.u64.MAX)?
+    let data = client.memory.transfer(c,write)?
+    client.worker.request += 1
+    Requests.write(client.worker.fd,.Release,client.worker.request,[],[],client.worker.limit)?
+    client.worker.phase = .Idle
+    move data
+}
+
+pub fn BulkWorker.bandwidth(mut client: BulkWorker, size: u64) -> f64
+    needs { h3rdma.Native, Requests, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(size > 0 && size <= client.worker.limit)?
+    if !client.registered() { return bandwidth(mut client.worker,size)? }
+    let request = h3wire.Canvas { chunk: 0, bytes: size, remote_address: 0, remote_keys: [], handed: 0 }
+    let start = std.sys.Clock.now()
+    let body = call(mut client.worker,.Bandwidth,h3wire.encode_canvas(request)?,[],.Canvas,CONTROL_LIMIT)?
+    client.worker.phase = .Broken
+    let offer = h3wire.decode_canvas(body)?
+    check(offer.position == body.len() && offer.value.handed == 0 && offer.value.chunk == 0 && offer.value.bytes == size)?
+    let _ = finish_transfer(mut client,offer.value,true)?
+    size.to_f64() / std.num.max(1,std.sys.Clock.now()-start).to_f64()
+}
+
+/// Delivers exactly this chunk. When the worker falls back to TCP its inline descriptor stays in the reply.
+pub fn BulkWorker.decode_video(mut client: BulkWorker, request: h3wire.DecodeVideo, latent: [u8]) -> Reply<h3wire.Canvas>
+    needs { h3rdma.Native, Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    let r = request_chunk(mut client.worker,request,latent)?
+    if r.value.remote_keys.is_empty() { return move r }
+    let data = finish_transfer(mut client,r.value,false)?
+    Reply { value: move r.value, body: move data, position: 0 }
+}

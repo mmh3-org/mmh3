@@ -1,0 +1,1 @@
+Package { name: "h3cpu", caps: [], test_caps: [.Fs], deps: [Dep { name: "h3layout" }, Dep { name: "h3file" }, Dep { name: "h3sampler" }] }

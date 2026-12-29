@@ -5,7 +5,11 @@
 //! to see every key, so a block moves between "my tokens, every head" and "every token, my heads"
 //! and back. These are the two gathers that do it.
 
-use crate::{Buffer, Device, Error, Result, ops::Array};
+use crate::{
+    Buffer, Device, Error, Result,
+    ops::{Array, PackedRows},
+};
+use mmh3_core::safetensors::DType;
 pub use mmh3_core::shard::VelocityRows;
 
 /// This backend's regions answer with memory a Metal buffer stands behind, and that is the only
@@ -66,33 +70,15 @@ impl Memory {
     /// exchange moves a block's input as its INT8 layers consume it, an eighth of the bytes of
     /// what the projections would produce.
     pub fn write_quantized(&self, offset: usize, values: &Array) -> Result<Array> {
-        let [rows, cols] = values.shape();
-        let count = values.len();
-        if offset.checked_add(count).is_none_or(|end| end > self.bytes) {
-            return Err(Error::new(format!(
-                "{count} bytes at {offset} of a region of {}",
-                self.bytes
-            )));
-        }
-
-        let rotated = values.rotate()?;
-        let scales = Array::empty(&self.device, rows, 1)?;
-        let packed = self.device.alloc(count, None)?;
-        self.device.run(
-            "pack_linear_input",
-            &[&rotated.buffer, &packed, &scales.buffer],
-            &[cols as u32, 1],
-            rows,
-            true,
-        )?;
-        self.device.run(
-            "copy_bytes",
-            &[&packed, &self.buffer],
-            &[count as u32, 0, offset as u32],
-            count,
-            false,
-        )?;
-        Ok(scales)
+        self.check_bytes(offset, values.len())?;
+        PackedRows::write_int8(
+            &self.device,
+            &values.buffer,
+            DType::F32,
+            values.shape(),
+            &self.buffer,
+            offset,
+        )
     }
 
     /// Writes `values` as FP32 at `offset` bytes in, which is how the scale of every row travels

@@ -14,11 +14,12 @@
 //! Metal does not refuse memory past the GPU's share: it pages. So a model decides from what the
 //! device says it has left whether a whole checkpoint fits, and keeps back units only within it.
 
-use crate::model::{Weight, Weights};
-use crate::{Error, PAGE, Region, Result, free_bytes};
+use crate::model::{Loaded, Weight, Weights};
+use crate::{Error, PAGE, Region, Result, free_bytes, memory_budget};
 use mmh3_core::safetensors::{SafeTensors, TensorInfo};
-use mmh3_core::streaming::{Arrangement, Files, Unit, UnitReader};
+use mmh3_core::streaming::{Arrangement, Files, Piece, Unit, UnitReader, UnitTensor};
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
@@ -109,12 +110,61 @@ impl Drop for Loader {
     }
 }
 
+/// A rank may change between sessions. Keep its projections in separate regions
+/// so changing the head range need not read the rest of each block again.
+struct Projections {
+    first: usize,
+    full: Vec<Unit>,
+    // A whole block retained from a previous session can supply any range
+    // until eviction. Both parts still refer to the same original region.
+    joined: Vec<bool>,
+    rows: Option<[Range<usize>; 3]>,
+}
+
+fn copy_tensor(dest: &mut Unit, t: &UnitTensor) {
+    dest.insert(
+        &t.name,
+        t.dtype,
+        t.shape.clone(),
+        t.pieces.clone(),
+        t.arrangement,
+    );
+}
+
+fn copy_rows(dest: &mut Unit, t: &UnitTensor, rows: &[Range<usize>; 3]) -> Result<()> {
+    let [source] = &t.pieces[..] else {
+        return Err(Error::new(format!("{}: expected a single source", t.name)));
+    };
+    let count = t.shape.first().copied().unwrap_or(0);
+    if count == 0
+        || !source.bytes.is_multiple_of(count)
+        || t.arrangement != Arrangement::Contiguous
+        || rows.iter().any(|row| row.is_empty() || row.end > count)
+    {
+        return Err(Error::new(format!("{}: invalid projection rows", t.name)));
+    }
+    let stride = source.bytes / count;
+    let mut shape = t.shape.clone();
+    shape[0] = rows.iter().map(Range::len).sum();
+    let pieces = rows
+        .iter()
+        .map(|row| Piece {
+            file: source.file,
+            offset: source.offset + (row.start * stride) as u64,
+            bytes: row.len() * stride,
+        })
+        .collect();
+    dest.insert(&t.name, t.dtype, shape, pieces, t.arrangement);
+    Ok(())
+}
+
 /// The units of one model, which of them stay on the device, and the thread that reads the rest.
 pub(crate) struct Stream {
     /// What the units are, for the line that says how many are kept, such as "DiT blocks".
     what: &'static str,
     files: Files,
     units: Vec<Unit>,
+    projections: Option<Projections>,
     /// The order in which the units are given up.
     give_up: Vec<usize>,
     kept: Vec<bool>,
@@ -122,6 +172,7 @@ pub(crate) struct Stream {
     loaded: Vec<bool>,
     /// The memory a call computes in that the kept units were chosen beside, once they were.
     settled: Option<usize>,
+    rank: Option<RankShare>,
     loader: Option<Loader>,
     /// The regions units read on the way take turns in, which nothing holds.
     spare: Vec<Arc<Region>>,
@@ -131,6 +182,23 @@ pub(crate) struct Stream {
     regions: usize,
     /// Whether units may be kept back at all.
     keeps: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RankShare {
+    pub slots: usize,
+    pub fixed: usize,
+}
+
+fn rank_room(free: usize, held: usize, budget: usize, rank: Option<RankShare>) -> (usize, bool) {
+    let Some(RankShare { slots, fixed }) = rank else {
+        return (free.saturating_add(held), false);
+    };
+    // Every sibling can see the same free bytes. Only this rank can reuse its own
+    // blocks, and even a warm rank must leave the others their share of the device.
+    let available = (free / slots).saturating_add(held);
+    let share = (budget / slots).saturating_sub(fixed);
+    (available.min(share), available >= share)
 }
 
 impl Stream {
@@ -149,8 +217,10 @@ impl Stream {
             kept: vec![false; units.len()],
             loaded: vec![false; units.len()],
             units,
+            projections: None,
             give_up,
             settled: None,
+            rank: None,
             loader: None,
             spare: Vec::new(),
             used: VecDeque::new(),
@@ -170,12 +240,17 @@ impl Stream {
         file: &SafeTensors,
         info: &TensorInfo,
     ) {
-        self.let_go(weights);
+        self.kept.fill(false);
+        self.unload_unkept(weights);
         self.settled = None;
         self.loader = None;
-        self.spare.clear();
-        self.used.clear();
-        self.regions = 0;
+        self.clear_regions();
+        if let Some(plan) = self.projections.take() {
+            self.units.truncate(plan.first);
+            self.units.extend(plan.full);
+            self.loaded.truncate(self.units.len());
+            self.kept.truncate(self.units.len());
+        }
         let piece = self.files.piece(file, info);
         self.units[index].insert(
             name,
@@ -186,21 +261,124 @@ impl Stream {
         );
     }
 
+    pub(crate) fn select_rows(
+        &mut self,
+        weights: &Weights,
+        first: usize,
+        rows: Option<[Range<usize>; 3]>,
+        applies: impl Fn(&UnitTensor) -> bool,
+    ) -> Result<()> {
+        if self.projections.as_ref().and_then(|p| p.rows.as_ref()) == rows.as_ref() {
+            return Ok(());
+        }
+        let count = self.give_up.len();
+        let full = match &self.projections {
+            Some(p) => &p.full[..],
+            None => &self.units[first..],
+        };
+        let mut extra = Vec::with_capacity(full.len());
+        for block in full {
+            let mut projection = unit(&block.name);
+            for tensor in block.tensors().iter().filter(|t| applies(t)) {
+                if let Some(keep) = &rows {
+                    copy_rows(&mut projection, tensor, keep)?;
+                } else {
+                    copy_tensor(&mut projection, tensor);
+                }
+            }
+            if projection.bytes() == 0 || projection.bytes() == block.bytes() {
+                return Err(Error::new(format!(
+                    "{}: expected a projection and block weights",
+                    block.name
+                )));
+            }
+            extra.push(projection);
+        }
+        if let Some(plan) = &mut self.projections {
+            plan.rows = rows;
+            self.kept[count..].copy_from_slice(&plan.joined);
+            self.unload_unkept(weights);
+            self.units.truncate(count);
+        } else {
+            let full = self.units.split_off(first);
+            for block in &full {
+                let mut rest = unit(&block.name);
+                for tensor in block.tensors().iter().filter(|t| !applies(t)) {
+                    copy_tensor(&mut rest, tensor);
+                }
+                self.units.push(rest);
+            }
+            let joined = self.loaded[first..].to_vec();
+            self.kept.extend_from_slice(&joined);
+            self.loaded.extend_from_slice(&joined);
+            self.projections = Some(Projections {
+                first,
+                full,
+                joined,
+                rows,
+            });
+        }
+        self.units.extend(extra);
+        self.clear_regions();
+        self.settled = None;
+        Ok(())
+    }
+
+    fn parts(&self, index: usize) -> impl Iterator<Item = usize> + use<> {
+        let extra = self
+            .projections
+            .as_ref()
+            .and_then(|p| index.checked_sub(p.first))
+            .map(|i| self.give_up.len() + i);
+        std::iter::once(index).chain(extra)
+    }
+
     /// Keeps no unit back, for a model that runs once: it reads each unit once either way, and a
     /// unit kept back only holds memory that the model after it wants.
     pub(crate) fn keep_none(&mut self) {
         self.keeps = false;
+        self.settled = None;
     }
 
-    /// Lets go of the units kept back.
-    fn let_go(&mut self, weights: &Weights) {
-        for ((unit, kept), loaded) in self.units.iter().zip(&mut self.kept).zip(&mut self.loaded) {
-            if *loaded {
+    fn clear_regions(&mut self) {
+        self.spare.clear();
+        self.used.clear();
+        self.regions = 0;
+    }
+
+    fn unload_unkept(&mut self, weights: &Weights) {
+        for ((unit, &kept), loaded) in self.units.iter().zip(&self.kept).zip(&mut self.loaded) {
+            if *loaded && !kept {
                 weights.unload_unit(unit.tensors().iter().map(|tensor| tensor.name.as_str()));
+                *loaded = false;
             }
-            *kept = false;
-            *loaded = false;
         }
+        if let Some(plan) = &mut self.projections {
+            for (joined, &loaded) in plan.joined.iter_mut().zip(&self.loaded[plan.first..]) {
+                *joined &= loaded;
+            }
+        }
+    }
+
+    fn charged(&self, part: usize) -> Option<&Unit> {
+        if let Some(p) = &self.projections {
+            let count = self.give_up.len();
+            if part >= count {
+                if p.joined[part - count] {
+                    return None;
+                }
+            } else if part >= p.first && p.joined[part - p.first] {
+                return Some(&p.full[part - p.first]);
+            }
+        }
+        Some(&self.units[part])
+    }
+
+    fn total(&self) -> usize {
+        (0..self.units.len())
+            .filter_map(|i| self.charged(i))
+            .map(Unit::bytes)
+            .sum()
     }
 
     fn largest(&self) -> usize {
@@ -230,8 +408,9 @@ impl Stream {
             return Ok(Some(region));
         }
         if self.regions < REGIONS {
+            let region = Region::new(self.largest())?;
             self.regions += 1;
-            return Region::new(self.largest()).map(Some);
+            return Ok(Some(region));
         }
         Ok(None)
     }
@@ -260,60 +439,129 @@ impl Stream {
         weights: &Weights,
         unit: &Unit,
         region: &Arc<Region>,
-    ) -> Result<Vec<(String, Weight)>> {
+        rows: Option<[Range<usize>; 3]>,
+    ) -> Result<Vec<(String, Loaded)>> {
         unit.tensors()
             .iter()
             .map(|tensor| {
                 Ok((
                     tensor.name.clone(),
-                    Weight {
-                        buffer: weights.device.wrap(region, tensor.offset, tensor.bytes())?,
-                        shape: tensor.shape.clone(),
-                        dtype: tensor.dtype,
+                    Loaded {
+                        weight: Weight {
+                            buffer: weights.device.wrap(region, tensor.offset, tensor.bytes())?,
+                            shape: tensor.shape.clone(),
+                            dtype: tensor.dtype,
+                        },
+                        rows: rows.clone(),
                     },
                 ))
             })
             .collect()
     }
 
-    /// Keeps back as many units as fit beside `work` bytes of a call's own, which a model calls
-    /// before each call. A call that computes in more than the kept units were chosen beside lets
-    /// go of them and chooses again. The units given up last are kept first.
+    /// Keeps as many units as fit beside `work` bytes of a call's own. A larger call, such as
+    /// the first step after a draft, only gives up the blocks that no longer fit.
     pub(crate) fn settle(&mut self, weights: &Weights, work: usize) -> Result<()> {
         if self.settled.is_some_and(|settled| settled >= work) {
             return Ok(());
         }
-        self.let_go(weights);
-        // The units let go of are the device's again once the work that reads them is done.
+        self.plan(weights, work, &mut || false)?;
+        self.settled = Some(work);
+        Ok(())
+    }
+
+    /// A worker can still refuse the session until it announces readiness. If the
+    /// patched model fits, finish its reads while the leader can still fall back.
+    pub(crate) fn prepare_worker(
+        &mut self,
+        weights: &Weights,
+        work: usize,
+        rank: Option<RankShare>,
+        release: &mut dyn FnMut() -> bool,
+    ) -> Result<()> {
+        self.rank = rank;
+        self.plan(weights, work, release)?;
+        if self.kept.iter().all(|&keep| keep) {
+            let count = self.give_up.len();
+            let mut pass = self.pass(weights, 0..count)?;
+            for index in 0..count {
+                pass.enter(index)?;
+                pass.leave();
+            }
+        }
+        self.settled = Some(work);
+        Ok(())
+    }
+
+    fn plan(
+        &mut self,
+        weights: &Weights,
+        work: usize,
+        release: &mut dyn FnMut() -> bool,
+    ) -> Result<()> {
+        self.settled = None;
         weights.device.synchronize()?;
         self.start()?;
-        // The regions units read on the way take turns in, and one more for a region Metal has not
-        // let go of yet, besides what the call computes in.
-        let reserved = work + (REGIONS + 1) * self.largest() + HEADROOM;
-        let mut room = match self.keeps {
-            true => free_bytes()?.saturating_sub(reserved),
-            false => 0,
+        let room = if self.keeps {
+            // The allocation limit counts the tensor bytes, excluding the region's page padding.
+            let held = self
+                .loaded
+                .iter()
+                .enumerate()
+                .filter(|&(_, &loaded)| loaded)
+                .filter_map(|(i, _)| self.charged(i))
+                .flat_map(Unit::tensors)
+                .map(|tensor| tensor.bytes())
+                .sum();
+            let total = self.total();
+            loop {
+                let (free, budget) = memory_budget()?;
+                let (room, bounded) = rank_room(free, held, budget, self.rank);
+                let available = room.saturating_sub(work).saturating_sub(HEADROOM);
+                if available >= total || bounded || !release() {
+                    break available;
+                }
+            }
+        } else {
+            0
         };
-        let mut chosen = Vec::new();
+        self.keep_fitting(weights, room);
+        println!(
+            "keeping {} of {} {} on the device and reading the rest as they run",
+            self.kept[..self.give_up.len()]
+                .iter()
+                .filter(|&&kept| kept)
+                .count(),
+            self.give_up.len(),
+            self.what
+        );
+        Ok(())
+    }
+
+    fn keep_fitting(&mut self, weights: &Weights, room: usize) {
+        if self.keeps && self.total() <= room {
+            self.kept.fill(true);
+            self.clear_regions();
+            return;
+        }
+        // Units read on the way share REGIONS buffers, plus one Metal may still hold.
+        let mut room = room.saturating_sub(self.largest().saturating_mul(REGIONS + 1));
+        self.kept.fill(false);
         for &index in self.give_up.iter().rev() {
-            let bytes = self.units[index].bytes();
+            let bytes = self
+                .parts(index)
+                .filter_map(|i| self.charged(i))
+                .map(Unit::bytes)
+                .sum::<usize>();
             if bytes > room {
                 break;
             }
             room -= bytes;
-            chosen.push(index);
+            for part in self.parts(index) {
+                self.kept[part] = true;
+            }
         }
-        println!(
-            "keeping {} of {} {} on the device and reading the rest as they run",
-            chosen.len(),
-            self.units.len(),
-            self.what
-        );
-        for index in chosen {
-            self.kept[index] = true;
-        }
-        self.settled = Some(work);
-        Ok(())
+        self.unload_unkept(weights);
     }
 
     /// A pass over `order`, the units one call runs in the order it runs them.
@@ -325,12 +573,14 @@ impl Stream {
         self.start()?;
         let queue = order
             .into_iter()
+            .flat_map(|index| self.parts(index))
             .filter(|&index| !self.loaded[index])
             .collect();
         let mut pass = Pass {
             stream: self,
             weights,
             queue,
+            current: None,
             next: 0,
             loading: VecDeque::new(),
             ready: HashMap::new(),
@@ -345,6 +595,7 @@ pub(crate) struct Pass<'a> {
     stream: &'a mut Stream,
     weights: &'a Weights,
     queue: Vec<usize>,
+    current: Option<usize>,
     /// The first unit of the queue not asked for yet.
     next: usize,
     /// Units asked for whose answers have not come yet, oldest first.
@@ -354,10 +605,16 @@ pub(crate) struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    /// Asks for the next units while there are regions to read them into. A unit kept back has
-    /// a region of its own.
+    /// Limit even the reads with their own regions. A failed pass must drain every queued read.
+    fn next_read(&self) -> Option<usize> {
+        if self.loading.len() + self.ready.len() >= REGIONS {
+            return None;
+        }
+        self.queue.get(self.next).copied()
+    }
+
     fn request(&mut self) -> Result<()> {
-        while let Some(&index) = self.queue.get(self.next) {
+        while let Some(index) = self.next_read() {
             let region = match self.stream.kept[index] {
                 true => Region::new(self.stream.units[index].bytes())?,
                 false => match self.stream.free_region()? {
@@ -386,7 +643,10 @@ impl Pass<'_> {
             .loader
             .as_ref()
             .expect("a pass starts the loader");
-        loader.send(&self.stream.units[index], region)?;
+        if let Err(error) = loader.send(&self.stream.units[index], region) {
+            self.take_back(index, None);
+            return Err(error);
+        }
         self.loading.push_back(index);
         self.next += 1;
         Ok(())
@@ -394,8 +654,25 @@ impl Pass<'_> {
 
     /// Brings `index`'s tensors to the device, before the work that reads them is encoded.
     pub(crate) fn enter(&mut self, index: usize) -> Result<()> {
+        self.leave();
+        self.current = Some(index);
+        for part in self.stream.parts(index) {
+            if let Err(e) = self.enter_part(part) {
+                self.leave();
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn enter_part(&mut self, index: usize) -> Result<()> {
         if self.stream.loaded[index] {
             return Ok(());
+        }
+        // If a read still fits after request(), it was waiting for a staging region.
+        // Submit the work holding those regions before waiting on the reader.
+        if self.next_read().is_some() {
+            self.weights.device.submit()?;
         }
         while !self.ready.contains_key(&index) {
             // Every region holds a unit that has run, so the next one waits for one of them.
@@ -426,22 +703,34 @@ impl Pass<'_> {
             }
         }
         let region = self.ready.remove(&index).expect("read above");
-        let buffers = Stream::buffers(self.weights, &self.stream.units[index], &region)?;
-        if self.stream.kept[index] {
-            self.stream.loaded[index] = true;
-        } else {
+        let rows = self
+            .stream
+            .projections
+            .as_ref()
+            .filter(|_| index >= self.stream.give_up.len())
+            .and_then(|p| p.rows.clone());
+        let buffers = Stream::buffers(self.weights, &self.stream.units[index], &region, rows);
+        // A failed wrap can still leave earlier buffers referencing the region.
+        if !self.stream.kept[index] {
             self.stream.used.push_back(region);
         }
+        let buffers = buffers?;
+        self.stream.loaded[index] = self.stream.kept[index];
         self.weights.load_unit(buffers);
         self.request()
     }
 
-    /// Lets go of `index`'s tensors. The work already encoded keeps their buffers until it is done.
-    pub(crate) fn leave(&mut self, index: usize) {
-        if !self.stream.loaded[index] {
-            let unit = &self.stream.units[index];
-            self.weights
-                .unload_unit(unit.tensors().iter().map(|tensor| tensor.name.as_str()));
+    /// Work already encoded keeps the current unit's buffers until it is done.
+    pub(crate) fn leave(&mut self) {
+        let Some(index) = self.current.take() else {
+            return;
+        };
+        for part in self.stream.parts(index) {
+            if !self.stream.loaded[part] {
+                let unit = &self.stream.units[part];
+                self.weights
+                    .unload_unit(unit.tensors().iter().map(|tensor| tensor.name.as_str()));
+            }
         }
     }
 }
@@ -450,6 +739,7 @@ impl Drop for Pass<'_> {
     /// Waits for the reads still under way, so that the next pass reads only its own answers, and
     /// takes back their regions. A read that failed leaves one to make again.
     fn drop(&mut self) {
+        self.leave();
         while let Some(index) = self.loading.pop_front() {
             let loader = self
                 .stream
@@ -462,5 +752,316 @@ impl Drop for Pass<'_> {
         for (index, region) in std::mem::take(&mut self.ready) {
             self.take_back(index, Some(region));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn sibling_plans_respect_free_memory_and_the_process_limit() {
+        let budget = 10_001;
+        let rank = |fixed| Some(RankShare { slots: 2, fixed });
+        let first = rank_room(budget - 200, 0, budget, rank(200));
+        let second = rank_room(budget - 200 - 400, 0, budget, rank(400));
+        assert_eq!(first, (4_800, true));
+        assert_eq!(first.0 + 200 + second.0 + 400, budget - 1);
+        assert_eq!(rank_room(100, 4_750, budget, rank(200)), first);
+        assert_eq!(rank_room(100, 4_600, budget, rank(200)), (4_650, false));
+        assert_eq!(rank_room(100, 0, budget, rank(6_000)), (0, true));
+        assert_eq!(rank_room(6_500, 2_500, budget, None), (9_000, false));
+
+        // Both cold ranks may plan before the cached text encoder has been evicted.
+        let free = 54 - 24 - 2;
+        let cold = rank_room(free, 0, 54, rank(1));
+        assert_eq!(cold, (14, false));
+        assert_eq!(2 * cold.0, free);
+        assert_eq!(rank_room(52, 0, 54, rank(1)), (26, true));
+        assert_eq!(rank_room(26, 0, 54, rank(1)), (13, false));
+    }
+
+    #[test]
+    fn changing_heads_only_discards_the_projection_and_streams_both_parts_together() {
+        let file = SafeTensors::open(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/dit_tiny.safetensors"
+        )))
+        .unwrap();
+        let weights = Weights::load(&file, "weight.").unwrap();
+        let mut files = Files::default();
+        let count = REGIONS + 2;
+        let units = (0..count)
+            .map(|i| {
+                let mut block = unit(&format!("block.{i}"));
+                for (suffix, key) in [
+                    ("norm", "norm1.weight"),
+                    ("projection", "attn.qkv_proj.weight"),
+                ] {
+                    let tensor = file.get(&format!("weight.blocks.0.{key}")).unwrap();
+                    block.insert(
+                        &format!("{i}.{suffix}"),
+                        tensor.dtype,
+                        tensor.shape.clone(),
+                        vec![files.piece(&file, tensor)],
+                        Arrangement::Contiguous,
+                    );
+                }
+                block
+            })
+            .collect();
+        let mut stream = Stream::new("blocks", files, units, (0..count).collect());
+        let select = |s: &mut Stream, first: usize| {
+            let rows = std::array::from_fn(|i| i * 256 + first..i * 256 + first + 128);
+            s.select_rows(&weights, 0, Some(rows), |t| t.name.ends_with(".projection"))
+        };
+        let last = count - 1;
+        let unsplit = stream.units[last].bytes();
+        stream.kept[last] = true;
+        {
+            let mut pass = stream.pass(&weights, [last]).unwrap();
+            pass.enter(last).unwrap();
+            pass.leave();
+        }
+        select(&mut stream, 0).unwrap();
+        assert_eq!(stream.units.len(), 2 * count);
+        let split = stream.units[0].bytes() + stream.units[count].bytes();
+        assert_eq!(stream.total(), last * split + unsplit);
+        assert!(weights.array(&format!("{last}.projection")).is_ok());
+        stream
+            .prepare_worker(&weights, 1, None, &mut || false)
+            .unwrap();
+        assert!(stream.loaded.iter().all(|&loaded| loaded));
+        select(&mut stream, 0).unwrap();
+        assert!(stream.loaded.iter().all(|&loaded| loaded));
+        select(&mut stream, 128).unwrap();
+        assert!(stream.loaded[..count].iter().all(|&loaded| loaded));
+        assert!(
+            stream.loaded[count..count + last]
+                .iter()
+                .all(|&loaded| !loaded)
+        );
+        assert!(stream.loaded[count + last]);
+        assert!(weights.array(&format!("{last}.projection")).is_ok());
+        assert!(select(&mut stream, 129).is_err());
+        assert_eq!(stream.units[count].tensors()[0].shape, [384, 192]);
+        stream.keep_fitting(&weights, 0);
+        assert!(split < unsplit);
+        assert_eq!(stream.total(), count * split);
+        // An exchange can fail after the block enters and skip the normal leave.
+        {
+            let mut pass = stream.pass(&weights, [last]).unwrap();
+            pass.enter(last).unwrap();
+        }
+        assert!(weights.array(&format!("{last}.norm")).is_err());
+        assert!(
+            weights
+                .array(&format!("{last}.projection"))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("missing tensor")
+        );
+        for _ in 0..2 {
+            let mut pass = stream.pass(&weights, 0..count).unwrap();
+            for i in 0..count {
+                pass.enter(i).unwrap();
+                let norm = format!("{i}.norm");
+                let projection = format!("{i}.projection");
+                assert!(weights.array(&norm).is_ok());
+                assert!(weights.array(&projection).is_err());
+                pass.leave();
+                assert!(weights.array(&norm).is_err());
+            }
+        }
+        stream
+            .prepare_worker(&weights, 1, None, &mut || false)
+            .unwrap();
+        assert!(stream.loaded.iter().all(|&loaded| loaded));
+    }
+
+    #[test]
+    fn rejected_host_allocations_leave_every_read_slot_available() {
+        let impossible = isize::MAX as usize + 1;
+        let mut block = unit("oversized");
+        block.insert(
+            "large",
+            mmh3_core::safetensors::DType::U8,
+            vec![impossible],
+            vec![Piece {
+                file: 0,
+                offset: 0,
+                bytes: impossible,
+            }],
+            Arrangement::Contiguous,
+        );
+        let mut stream = Stream::new("blocks", Files::default(), vec![block], vec![0]);
+        for _ in 0..REGIONS {
+            assert!(stream.free_region().is_err());
+        }
+        stream.units[0] = unit("small");
+        let mut held = Vec::new();
+        for _ in 0..REGIONS {
+            let region = stream.free_region().unwrap().unwrap();
+            held.push(region.clone());
+            stream.used.push_back(region);
+        }
+        assert!(stream.free_region().unwrap().is_none());
+        drop(held);
+        assert!(stream.free_region().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_failed_second_buffer_wrap_does_not_exhaust_the_region_pool() {
+        let file = SafeTensors::open(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/dit_tiny.safetensors"
+        )))
+        .unwrap();
+        let weights = Weights::load(&file, "weight.").unwrap();
+        let mut files = Files::default();
+        let info = file.get("weight.blocks.0.norm1.weight").unwrap();
+        let mut block = unit("block");
+        for name in ["norm", "norm2", "part1", "part2"] {
+            block.insert(
+                name,
+                info.dtype,
+                info.shape.clone(),
+                vec![files.piece(&file, info)],
+                Arrangement::Contiguous,
+            );
+        }
+        let mut stream = Stream::new("blocks", files, vec![block], vec![0]);
+        stream
+            .select_rows(&weights, 0, Some([0..32, 64..96, 128..160]), |t| {
+                t.name.starts_with("part")
+            })
+            .unwrap();
+        // The second tensor starts between pages, so Metal refuses its wrap.
+        let mut broken = Unit::new("unaligned");
+        for tensor in stream.units[1].tensors() {
+            copy_tensor(&mut broken, tensor);
+        }
+        let good = std::mem::replace(&mut stream.units[1], broken);
+        for _ in 0..REGIONS + 1 {
+            {
+                let mut pass = stream.pass(&weights, [0]).unwrap();
+                let error = pass.enter(0).unwrap_err();
+                assert!(error.to_string().contains("whole pages"), "{error}");
+            }
+            assert!(weights.array("norm").is_err());
+            assert_eq!(stream.regions, stream.spare.len() + stream.used.len());
+        }
+        assert_eq!(good.bytes(), stream.largest());
+        stream.units[1] = good;
+        let mut pass = stream.pass(&weights, [0]).unwrap();
+        pass.enter(0).unwrap();
+        pass.leave();
+    }
+
+    fn fixture_stream(file: &SafeTensors, count: usize) -> Stream {
+        let mut files = Files::default();
+        let units = (0..count)
+            .map(|index| {
+                let key = if index == 0 {
+                    "input.context"
+                } else {
+                    "input.audio"
+                };
+                let info = file.get(key).unwrap();
+                let name = format!("block.{index}");
+                let mut block = unit(&name);
+                block.insert(
+                    &name,
+                    info.dtype,
+                    info.shape.clone(),
+                    vec![files.piece(file, info)],
+                    Arrangement::Contiguous,
+                );
+                block
+            })
+            .collect();
+        Stream::new("blocks", files, units, (0..count).collect())
+    }
+
+    #[test]
+    fn submits_work_before_a_pending_read_needs_the_same_region() {
+        let file = SafeTensors::open(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/dit_tiny.safetensors"
+        )))
+        .unwrap();
+        let expected: Vec<_> = file
+            .data(file.get("input.context").unwrap())
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&x| 2.0 * f32::from_le_bytes(x))
+            .collect();
+        let mut weights = Weights::load_selected(&file, "", |_| false).unwrap();
+        // Other tests can submit work on the shared device between counter reads.
+        weights.device = crate::Device::new().unwrap();
+        for (count, keep, submits) in [
+            (REGIONS, false, false),
+            (REGIONS + 1, false, true),
+            (REGIONS + 1, true, false),
+        ] {
+            let mut stream = fixture_stream(&file, count);
+            stream.keep_fitting(&weights, if keep { stream.total() } else { 0 });
+            let mut pass = stream.pass(&weights, 0..count).unwrap();
+            pass.enter(0).unwrap();
+            let before = weights.device.stats().command_buffers;
+            let doubled = {
+                let x = weights.array("block.0").unwrap();
+                x.add(&x).unwrap()
+            };
+            pass.leave();
+            pass.enter(1).unwrap();
+            assert_eq!(
+                weights.device.stats().command_buffers,
+                before + u64::from(submits)
+            );
+            for index in 2..count {
+                pass.enter(index).unwrap();
+            }
+            assert_eq!(doubled.to_f32().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_larger_step_reuses_loaded_blocks_and_evicts_only_what_no_longer_fits() {
+        let file = SafeTensors::open(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/dit_tiny.safetensors"
+        )))
+        .unwrap();
+        let weights = Weights::load(&file, "weight.").unwrap();
+        let count = REGIONS + 3;
+        let mut stream = fixture_stream(&file, count);
+        let bytes = stream.largest();
+
+        // The text refiner runs before the first step has picked the blocks to keep.
+        drop(stream.pass(&weights, 0..1).unwrap());
+        assert_ne!(stream.regions, 0);
+        stream.keep_fitting(&weights, count * bytes);
+        assert_eq!(stream.regions, 0);
+        assert!(stream.kept.iter().all(|&kept| kept));
+        {
+            let mut pass = stream.pass(&weights, 0..count).unwrap();
+            assert_eq!(pass.loading.len(), REGIONS);
+            for index in 0..count {
+                pass.enter(index).unwrap();
+                pass.leave();
+            }
+        }
+        stream.settle(&weights, 1).unwrap();
+        stream.settle(&weights, 2).unwrap();
+        assert!(stream.loaded.iter().all(|&loaded| loaded));
+
+        stream.keep_fitting(&weights, (REGIONS + 2) * bytes);
+        assert_eq!(stream.loaded, stream.kept);
+        assert_eq!(stream.loaded.iter().filter(|&&loaded| loaded).count(), 1);
+        assert!(stream.loaded[count - 1]);
     }
 }

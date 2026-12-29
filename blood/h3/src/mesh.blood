@@ -1,0 +1,521 @@
+namespace h3
+
+linear struct Mesh {
+    port: u32
+    priv shard: h3shard.Shard
+    priv exchange: h3shard.Exchange
+    priv hidden: u64
+    priv token: str
+    priv listener: Option<std.os.Fd>
+    priv peers: Vec<Option<std.os.Fd>>
+    priv ports: Option<std.sync.Shared<std.sync.Mutex<RankPorts>>> = .None
+    priv linked: Vec<bool> = []
+}
+
+priv const BF16_HEAD_BYTES: u64 = h3shard.HEAD_DIM * 2
+
+priv fn peer_refused(peer: u64, message: str) -> h3net.Remote { invalid_work("rank $peer refused the exchange: $message") }
+priv fn peer_lost(peer: u64) -> h3net.Remote { invalid_work("lost the connection to rank $peer") }
+priv fn peer_garbled(peer: u64) -> h3net.Remote { invalid_work("rank $peer hung up or sent an unexpected message") }
+priv fn peer_absent(peer: u64) -> h3net.Remote { invalid_work("no connection to rank $peer") }
+
+priv fn shard_rows(span: h3wire.ShardSpan) -> u64 { (span.tokens[1] - span.tokens[0]).to_u64() }
+priv fn shard_heads(span: h3wire.ShardSpan) -> u64 { (span.heads[1] - span.heads[0]).to_u64() }
+
+fn peer_address(listen: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.from_ip(listen.ip(),0)
+}
+
+fn open_mesh(shard: h3shard.Shard, hidden: u64, token: str, address: std.sys.SocketAddr) -> Mesh needs { std.sys.Net } fails { h3net.Remote } {
+    let exchange = h3shard.Exchange.new(shard,hidden,false) ?? fail invalid_work("invalid rank assignment")
+    let _ = exchange.regions() ?? fail invalid_work("rank assignment is too large")
+    let ranks = shard.spans.len()
+    let end = shard.spans[ranks-1]
+    if end.tokens[1].to_u64() > std.u64.MAX / BF16_HEAD_BYTES / end.heads[1].to_u64() {
+        fail invalid_work("rank assignment is too large")
+    }
+    let peers = Vec.new_linear<Option<std.os.Fd>>()
+    for _ in 0..ranks { peers.push_linear(.None) }
+    if ranks == 1 {
+        return Mesh { port: 0, shard: shard.clone(), exchange: move exchange, hidden, token: token.clone(),
+            listener: .None, peers: move peers }
+    }
+    errdefer close_peer_sockets(move peers)
+    let listener = h3net.listen(peer_address(address)) ?? fail invalid_work("cannot listen for peer ranks")
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? fail invalid_work("cannot listen for peer ranks")
+    Mesh { port: port.to_u32(), shard: shard.clone(), exchange: move exchange, hidden, token: token.clone(),
+        listener: .Some(move listener), peers: move peers }
+}
+
+fn mesh_offer(mesh: Mesh) -> h3wire.SessionReady fails { h3net.Remote } {
+    let offer = h3wire.SessionReady { listen_port: mesh.port, regions: [] }
+    if mesh.shard.is_whole() { return offer }
+    let made = mesh.exchange.regions() ?? fail invalid_work("rank assignment is too large")
+    for held in made {
+        let (kind,peer) = held.area.code()
+        offer.regions.push(h3wire.RemoteRegion { owner: mesh.shard.rank, kind, peer, address: 0, bytes: held.bytes, keys: [] })
+    }
+    offer
+}
+
+fn close_mesh(move mesh: Mesh) needs { h3rdma.Native, std.sys.Net } {
+    let Mesh { listener, peers, ports, .. } = move mesh
+    release_ports(move ports)
+    close_peer_socket(move listener)
+    close_peer_sockets(move peers)
+}
+
+priv fn close_peer_sockets(move peers: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
+    peers.drain_with({ move peer => close_peer_socket(move peer) })
+}
+
+priv fn close_peer_socket(move held: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn peer_addresses(table: h3wire.SessionTable, ranks: u64) -> Vec<str> fails { h3net.Remote } {
+    let found = Vec.filled<str>(ranks,"")
+    for entry in table.listens {
+        let peer = entry.rank.to_u64()
+        if peer >= ranks || entry.address.is_empty() || !found[peer].is_empty() { fail invalid_work("invalid peer table") }
+        found[peer] = entry.address.clone()
+    }
+    for offer in table.regions {
+        if offer.owner.to_u64() >= ranks { fail invalid_work("invalid peer table") }
+    }
+    found
+}
+
+fn join_mesh(mut mesh: Mesh, table: h3wire.SessionTable) needs { std.sys.Net, std.sys.Dns } fails { h3net.Remote } {
+    let ranks = mesh.peers.len_linear()
+    let rank = mesh.shard.rank.to_u64()
+    let addresses = peer_addresses(table,ranks)?
+    if ranks == 1 { return }
+    for peer in rank+1..ranks {
+        if addresses[peer].is_empty() { fail invalid_work("rank $peer named no port") }
+    }
+    let .Some(listener) = mesh.listener.take() else { fail invalid_work("peer ranks already joined") }
+    defer std.sys.Net.close_quiet(move listener)
+    for _ in 0..rank {
+        let fd = std.sys.Net.accept(listener) ?? fail invalid_work("cannot accept a peer rank")
+        errdefer std.sys.Net.close_quiet(move fd)
+        let peer = (h3net.identify_peer(fd,mesh.shard.rank,mesh.token) ?? fail invalid_work("a peer failed to authenticate")).to_u64()
+        if mesh.peers[peer].is_some() { fail invalid_work("rank $peer joined twice") }
+        close_peer_socket(std.mem.replace(mut mesh.peers[peer],.Some(move fd)))
+    }
+    for peer in rank+1..ranks {
+        let address = h3lead.endpoint(addresses[peer]) ?? fail invalid_work("invalid address for rank $peer")
+        let fd = h3net.dial_peer(address,mesh.shard.rank,mesh.token) ?? fail invalid_work("cannot reach rank $peer")
+        close_peer_socket(std.mem.replace(mut mesh.peers[peer],.Some(move fd)))
+    }
+    // A bad window can be visible only to its sender. Dial every rank first
+    // so a refusal cannot strand that rank in accept.
+    if mesh.ports is .Some(ports) {
+        let result: Result<(),h3net.Remote> = std.sync.Shared.with_mutex(ports,{ mut p =>
+            try p.lookup_regions(mesh.exchange,mesh.shard.rank,mesh.linked,table.regions)
+        })
+        result?
+    }
+}
+
+priv fn send_peer_writes(mesh: Mesh, fd: std.os.Fd, peer: u32, phase: h3shard.Phase, first: [u8], second: [u8])
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let writes = mesh.exchange.writes(peer,phase)?
+    for i in 0..writes.len() {
+        h3net.send_write(fd,writes[i].write,if i == 0 { first } else { second },h3net.BODY_LIMIT)?
+    }
+}
+
+priv struct PeerRows { values: std.bytes.Bytes, scales: std.bytes.Bytes, skipped: u64 = 0 }
+
+priv fn trade_writes(mesh: Mesh, fd: std.os.Fd, peer: u32, phase: h3shard.Phase, first: [u8], second: [u8], mut into: PeerRows)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, h3net.Remote } {
+    let expected = mesh.exchange.incoming(peer,phase)?
+    if mesh.shard.rank < peer { send_peer_writes(mesh,fd,peer,phase,first,second)? }
+    h3net.receive_write_after(fd,expected[0].write,into.skipped*mesh.hidden,mut into.values)?
+    if expected.len() == 2 { h3net.receive_write_after(fd,expected[1].write,into.skipped*4,mut into.scales)? }
+    if mesh.shard.rank > peer { send_peer_writes(mesh,fd,peer,phase,first,second)? }
+}
+
+priv fn linked_peer(mesh: Mesh, peer: u64) -> bool {
+    !mesh.linked.is_empty() && mesh.linked[peer]
+}
+
+priv fn trade_with_peer(mesh: Mesh, peer: u64, phase: h3shard.Phase, first: [u8], second: [u8], mut into: PeerRows)
+    needs { std.sys.Net } fails { h3net.Remote } {
+    if mesh.peers[peer] is .Some(fd) {
+        return try { trade_writes(mesh,fd,peer.to_u32(),phase,first,second,mut into)? } catch {
+            h3net.Remote { message } => fail peer_refused(peer,message)
+            std.sys.IoError { .. } => fail peer_lost(peer)
+            std.Malformed { .. } => fail peer_garbled(peer)
+        }
+    }
+    fail peer_absent(peer)
+}
+
+priv fn trade_empty_write(fd: std.os.Fd, rank: u32, peer: u32) needs { std.sys.Net }
+    fails { std.sys.IoError, std.Malformed, h3net.Remote } {
+    let write = h3wire.ShardWrite { to: peer, kind: 0, peer: 0, offset: 0, bytes: 0, last: 1 }
+    if rank < peer { h3net.send_write(fd,write,[],h3wire.SHARD_WRITE_BYTES)? }
+    let w = h3net.receive_write(fd,rank,h3wire.SHARD_WRITE_BYTES)?.value
+    if w.kind != 0 || w.peer != 0 || w.offset != 0 || w.last != 1 { fail std.Malformed { at: 0 } }
+    if rank > peer { h3net.send_write(fd,write,[],h3wire.SHARD_WRITE_BYTES)? }
+}
+
+@derive(Copy)
+priv enum PeerMeeting { EmptyWrite, Ready }
+
+priv fn meet_peer(fd: std.os.Fd, rank: u32, peer: u32, meeting: PeerMeeting) needs { std.sys.Net }
+    fails { std.sys.IoError, std.Malformed, h3net.Remote } {
+    match meeting {
+        .EmptyWrite => trade_empty_write(fd,rank,peer)?
+        .Ready => h3net.barrier(fd,rank < peer)?
+    }
+}
+
+priv fn meet_peers(mesh: Mesh, meeting: PeerMeeting) needs { std.sys.Net } fails { h3net.Remote } {
+    for peer in 0..mesh.shard.spans.len() {
+        if peer == mesh.shard.rank.to_u64() { continue }
+        if meeting is .EmptyWrite && linked_peer(mesh,peer) { continue }
+        if mesh.peers[peer] is .Some(fd) {
+            try { meet_peer(fd,mesh.shard.rank,peer.to_u32(),meeting)? } catch {
+                h3net.Remote { message } => fail peer_refused(peer,message)
+                std.sys.IoError { .. } => fail peer_lost(peer)
+                std.Malformed { .. } => fail peer_garbled(peer)
+            }
+        } else { fail peer_absent(peer) }
+    }
+}
+
+// Only socket pairs send empty writes. All ranks complete the second
+// barrier before any peer may overwrite the registered rows we just read.
+priv fn finish_peer_trade(mesh: Mesh) needs { std.sys.Net } fails { h3net.Remote } {
+    meet_peers(mesh,.EmptyWrite)?
+    meet_peers(mesh,.Ready)?
+}
+
+fn gather_rows(mesh: Mesh, quant: [u8], scales: [u8]) -> (Vec<u8>,Vec<u8>) needs { h3rdma.Native, std.sys.Net } fails { h3net.Remote } {
+    let own = mesh.shard.own()
+    let ranks = mesh.shard.spans.len()
+    let tokens = mesh.shard.spans[ranks-1].tokens[1].to_u64()
+    if quant.len() != shard_rows(own)*mesh.hidden || scales.len() != shard_rows(own)*4 { fail invalid_work("wrong number of rows to gather") }
+    let packed = tokens
+    if mesh.ports is .Some(ports) {
+        send_registered(ports,mesh.exchange,mesh.linked,.Projection,quant,scales)?
+        packed -= shard_rows(own)
+    }
+    for peer in 0..mesh.linked.len() {
+        if mesh.linked[peer] { packed -= shard_rows(mesh.shard.spans[peer]) }
+    }
+    let rows = PeerRows { values: std.bytes.Bytes.with_capacity(packed*mesh.hidden), scales: std.bytes.Bytes.with_capacity(packed*4) }
+    // Local rows are already in the registered region after publication.
+    for peer in 0..ranks {
+        let local = peer == mesh.shard.rank.to_u64()
+        if linked_peer(mesh,peer) || (local && mesh.ports.is_some()) {
+            rows.skipped += shard_rows(mesh.shard.spans[peer])
+        } else if local {
+            rows.values.push_bytes(quant)
+            rows.scales.push_bytes(scales)
+        } else {
+            trade_with_peer(mesh,peer,.Projection,quant,scales,mut rows)?
+        }
+    }
+    meet_peers(mesh,.Ready)?
+    let PeerRows { values, scales: joined, .. } = rows
+    if mesh.ports is .Some(ports) {
+        let out = receive_registered(ports,.Normalized)?
+        let steps = receive_registered(ports,.Scales)?
+        let at = 0u64
+        for peer in 0..ranks {
+            let span = mesh.shard.spans[peer]
+            if peer != mesh.shard.rank.to_u64() && !linked_peer(mesh,peer) {
+                let start = span.tokens[0].to_u64()
+                let count = shard_rows(span)
+                out.copy_from_slice(start*mesh.hidden,values.view_of(),at*mesh.hidden,count*mesh.hidden)
+                steps.copy_from_slice(start*4,joined.view_of(),at*4,count*4)
+                at += count
+            }
+        }
+        finish_peer_trade(mesh)?
+        return (move out,move steps)
+    }
+    finish_peer_trade(mesh)?
+    (values.into_vec(),joined.into_vec())
+}
+
+priv fn place_heads(mut out: Vec<u8>, width: u64, span: h3wire.ShardSpan, part: [u8]) {
+    let inner = shard_heads(span)*BF16_HEAD_BYTES
+    let column = span.heads[0].to_u64()*BF16_HEAD_BYTES
+    for i in 0..part.len()/inner { out.copy_from_slice(i*width+column,part,i*inner,inner) }
+}
+
+fn scatter_heads(mesh: Mesh, attended: [u8]) -> Vec<u8> needs { h3rdma.Native, std.sys.Net } fails { h3net.Remote } {
+    let own = mesh.shard.own()
+    let ranks = mesh.shard.spans.len()
+    let end = mesh.shard.spans[ranks-1]
+    let inner = shard_heads(own)*BF16_HEAD_BYTES
+    if attended.len() != end.tokens[1].to_u64()*inner { fail invalid_work("wrong number of attended bytes") }
+    let width = end.heads[1].to_u64()*BF16_HEAD_BYTES
+    let out = Vec.zeroed_u8(shard_rows(own)*width)
+    place_heads(mut out,width,own,attended[own.tokens[0].to_u64()*inner..own.tokens[1].to_u64()*inner])
+    if mesh.ports is .Some(ports) {
+        send_registered(ports,mesh.exchange,mesh.linked,.Attention,attended,[])?
+    }
+    let part = PeerRows { values: std.bytes.Bytes.new(), scales: std.bytes.Bytes.new() }
+    for peer in 0..ranks {
+        if peer == mesh.shard.rank.to_u64() || linked_peer(mesh,peer) { continue }
+        let span = mesh.shard.spans[peer]
+        part.values.clear()
+        trade_with_peer(mesh,peer,.Attention,attended[span.tokens[0].to_u64()*inner..span.tokens[1].to_u64()*inner],[],mut part)?
+        place_heads(mut out,width,span,part.values.view_of())
+    }
+    meet_peers(mesh,.Ready)?
+    if mesh.ports is .Some(ports) {
+        for peer in 0..ranks {
+            if !linked_peer(mesh,peer) { continue }
+            let received = receive_registered(ports,.Received(peer.to_u32()))?
+            place_heads(mut out,width,mesh.shard.spans[peer],received)
+        }
+    }
+    finish_peer_trade(mesh)?
+    out
+}
+
+priv fn mesh_shard(rank: u32, ranks: u64) -> h3shard.Shard fails { std.Malformed } {
+    let rows = [2u32,1,4]
+    let heads = [1u32,3,2]
+    let spans = Vec.new<h3wire.ShardSpan>()
+    let t = 0u32
+    let h = 0u32
+    for i in 0..ranks {
+        spans.push(h3wire.ShardSpan { tokens: [t,t+rows[i]], heads: [h,h+heads[i]] })
+        t += rows[i]
+        h += heads[i]
+    }
+    h3shard.Shard.from_wire(rank,ranks.to_u32(),spans,t.to_u64(),h.to_u64())?
+}
+
+// The byte a (row, head or column, position) holds, wherever it travels.
+priv fn mesh_bytes(rows: [u32; 2], columns: [u32; 2], width: u64, salt: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for row in rows[0]..rows[1] {
+        for column in columns[0]..columns[1] {
+            for i in 0..width { out.push_byte(((row.to_u64()*67+column.to_u64()*29+i*3+salt)%251).to_u8()) }
+        }
+    }
+    out
+}
+
+priv fn mesh_round(mesh: Mesh, salt: u64) -> bool needs { h3rdma.Native, std.sys.Net } fails { h3net.Remote } {
+    let own = mesh.shard.own()
+    let end = mesh.shard.spans[mesh.shard.spans.len()-1]
+    let every: [u32; 2] = [0,end.tokens[1]]
+    let (all,steps) = gather_rows(mesh,mesh_bytes(own.tokens,[0,1],8,salt),mesh_bytes(own.tokens,[0,1],4,salt+9))?
+    let out = scatter_heads(mesh,mesh_bytes(every,own.heads,256,salt+5))?
+    all == mesh_bytes(every,[0,1],8,salt) && steps == mesh_bytes(every,[0,1],4,salt+9) &&
+        out == mesh_bytes(own.tokens,[0,end.heads[1]],256,salt+5)
+}
+
+priv fn mesh_rounds(mesh: Mesh) -> bool needs { h3rdma.Native, std.sys.Net } {
+    for i in 0..3 {
+        let same: Option<bool> = try mesh_round(mesh,i)
+        if same != .Some(true) { return false }
+    }
+    true
+}
+
+priv fn mesh_table(ports: [u32]) -> h3wire.SessionTable {
+    let table = h3wire.SessionTable { listens: [],regions: [] }
+    for i in 0..ports.len() {
+        table.listens.push(h3wire.PeerListen { rank: i.to_u32(), address: "127.0.0.1:${ports[i]}" })
+    }
+    table
+}
+
+priv fn mesh_failure(result: Result<(Vec<u8>,Vec<u8>),h3net.Remote>) -> str {
+    match result { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+test "peer listeners keep the worker interface and choose a fresh port" {
+    assert peer_address(std.sys.SocketAddr.localhost(7833)) == std.sys.SocketAddr.localhost(0)
+    assert peer_address(std.sys.SocketAddr.localhost_v6(7833)) == std.sys.SocketAddr.localhost_v6(0)
+    assert peer_address(std.sys.SocketAddr.unspecified(7833)) == std.sys.SocketAddr.unspecified(0)
+}
+
+test "one rank gathers and scatters without a socket" {
+    provide { h3rdma.Native, std.sys.Host } {
+        let mesh = open_mesh(mesh_shard(0,1)?,8,"",std.sys.SocketAddr.localhost(0))?
+        defer close_mesh(move mesh)
+        assert mesh.port == 0
+        let offer = mesh_offer(mesh)?
+        assert offer.listen_port == 0 && offer.regions.is_empty()
+        join_mesh(mut mesh,mesh_table([]))?
+        assert mesh_rounds(mesh)
+        assert (try gather_rows(mesh,[1],[])).is_err()
+        assert (try scatter_heads(mesh,[1])).is_err()
+        assert (try join_mesh(mut mesh,mesh_table([1,2]))).is_err()
+    }
+}
+
+priv fn mesh_rank(rank: u32, ranks: u64, offers: std.sync.Channel<(u32,u32)>, tables: std.sync.Channel<h3wire.SessionTable>) -> bool
+    needs { h3rdma.Native, std.sys.Net, std.sys.Dns } fails { h3net.Remote, std.Malformed } {
+    let mesh = open_mesh(mesh_shard(rank,ranks)?,8,"secret",std.sys.SocketAddr.localhost(0))?
+    defer close_mesh(move mesh)
+    assert offers.try_send((rank,mesh.port)).is_ok()
+    let table = tables.recv() ?? return false
+    join_mesh(mut mesh,table)?
+    mesh_rounds(mesh)
+}
+
+priv fn mesh_works(rank: u32, ranks: u64, offers: std.sync.Channel<(u32,u32)>, tables: std.sync.Channel<h3wire.SessionTable>) -> bool
+    needs { h3rdma.Native, std.sys.Net, std.sys.Dns } {
+    let same: Option<bool> = try mesh_rank(rank,ranks,offers,tables)
+    same == .Some(true)
+}
+
+priv fn mesh_run(ranks: u64) -> bool needs { h3rdma.Native, std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    let offers = std.sync.Channel.new<(u32,u32)>(ranks)
+    defer std.sync.Channel.release(move offers)
+    let tables = std.sync.Channel.new<h3wire.SessionTable>(ranks)
+    defer std.sync.Channel.release(move tables)
+    scope {
+        let a = fork { mesh_works(0,ranks,offers,tables) }
+        let b = fork { mesh_works(1,ranks,offers,tables) }
+        let c = fork { ranks < 3 || mesh_works(2,ranks,offers,tables) }
+        let ports = Vec.filled<u32>(ranks,0)
+        for _ in 0..ranks {
+            let (rank,port) = offers.recv() ?? break
+            ports[rank.to_u64()] = port
+        }
+        for _ in 0..ranks { assert tables.try_send(mesh_table(ports)).is_ok() }
+        let first = std.tasks.Task.join_ok(move a)
+        let second = std.tasks.Task.join_ok(move b)
+        let third = std.tasks.Task.join_ok(move c)
+        first && second && third
+    }
+}
+
+test "two ranks trade uneven rows and heads over loopback" {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks } { assert mesh_run(2) }
+}
+
+test "three ranks trade in pairs over loopback" {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks } { assert mesh_run(3) }
+}
+
+priv fn mesh_frame(write: h3wire.ShardWrite, payload: [u8]) -> Vec<u8> {
+    let body = h3wire.encode_shard_write(write)
+    let out = h3wire.encode_header(h3wire.Header { kind: .ShardWrite, request: 0, length: body.len()+payload.len() })
+    out.push_bytes(body)
+    out.push_bytes(payload)
+    out
+}
+
+// Both barriers of one rank's gather, as Rust's Metal exchange orders them.
+priv fn mesh_gather_frames(rank: u32, to: u32) -> Vec<u8> fails { std.Malformed } {
+    let own = mesh_shard(rank,2)?.own()
+    let at = own.tokens[0].to_u64()
+    let rows = shard_rows(own)
+    let ready = h3wire.encode_header(h3wire.Header { kind: .Ready, request: 0, length: 0 })
+    let out = mesh_frame(h3wire.ShardWrite { to, kind: 6, peer: 0, offset: at*8, bytes: rows*8, last: 0 },mesh_bytes(own.tokens,[0,1],8,0))
+    out.push_bytes(mesh_frame(h3wire.ShardWrite { to, kind: 7, peer: 0, offset: at*4, bytes: rows*4, last: 1 },mesh_bytes(own.tokens,[0,1],4,9)))
+    out.push_bytes(ready)
+    out.push_bytes(mesh_frame(h3wire.ShardWrite { to, kind: 0, peer: 0, offset: 0, bytes: 0, last: 1 },[]))
+    out.push_bytes(ready)
+    out
+}
+
+// Gathers on rank 1 against a rank 0 whose whole side of the trade is already in the socket.
+priv fn mesh_against(script: [u8], mut heard: std.bytes.Bytes) -> str needs { h3rdma.Native, std.sys.Net, std.sys.Dns }
+    fails { std.sys.IoError, std.Malformed, h3net.Remote } {
+    let mesh = open_mesh(mesh_shard(1,2)?,8,"secret",std.sys.SocketAddr.localhost(0))?
+    defer close_mesh(move mesh)
+    let peer = h3net.dial_peer(std.sys.SocketAddr.localhost(mesh.port.to_u16()),0,"secret")?
+    defer std.sys.Net.close_quiet(move peer)
+    join_mesh(mut mesh,mesh_table([1,mesh.port]))?
+    std.sys.Net.send(peer,script)?
+    std.sys.Net.shutdown_write(peer)?
+    let own = mesh.shard.own()
+    let failure = mesh_failure(try gather_rows(mesh,mesh_bytes(own.tokens,[0,1],8,0),mesh_bytes(own.tokens,[0,1],4,9)))
+    if failure.is_empty() {
+        let wanted = mesh_gather_frames(1,0)?.len()
+        while heard.len() < wanted {
+            if std.sys.Net.recv_upto(peer,mut heard,wanted-heard.len())? == 0 { break }
+        }
+    }
+    failure
+}
+
+test "the wire bytes of a gather match the Rust exchange and damaged ones are refused" {
+    provide { h3rdma.Native, std.sys.Host } {
+        let good = mesh_gather_frames(0,1)?
+        let heard = std.bytes.Bytes.new()
+        assert mesh_against(good,mut heard)? == ""
+        assert heard.into_vec() == mesh_gather_frames(1,0)?
+        // Request, length, recipient, region, offset, size and last of the first write, then the
+        // second write's last, the first Ready's kind, and the empty write's region and last.
+        let second = 32+29+16
+        let ready = second+32+29+8
+        let empty = ready+32
+        for at in [8u64,16,32,36,44,52,60,second+60,ready+6,empty+36,empty+60] {
+            let bad = good.clone()
+            bad[at] = bad[at] ^ 1
+            let ignored = std.bytes.Bytes.new()
+            assert mesh_against(bad,mut ignored)? == "rank 0 hung up or sent an unexpected message"
+        }
+        for size in [0u64,40,second-1,second,ready-1,ready,empty,good.len()-1] {
+            let ignored = std.bytes.Bytes.new()
+            assert mesh_against(good[..size],mut ignored)? == "rank 0 hung up or sent an unexpected message"
+        }
+    }
+}
+
+test "a rank offers the regions Rust registers with no remote memory" {
+    provide { h3rdma.Native, std.sys.Host } {
+        let mesh = open_mesh(mesh_shard(1,3)?,8,"",std.sys.SocketAddr.localhost(0))?
+        defer close_mesh(move mesh)
+        let offer = mesh_offer(mesh)?
+        assert offer.listen_port == mesh.port && mesh.port != 0
+        // Kind, peer and bytes of mmh3_core::shard::regions for seven tokens, one own row and three own heads.
+        let wanted = [(6u32,0u32,56u64),(7,0,28),(0,0,16128),(2,0,5376),(5,0,256),(5,2,512)]
+        assert offer.regions.len() == wanted.len()
+        for i in 0..wanted.len() {
+            let r = offer.regions[i]
+            assert r.owner == 1 && (r.kind,r.peer,r.bytes) == wanted[i] && r.address == 0 && r.keys.is_empty()
+        }
+    }
+}
+
+priv fn mesh_refuses(shard: h3shard.Shard, hidden: u64) -> bool needs { h3rdma.Native, std.sys.Net } {
+    let mesh = open_mesh(shard,hidden,"",std.sys.SocketAddr.localhost(0)) ?? return true
+    close_mesh(move mesh)
+    false
+}
+
+test "a mesh refuses strangers, repeated ranks and incomplete tables" {
+    provide { h3rdma.Native, std.sys.Host } {
+        for i in 0..2 {
+            let mesh = open_mesh(mesh_shard(2,3)?,8,"secret",std.sys.SocketAddr.localhost(0))?
+            defer close_mesh(move mesh)
+            let address = std.sys.SocketAddr.localhost(mesh.port.to_u16())
+            let first = h3net.dial_peer(address,0,if i == 0 { "wrong" } else { "secret" })?
+            defer std.sys.Net.close_quiet(move first)
+            let again = h3net.dial_peer(address,0,"secret")?
+            defer std.sys.Net.close_quiet(move again)
+            let result = try join_mesh(mut mesh,mesh_table([1,2,mesh.port]))
+            let message = match result { .Ok(_) => "", .Err(e) => e.message.clone() }
+            assert message == if i == 0 { "a peer failed to authenticate" } else { "rank 0 joined twice" }
+        }
+        let mesh = open_mesh(mesh_shard(0,2)?,8,"",std.sys.SocketAddr.localhost(0))?
+        defer close_mesh(move mesh)
+        assert (try gather_rows(mesh,mesh_bytes([0,2],[0,1],8,0),mesh_bytes([0,2],[0,1],4,0))).is_err()
+        assert (try join_mesh(mut mesh,mesh_table([1]))).is_err()
+        let table = mesh_table([1,2])
+        table.listens[1].rank = 0
+        assert (try join_mesh(mut mesh,table)).is_err()
+        table.listens[1].rank = 2
+        assert (try join_mesh(mut mesh,table)).is_err()
+        assert mesh_refuses(mesh.shard,0) && mesh_refuses(mesh.shard,std.u64.MAX)
+    }
+}

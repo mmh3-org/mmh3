@@ -1,0 +1,74 @@
+namespace h3audio
+
+pub const SAMPLE_RATE: u64 = 32000
+pub const SAMPLES_PER_LATENT: u64 = 800
+priv const CHANNELS: u64 = 32
+
+priv fn vector(mut g: h3graph.Graph, name: str, width: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let v = g.vector(name)?
+    if v.len() != width { fail h3graph.Problem { message: "invalid width for $name" } }
+    v
+}
+
+priv fn packed(mut g: h3graph.Graph, name: str, inputs: u64, transposed: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let key = "$name.weight"
+    let shape = g.shape(key)?
+    let flag: u32 = if transposed { 1 } else { 0 }
+    let axis: u64 = if transposed { 0 } else { 1 }
+    if shape.len() != 3 || shape[axis] != inputs {
+        fail h3graph.Problem { message: "invalid audio convolution $name" }
+    }
+    let outputs = shape[1 - axis]
+    let taps = shape[2]
+    let raw = g.weight(key)?
+    let dtype: u32 = match g.kind(key)? {
+        "F32" => 0
+        "F16" => 1
+        "BF16" => 2
+        "I8" => 3
+        _ => fail h3graph.Problem { message: "invalid weight type for $key" }
+    }
+    let w = if transposed { g.empty(outputs * taps, inputs)? } else { g.empty(outputs, taps * inputs)? }
+    g.run("audio_reorder_weight", [raw, w], [w.len().to_u32(), inputs.to_u32(), outputs.to_u32(), taps.to_u32(), flag, dtype], w.len(), false)?
+    w
+}
+
+priv fn convolve(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, length: u64, dilation: u64, stride: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let w = packed(mut g, name, x.cols, false)?
+    let taps = w.cols / x.cols
+    let span = dilation * (taps - 1) + 1
+    let pad = if stride == 1 { (span - 1) / 2 } else { (stride + 1) / 2 }
+    if length == 0 || x.rows % length != 0 || length + 2 * pad < span ||
+        (stride > 1 && (taps != 2 * stride || w.rows != 2 * x.cols)) {
+        fail h3graph.Problem { message: "invalid convolution walk for $name" }
+    }
+    let rows = (length + 2 * pad - span) / stride + 1
+    if stride == 1 && rows != length { fail h3graph.Problem { message: "unexpected audio length for $name" } }
+    let out = g.empty(x.rows / length * rows, w.rows)?
+    if taps == 1 && stride == 1 {
+        g.product(x, w, out, 0, false)?
+    } else {
+        let first: u64 = 0
+        while first < out.rows {
+            let count = std.num.min(std.num.max(16777216 / w.cols, 1), out.rows - first)
+            let columns = g.empty(count, w.cols)?
+            g.run("audio_columns", [x, columns], [columns.len().to_u32(), length.to_u32(), x.cols.to_u32(),
+                taps.to_u32(), dilation.to_u32(), stride.to_u32(), pad.to_u32(), rows.to_u32(), first.to_u32()], columns.len(), false)?
+            g.product(columns, w, out, first * w.rows, false)?
+            first += count
+        }
+    }
+    if !g.has("$name.bias") && (name.starts_with("decoder.") || name == "dec_in_proj") { return out }
+    let bias = g.vector("$name.bias")?
+    g.add(out, bias)?
+}
+
+priv fn normalise(mut g: h3graph.Graph, x: h3graph.Buffer, inverse: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let mean = vector(mut g, "latents_mean", CHANNELS)?
+    let deviation = vector(mut g, "latents_std", CHANNELS)?
+    if x.cols != CHANNELS { fail h3graph.Problem { message: "invalid audio latent width" } }
+    let out = g.empty(x.rows, x.cols)?
+    let flag: u32 = if inverse { 1 } else { 0 }
+    g.run("h3_audio_normalise", [x, mean, deviation, out], [x.len().to_u32(), x.cols.to_u32(), flag], x.len(), false)?
+    out
+}

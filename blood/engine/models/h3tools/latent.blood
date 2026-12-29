@@ -1,0 +1,62 @@
+namespace h3tools
+
+fn options(args: [str]) -> h3cli.Options fails { h3cli.Error } {
+    let input = Vec.new<str>()
+    for arg in args {
+        match arg {
+            "--ffmpeg" | "--dwd" | "--seeds" | "--batch-size" | "--save-latent" | "--save-context" =>
+                fail h3cli.Error { message: "$arg is unavailable for latent output" }
+            _ => input.push(arg.clone())
+        }
+    }
+    // The generate parser otherwise requires a movie suffix, even when no encoder runs.
+    input.push("--ffmpeg")
+    let o = h3cli.parse("generate", input)?
+    o.use_ffmpeg = false
+    if o.out.is_empty() { fail h3cli.Error { message: "missing --out path" } }
+    if !o.workers.is_empty() || h3cli.device_ids(o, 1)?.len() != 1 {
+        fail h3cli.Error { message: "latent requires one local device" }
+    }
+    o
+}
+
+fn save(o: h3cli.Options, shape: h3layout.GenerationShape, move video: Vec<f32>, move audio: Vec<f32>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let metadata: Vec<(str,str)> = [("width","${shape.width}"), ("height","${shape.height}"),
+        ("frames","${shape.frames}"), ("steps","${o.steps}"), ("seed","${o.seed}")]
+    if o.raw.contains("prompt") { metadata.push(("prompt",o.prompt.clone())) }
+    h3file.write_f32(o.out, [
+        h3file.F32Tensor { name: "video", shape: shape.video_latent_shape(), values: move video },
+        h3file.F32Tensor { name: "audio", shape: shape.audio_latent_shape(), values: move audio }
+    ], metadata)?
+}
+
+fn latent(root: str, args: [str]) needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+    fails { h3media.Error, h3cli.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let o = options(args)?
+    resolve_latent(mut o)?
+    let d = h3.device(root)?
+    defer h3gpu.Device.close(move d)
+    h3.configure(mut d, o)?
+    let (shape, samples) = h3.sample_latents(d, mut o, root)?
+    save(o, shape, move samples.video, move samples.audio)?
+    line("wrote the video latent ${format_shape(shape.video_latent_shape())} to ${o.out}")?
+}
+
+fn resolve_latent(mut o: h3cli.Options) needs { std.sys.Fs, std.sys.Env } fails { h3cli.Error, h3graph.Problem } {
+    h3cli.check_media(o)?
+    let dir = h3cli.models_directory(o)
+    o.dit = h3cli.model_path_in(o,"dit",dir)?
+    if o.attention == "veda" { o.veda_predictor = h3cli.model_path_in(o,"veda-predictor",dir)? }
+    if !o.references.is_empty() || !o.first_frame.is_empty() || !o.last_frame.is_empty() || !o.reference_video.is_empty() {
+        o.video_vae = h3cli.model_path_in(o,"video-vae",dir)?
+    }
+    if !o.reference_video.is_empty() || !o.reference_audio.is_empty() {
+        o.audio_vae = h3cli.model_path_in(o,"audio-vae",dir)?
+    }
+    if o.context.is_empty() { o.text_encoder = h3cli.model_path_in(o,"text-encoder",dir)? }
+    o.lora = h3cli.model_path_in(o,"lora",dir)?
+    o.patch = h3cli.model_path_in(o,"patch",dir)?
+    o.latent_upscaler = h3cli.model_path_in(o,"latent-upscaler",dir)?
+    if !(std.sys.Fs.exists(o.dit) ?? false) { fail problem("cannot find DiT checkpoint ${o.dit}") }
+}

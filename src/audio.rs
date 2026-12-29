@@ -1,6 +1,6 @@
 //! Audio files, decoded with Symphonia and resampled to the audio VAE's sample rate.
 
-use mmh3_core::audio::SAMPLE_RATE;
+use mmh3_core::audio::{SAMPLE_RATE, resampling_chunk};
 use mmh3_core::tensor::Tensor;
 use rubato::{FftFixedInOut, Resampler};
 use std::error::Error;
@@ -8,6 +8,9 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_VORBIS,
+};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
@@ -16,8 +19,6 @@ use symphonia::core::meta::MetadataOptions;
 
 /// Channels of a waveform the audio VAE encodes, which are its latent's stereo axis.
 const CHANNELS: usize = 2;
-/// Output frames of one resampler chunk.
-const RESAMPLER_CHUNK: usize = 1024;
 
 /// One channel per plane, as the file holds them.
 struct Decoded {
@@ -43,7 +44,12 @@ pub fn load_audio_if_any(path: &Path) -> Result<Option<Tensor>, Box<dyn Error>> 
     let mut data = Vec::with_capacity(CHANNELS * samples);
     for channel in &waveform {
         // Float files may carry samples outside the range the VAE was trained on.
-        data.extend(channel.iter().map(|value| value.clamp(-1.0, 1.0)));
+        for &value in channel {
+            if !value.is_finite() {
+                return Err(format!("{}: non-finite reference audio", path.display()).into());
+            }
+            data.push(value.clamp(-1.0, 1.0));
+        }
     }
     Ok(Some(Tensor::new(vec![CHANNELS, samples], data)))
 }
@@ -68,16 +74,9 @@ fn decode(path: &Path) -> Result<Option<Decoded>, Box<dyn Error>> {
     let Some(track) = format.default_track(TrackType::Audio) else {
         return Ok(None);
     };
-    // Symphonia reports the whole media, so the edit list of an MP4, which hides the priming a
-    // codec needs, is read separately.
-    let (mut delay, mut length) = (
-        track.delay.unwrap_or(0) as usize,
-        track.num_frames.map(|frames| frames as usize),
-    );
-    if let Ok(Some((skip, samples))) = mmh3_input::mp4::audio_trim(path) {
-        delay = delay.max(skip as usize);
-        length = Some(samples as usize);
-    }
+    // Symphonia reports the whole media, so the edit list or the iTunes tag of an MP4, which hides
+    // the priming a codec needs, is read separately.
+    let mut length = track.num_frames.map(|frames| frames as usize);
     let track_id = track.id;
     let parameters = track
         .codec_params
@@ -89,6 +88,11 @@ fn decode(path: &Path) -> Result<Option<Decoded>, Box<dyn Error>> {
                 path.display()
             )
         })?;
+    let mut delay = track.delay.unwrap_or(0) as usize;
+    let trims_packets = matches!(
+        parameters.codec,
+        CODEC_ID_MP1 | CODEC_ID_MP2 | CODEC_ID_MP3 | CODEC_ID_VORBIS
+    );
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(parameters, &AudioDecoderOptions::default())
         .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -108,6 +112,11 @@ fn decode(path: &Path) -> Result<Option<Decoded>, Box<dyn Error>> {
         };
         if packet.track_id != track_id {
             continue;
+        }
+        // Keep the decoder's overlap and padding handling. A track can also declare priming
+        // that is absent from its packets, as in CAF with MPEG audio.
+        if trims_packets {
+            delay = delay.saturating_sub(usize::try_from(packet.trim_start.get())?);
         }
         let audio = match decoder.decode(&packet) {
             Ok(audio) => audio,
@@ -134,14 +143,22 @@ fn decode(path: &Path) -> Result<Option<Decoded>, Box<dyn Error>> {
             channel.extend_from_slice(decoded);
         }
     }
-    if rate == 0 || planes.iter().all(|channel| channel.is_empty()) {
+    if rate == 0 || planes.is_empty() {
         return Err(format!("{}: the audio track has no samples", path.display()).into());
+    }
+    if let Ok(Some((skip, samples))) = mmh3_input::mp4::audio_trim_for(path, track_id, rate as u32)
+    {
+        delay = delay.max(usize::try_from(skip)?);
+        length = Some(usize::try_from(samples)?);
     }
     for channel in &mut planes {
         channel.drain(..delay.min(channel.len()));
         if let Some(length) = length {
             channel.truncate(length);
         }
+    }
+    if planes[0].is_empty() {
+        return Err(format!("{}: the audio track has no samples", path.display()).into());
     }
     Ok(Some(Decoded { planes, rate }))
 }
@@ -157,10 +174,22 @@ fn stereo(mut planes: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
     planes
 }
 
+/// A resampler to the VAE's rate whose delay is a whole number of output samples.
+fn resampler(rate: usize) -> Result<FftFixedInOut<f32>, Box<dyn Error>> {
+    let chunk = resampling_chunk(rate, SAMPLE_RATE)?;
+    Ok(FftFixedInOut::new(rate, SAMPLE_RATE, chunk, CHANNELS)?)
+}
+
 /// Resamples to the VAE's rate with the FFT resampler, whose delay is removed from the output.
 fn resample(planes: Vec<Vec<f32>>, rate: usize) -> Result<Vec<Vec<f32>>, Box<dyn Error>> {
     if rate == SAMPLE_RATE {
         return Ok(planes);
+    }
+    if rate == 0 {
+        return Err("audio sample rate must be positive".into());
+    }
+    if planes.iter().flatten().any(|value| !value.is_finite()) {
+        return Err("non-finite reference audio before resampling".into());
     }
     let source = planes[0].len();
     let target = usize::try_from(source as u128 * SAMPLE_RATE as u128 / rate as u128)?;
@@ -170,7 +199,7 @@ fn resample(planes: Vec<Vec<f32>>, rate: usize) -> Result<Vec<Vec<f32>>, Box<dyn
         )
         .into());
     }
-    let mut resampler = FftFixedInOut::<f32>::new(rate, SAMPLE_RATE, RESAMPLER_CHUNK, CHANNELS)?;
+    let mut resampler = resampler(rate)?;
     let delay = resampler.output_delay();
     let mut output = vec![Vec::new(); CHANNELS];
     let mut offset = 0;
@@ -223,6 +252,85 @@ mod tests {
     }
 
     #[test]
+    fn trims_mp3_priming_and_padding_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("silence.mp3");
+        // An Info frame and five silent MPEG-1 Layer III frames, mono at 32 kHz and 128 kbps.
+        let mut frame = [0; 576];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x98, 0xc0]);
+        let mut stream = frame.repeat(6);
+        stream[21..25].copy_from_slice(b"Info");
+        stream[25..29].copy_from_slice(&1u32.to_be_bytes());
+        stream[29..33].copy_from_slice(&5u32.to_be_bytes());
+        stream[33..42].copy_from_slice(b"LAME3.100");
+        // Two 12-bit fields encode 576 samples of priming and 1,152 samples of padding.
+        stream[54..57].copy_from_slice(&[0x24, 0x04, 0x80]);
+        std::fs::write(&path, &stream).unwrap();
+        let read = load_audio(&path).unwrap();
+        assert_eq!(read.shape, vec![2, 5 * 1152 - 576 - 1152]);
+        assert!(read.data.iter().all(|&sample| sample == 0.0));
+
+        // Damage the middle frame. Its loss must not expose the final packet's padding.
+        stream[3 * 576 + 6..3 * 576 + 12].fill(0xff);
+        std::fs::write(&path, stream).unwrap();
+        assert_eq!(
+            load_audio(&path).unwrap().shape,
+            vec![2, 4 * 1152 - 576 - 1152]
+        );
+    }
+
+    #[test]
+    fn a_caf_packet_table_can_carry_the_only_mpeg_delay() {
+        // The CAF packet table declares 1,105 priming frames. Its MP3 packets have no trim.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/impulse.caf");
+        let audio = load_audio(&path).unwrap();
+        assert_eq!(audio.shape, vec![2, 32_000]);
+        assert_eq!(peak(&audio), 8_000);
+    }
+
+    fn peak(audio: &Tensor) -> usize {
+        audio.data[..audio.shape[1]]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn vorbis_starts_on_the_same_sample_in_ogg_and_matroska() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        // The same 32 kHz packets carry an impulse at 250 ms. Only Ogg declares the end padding.
+        let ogg = load_audio(&fixtures.join("impulse.ogg")).unwrap();
+        let mkv = load_audio(&fixtures.join("impulse.mka")).unwrap();
+        assert_eq!(ogg.shape, vec![2, 32_000]);
+        assert_eq!(mkv.shape, vec![2, 32_832]);
+        assert_eq!(peak(&ogg), 8_000);
+        for (a, b) in ogg.data.chunks(32_000).zip(mkv.data.chunks(32_832)) {
+            assert_eq!(a, &b[..a.len()]);
+        }
+    }
+
+    #[test]
+    fn rejects_non_finite_float_audio_and_clips_finite_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("float.wav");
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.5, -1.5] {
+            let mut wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x03\0\x01\0".to_vec();
+            wav.extend_from_slice(&32_000u32.to_le_bytes());
+            wav.extend_from_slice(&128_000u32.to_le_bytes());
+            wav.extend_from_slice(b"\x04\0\x20\0data\x04\0\0\0");
+            wav.extend_from_slice(&value.to_le_bytes());
+            std::fs::write(&path, wav).unwrap();
+            if value.is_finite() {
+                assert_eq!(load_audio(&path).unwrap().data, vec![value.signum(); 2]);
+            } else {
+                assert!(load_audio(&path).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn reads_a_stereo_file_at_the_vae_rate() {
         let directory = tempfile::tempdir().unwrap();
         let waveform = sine(2, 4_000, SAMPLE_RATE, 1_000.0);
@@ -262,6 +370,49 @@ mod tests {
                     "channel {channel} sample {sample}: {read} against {expected}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rejects_short_or_unbounded_inputs_before_creating_fft_plans() {
+        assert!(resample(vec![vec![f32::NAN; 48]; CHANNELS], 48_000).is_err());
+        for rate in [0, 48_000, 1_000_000_001] {
+            assert!(resample(vec![vec![0.0]; CHANNELS], rate).is_err());
+        }
+    }
+
+    #[test]
+    fn resamples_every_common_rate_in_phase() {
+        const FREQUENCY: f64 = 1_000.0;
+        for rate in [
+            8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 44_100, 48_000, 64_000, 88_200, 96_000,
+            176_400, 192_000,
+        ] {
+            let resampler = resampler(rate).unwrap();
+            let (input, output) = (
+                resampler.input_frames_next(),
+                resampler.output_frames_next(),
+            );
+            assert_eq!((input % 2, output % 2), (0, 0), "{rate} Hz");
+            assert_eq!(input * SAMPLE_RATE, output * rate, "{rate} Hz");
+
+            let step = std::f64::consts::TAU * FREQUENCY / rate as f64;
+            let tone: Vec<f32> = (0..rate * 2 / 5)
+                .map(|sample| (step * sample as f64).sin() as f32)
+                .collect();
+            let read = resample(vec![tone.clone(), tone], rate).unwrap();
+            assert_eq!(read[0].len(), SAMPLE_RATE * 2 / 5, "{rate} Hz");
+            // Correlating whole periods away from the edges with the tone and its quadrature
+            // gives how far the output leads.
+            let step = std::f64::consts::TAU * FREQUENCY / SAMPLE_RATE as f64;
+            let (mut sine, mut cosine) = (0.0, 0.0);
+            for (sample, &value) in read[0].iter().enumerate().take(9_600).skip(3_200) {
+                let value = f64::from(value);
+                sine += value * (step * sample as f64).sin();
+                cosine += value * (step * sample as f64).cos();
+            }
+            let lead = cosine.atan2(sine) / step;
+            assert!(lead.abs() < 1e-3, "{rate} Hz leads by {lead} samples");
         }
     }
 }

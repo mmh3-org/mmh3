@@ -1,0 +1,112 @@
+namespace h3media
+
+test "reference frame counts and rational frame rate" {
+    assert snap_frames(5)? == 5 && snap_frames(21)? == 5
+    assert snap_frames(22)? == 22 && snap_frames(130)? == 124
+    assert frame_rate("30000/1001")? == 30000.0/1001.0
+    for value in ["","1/0","0/1","-1/2"] {
+        let failed = try { let _ = frame_rate(value)?; false } catch { Error { .. } => true }
+        assert failed
+    }
+}
+
+test "reference readers reject invalid paths and incomplete data" {
+    provide { std.sys.Host } {
+        for path in ["",".","bad\0path"] {
+            let failed = try { let _ = audio(path)?; false } catch { Error { .. } => true, _ => ? }
+            assert failed
+        }
+        let short = try { let _ = clip(".",4)?; false } catch { Error { .. } => true, _ => ? }
+        assert short
+        let broken = try { let _ = planar([1,2,3])?; false } catch { Error { .. } => true }
+        assert broken
+        let i: u64 = 0
+        let invalid = try { let _ = picture([80,54,10,49,32,49,10,50,53,53,10],mut i)?; false } catch { Error { .. } => true }
+        assert invalid
+    }
+}
+
+test "silent and stereo clips keep display order and the complete soundtrack" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clips")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let path = "$dir/frames ;.y4m"
+        let pixels: [f32;72] = [0.0f32;72]
+        for c in 0..3 {
+            for k in 0..4 { pixels[24*c+4+k] = 1.0 }
+        }
+        std.sys.Fs.write_atomic(path,y4m(yuv420(pixels,2,2,6)?,2,2,6)?)?
+        let silent = clip(path,22)?
+        assert silent.frames.len() == 5 && silent.fps == 24.0 && !silent.sound.is_some()
+        assert silent.frames[0].pixels[0] < 0.01 && silent.frames[1].pixels[0] > 0.99
+        let failed = try { let _ = audio(path)?; false } catch { Error { .. } => true, _ => ? }
+        assert failed
+        let nut = "$dir/audio.nut"
+        video(nut,pixels,[0.5,-0.5,0.25,-0.25],2,2,6,["-i","{video}","-i","{audio}","-c:v","rawvideo","-c:a","pcm_s16le","-f","nut","{out}"])?
+        let av = clip(nut,5)?
+        let .Some(samples) = av.sound else { assert false; return }
+        assert samples.len() == 4 && samples[0] == 0.5 && samples[1] == -0.5 && samples[2] == 0.25 && samples[3] == -0.25
+    }
+}
+
+test "mono PCM resamples to two identical 32 kHz planes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mono")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let path = "$dir/mono.wav"
+        let cmd = std.sys.command("ffmpeg")
+        cmd.args = ["-nostdin","-v","error","-f","lavfi","-i","aevalsrc=0.25:s=48000:d=0.02","-af","atrim=end_sample=481",path.clone()]
+        let result = std.sys.run_bytes(cmd,4096)?
+        assert result.status == (std.sys.Exit.Code { code: 0 })
+        let samples = audio(path)?
+        assert samples.len() == 640 && samples[0] > 0.24
+        for i in 0..320 { assert samples[i] == samples[320+i] }
+        let short = std.sys.command("ffmpeg")
+        short.args = ["-nostdin","-v","error","-f","lavfi","-i","aevalsrc=0.25:s=48000:d=0.002","$dir/short.wav"]
+        assert std.sys.run_bytes(short,4096)?.status == (std.sys.Exit.Code { code: 0 })
+        let tiny = audio("$dir/short.wav")?
+        assert tiny.len() == 128 && tiny[32] > 0.24
+    }
+}
+
+test "MP4 retains the full AAC presentation when video is limited" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("av")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let path = "$dir/clip.mp4"
+        let pixels: [f32;264] = [0.5f32;264]
+        video(path,pixels,[0.25,0.25],2,2,22,[])?
+        let av = clip(path,21)?
+        assert av.frames.len() == 5 && av.fps == 24.0
+        let .Some(samples) = av.sound else { assert false; return }
+        assert samples.len() > 58000 && samples.len() < 59000
+        assert clip(path,22)?.frames.len() == 22
+    }
+}
+
+test "44.1 and 48 kHz tones retain amplitude and phase at 32 kHz" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tones")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        for rate in [44100u64,48000u64] {
+            let path = "$dir/tone-$rate.wav"
+            let cmd = std.sys.command("ffmpeg")
+            cmd.args = ["-nostdin","-v","error","-f","lavfi","-i",
+                "aevalsrc=0.8*sin(2*PI*1000*t)|0.8*sin(2*PI*14000*t):s=$rate:d=0.4",
+                "-c:a","pcm_f32le",path.clone()]
+            let result = std.sys.run_bytes(cmd,4096)?
+            assert result.status == (std.sys.Exit.Code { code: 0 })
+            let samples = audio(path)?
+            assert samples.len() == 25600
+            for i in 3200..9600 {
+                let phase = 6.283185307179586f64*i.to_f64()/32.0
+                assert (samples[i].to_f64()-0.8*phase.sin()).abs() < 0.000005
+                assert (samples[12800+i].to_f64()-0.8*(14.0*phase).sin()).abs() < 0.000005
+            }
+        }
+    }
+}

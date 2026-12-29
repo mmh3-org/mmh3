@@ -1,13 +1,15 @@
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cuda_runtime.h>
-
-#include "device.cuh"
+#include "bench_common.cuh"
 
 // Register-only mma.sync loops that measure tensor core throughput per instruction form.
 
 namespace {
+
+// PTX built for an older target can run on newer hardware without its newer instructions.
+#ifdef __CUDA_ARCH__
+__device__ __constant__ int compiled_arch = __CUDA_ARCH__;
+#else
+__device__ __constant__ int compiled_arch;
+#endif
 
 enum MmaKind : int {
     MMA_KIND_BF16_F32 = 0,
@@ -95,7 +97,13 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK)
     for (int iteration = 0; iteration < iterations; iteration++) {
         #pragma unroll
         for (int chain = 0; chain < CHAINS; chain++) {
-            Form::run(accumulators[chain], a, b);
+#ifdef __CUDA_ARCH__
+            if constexpr (__CUDA_ARCH__ >= (KIND >= MMA_KIND_E4M3_F32 ? 890 : 800)) {
+                Form::run(accumulators[chain], a, b);
+            } else {
+                asm volatile("trap;");
+            }
+#endif
         }
     }
     uint32_t checksum = 0;
@@ -142,40 +150,42 @@ cudaError_t launch_kind(int kind, int blocks, int iterations, uint32_t *sink,
 
 extern "C" int mmh3_bench_mma_peak(int kind, int iterations, float *tera_operations_per_second,
                                    char *message, size_t message_size) {
-    // Multiprocessors of the card this thread measures, which on a machine of two kinds need not
-    // be the first's.
-    const int multiprocessors = mmh3_multiprocessor_count();
-    const int blocks = multiprocessors * BLOCKS_PER_MULTIPROCESSOR;
-    uint32_t *sink = nullptr;
-    cudaError_t status = cudaMalloc(&sink, THREADS_PER_BLOCK * sizeof(uint32_t));
-    int operations_per_mma = 0;
-    cudaEvent_t start = nullptr, stop = nullptr;
-    if (status == cudaSuccess) {
-        status = launch_kind(kind, blocks, iterations / 8 + 1, sink, &operations_per_mma);
+    if (!tera_operations_per_second || iterations <= 0 || kind < MMA_KIND_BF16_F32 ||
+        kind > MMA_KIND_E4M3_F16) {
+        return cuda_failure(cudaErrorInvalidValue, "mma peak", message, message_size);
     }
-    if (status == cudaSuccess) {
-        status = cudaDeviceSynchronize();
-    }
-    float elapsed = 0.0f;
-    if (status == cudaSuccess) {
-        cudaEventCreate(&start);
-        cudaEventCreate(&stop);
-        cudaEventRecord(start);
-        status = launch_kind(kind, blocks, iterations, sink, &operations_per_mma);
-        cudaEventRecord(stop);
-        if (status == cudaSuccess) {
-            status = cudaEventSynchronize(stop);
-        }
-        cudaEventElapsedTime(&elapsed, start, stop);
-        cudaEventDestroy(start);
-        cudaEventDestroy(stop);
-    }
-    cudaFree(sink);
+    int arch;
+    cudaError_t status = cudaMemcpyFromSymbol(&arch, compiled_arch, sizeof(arch));
     if (status != cudaSuccess) {
-        if (message != nullptr && message_size > 0) {
-            std::snprintf(message, message_size, "mma peak: %s", cudaGetErrorString(status));
-        }
-        return static_cast<int>(status);
+        return cuda_failure(status, "mma target", message, message_size);
+    }
+    if (arch < 800 || (arch < 890 && kind >= MMA_KIND_E4M3_F32)) {
+        write_message(message, message_size,
+                      arch < 800 ? "mma requires sm_80 or newer" : "e4m3 requires sm_89 or newer");
+        return -1;
+    }
+    int processors;
+    if ((status = benchmark_processors(&processors)) != cudaSuccess) {
+        return cuda_failure(status, "multiprocessor count", message, message_size);
+    }
+    const int blocks = processors * BLOCKS_PER_MULTIPROCESSOR;
+    DeviceMemory sink;
+    if ((status = cudaMalloc(&sink.pointer, THREADS_PER_BLOCK * sizeof(uint32_t))) != cudaSuccess) {
+        return cuda_failure(status, "cudaMalloc", message, message_size);
+    }
+    int operations_per_mma = 0;
+    auto launch = [&](int count) {
+        return launch_kind(kind, blocks, count, static_cast<uint32_t *>(sink.pointer),
+                           &operations_per_mma);
+    };
+    float elapsed;
+    if ((status = launch(iterations / 8 + 1)) != cudaSuccess ||
+        (status = cudaDeviceSynchronize()) != cudaSuccess) {
+        return cuda_failure(status, "mma peak", message, message_size);
+    }
+    if (int error = measure_cuda(&elapsed, 1, "mma peak", message, message_size,
+                                 [&]() { return launch(iterations); })) {
+        return error;
     }
     const double warps = static_cast<double>(blocks) * THREADS_PER_BLOCK / 32;
     const double operations = warps * iterations * CHAINS * operations_per_mma;

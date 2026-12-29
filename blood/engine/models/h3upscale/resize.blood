@@ -1,0 +1,42 @@
+namespace h3upscale
+
+fn extent(c: u64, t: u64, h: u64, w: u64) -> u64 fails { h3graph.Problem } {
+    if c == 0 || t == 0 || h == 0 || w == 0 || c > 4294967295 / t / h / w {
+        fail h3graph.Problem { message: "invalid latent extent [$c,$t,$h,$w]" }
+    }
+    c * t * h * w
+}
+
+@derive(Copy)
+struct Tap { lo: u64, hi: u64, fraction: f32 }
+
+fn tap(i: u64, src: u64, dst: u64) -> Tap {
+    let scale = src.to_f32() / dst.to_f32()
+    let pos = ((i.to_f32() + 0.5) * scale - 0.5).max(0.0)
+    let lo = std.num.min(src - 1, pos.to_u64())
+    Tap { lo, hi: std.num.min(src - 1, lo + 1), fraction: pos - lo.to_f32() }
+}
+
+fn mix(a: f32, b: f32, f: f32) -> f32 { a * (1.0 - f) + b * f }
+
+pub fn resize_video(data: [f32], channels: u64, frames: u64, h: u64, w: u64, height: u64, width: u64) -> Vec<f32> fails { h3graph.Problem } {
+    if data.len() != extent(channels, frames, h, w)? {
+        fail h3graph.Problem { message: "latent length mismatch" }
+    }
+    let count = extent(channels, frames, height, width)?
+    let out = Vec.with_capacity<f32>(count)
+    for plane in 0..(channels * frames) {
+        for y in 0..height {
+            let v = tap(y, h, height)
+            let a = (plane * h + v.lo) * w
+            let b = (plane * h + v.hi) * w
+            for x in 0..width {
+                let u = tap(x, w, width)
+                let top = mix(data[a + u.lo], data[a + u.hi], u.fraction)
+                let bottom = mix(data[b + u.lo], data[b + u.hi], u.fraction)
+                out.push(mix(top, bottom, v.fraction))
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,122 @@
+namespace h3media
+
+pub struct Error { pub message: str }
+
+fn bad(message: str) -> Error { Error { message: message.clone() } }
+
+fn validate(p: [f32], w: u64, h: u64, t: u64) fails { Error } {
+    if w == 0 || h == 0 || t == 0 || w > 2147483647 || h > 2147483647 ||
+        t > p.len() / 3 / w / h || p.len() != 3 * t * w * h {
+        fail bad("expected non-empty RGB [3, frames, height, width]")
+    }
+    for v in p { if !v.is_finite() { fail bad("non-finite pixel") } }
+}
+
+fn byte(x: f32) -> u8 {
+    if x >= 255.0 { return 255 }
+    if x > 0.0 { return x.to_u64().to_u8() }
+    0
+}
+
+pub fn rgb(p: [f32], w: u64, h: u64) -> Vec<u8> fails { Error } {
+    validate(p,w,h,1)?
+    let n = p.len() / 3
+    let data = Vec.with_capacity<u8>(p.len())
+    for i in 0..n {
+        for c in 0..3 { data.push(byte(p[c*n+i] * 255.0)) }
+    }
+    data
+}
+
+fn luma(r: f32, g: f32, b: f32) -> f32 {
+    let red: f32 = 0.2126
+    let blue: f32 = 0.0722
+    red*r + (1.0 - red - blue)*g + blue*b
+}
+
+fn mean(p: [f32], i: u64, w: u64) -> f32 {
+    (p[i] + p[i+1] + p[i+w] + p[i+w+1]) / 4.0
+}
+
+fn frame_bytes(w: u64, h: u64, t: u64) -> u64 fails { Error } {
+    if w == 0 || h == 0 || t == 0 || w%2 != 0 || h%2 != 0 ||
+        w > 2147483647 || h > 2147483647 || t > std.u64.MAX/32000 {
+        fail bad("invalid YUV420 dimensions or duration")
+    }
+    let size = w*h/2*3
+    if t > (std.u64.MAX-128)/(size+6) { fail bad("Y4M size overflow") }
+    size
+}
+
+pub fn yuv420(pixels: [f32], width: u64, height: u64, frames: u64) -> Vec<u8> fails { Error } {
+    let size = frame_bytes(width,height,frames)?
+    validate(pixels,width,height,frames)?
+    let n = width*height
+    let stride = n*frames
+    let buf = std.bytes.Bytes.with_capacity(frames*size)
+    let cr = Vec.with_capacity<u8>(n/4)
+    for f in 0..frames {
+        for k in 0..n {
+            let i = f*n+k
+            let y = luma(pixels[i], pixels[i+stride], pixels[i+2*stride])
+            buf.push_byte(byte((16.0 + 219.0*y).round()))
+        }
+        cr.clear()
+        for row in 0..(height/2) {
+            for col in 0..(width/2) {
+                let i = f*n + 2*(row*width+col)
+                let r = mean(pixels, i, width)
+                let g = mean(pixels, i+stride, width)
+                let b = mean(pixels, i+2*stride, width)
+                let y = luma(r,g,b)
+                let u = (b-y) / (2.0f32*(1.0f32-0.0722f32))
+                let v = (r-y) / (2.0f32*(1.0f32-0.2126f32))
+                buf.push_byte(byte((128.0+224.0*u).round()))
+                cr.push(byte((128.0+224.0*v).round()))
+            }
+        }
+        buf.push_bytes(cr)
+    }
+    buf.into_vec()
+}
+
+fn y4m(data: [u8], w: u64, h: u64, t: u64) -> Vec<u8> fails { Error } {
+    let size = frame_bytes(w,h,t)?
+    if data.len() != size*t { fail bad("unexpected YUV420 byte count") }
+    let buf = std.bytes.Bytes.with_capacity(128 + t*(6+size))
+    buf.push_str("YUV4MPEG2 W$w H$h F24:1 Ip A1:1 C420jpeg XCOLORRANGE=LIMITED\n")
+    for f in 0..t {
+        buf.push_str("FRAME\n")
+        buf.push_bytes(data[f*size..(f+1)*size])
+    }
+    buf.into_vec()
+}
+
+fn wav(a: [f32]) -> Vec<u8> fails { Error } {
+    if a.len() == 0 || a.len()%2 != 0 || a.len() > (0xffffffffu64-36)/2 {
+        fail bad("expected stereo [2, samples] fitting RIFF")
+    }
+    let n = a.len()/2
+    let buf = std.bytes.Bytes.with_capacity(44+4*n)
+    buf.push_str("RIFF")
+    buf.push_u32_le((36+4*n).to_u32())
+    buf.push_str("WAVEfmt ")
+    buf.push_u32_le(16)
+    buf.push_u16_le(1)
+    buf.push_u16_le(2)
+    buf.push_u32_le(32000)
+    buf.push_u32_le(128000)
+    buf.push_u16_le(4)
+    buf.push_u16_le(16)
+    buf.push_str("data")
+    buf.push_u32_le((4*n).to_u32())
+    for i in 0..n {
+        for c in 0..2 {
+            let x = a[c*n+i]
+            if !x.is_finite() { fail bad("non-finite audio") }
+            let value = (x.max(-1.0).min(1.0)*32767.0).round().to_i32()
+            buf.push_u16_le((value & 65535).to_u16())
+        }
+    }
+    buf.into_vec()
+}

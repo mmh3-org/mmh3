@@ -1,0 +1,82 @@
+namespace h3vae
+
+fn norm(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let weight = g.vector("${name}.weight")?
+    let centre = g.has("${name}.bias")
+    let out = g.norm(x, weight, 0.00001, centre)?
+    if centre {
+        let bias = g.vector("${name}.bias")?
+        return g.add(out, bias)?
+    }
+    out
+}
+
+fn scaled(mut g: h3graph.Graph, x: h3graph.Buffer, delta: h3graph.Buffer, scale: h3graph.Buffer) -> h3graph.Buffer fails { h3graph.Problem } {
+    if scale.len() != x.cols || delta.cols != x.cols || delta.rows != x.rows {
+        fail h3graph.Problem { message: "invalid residual scale" }
+    }
+    let out = g.empty(x.rows, x.cols)?
+    g.run("add_scaled", [x, delta, scale, out], [x.len().to_u32(), x.cols.to_u32()], x.len(), false)?
+    out
+}
+
+fn filled(mut g: h3graph.Graph, rows: u64, cols: u64, value: f32) -> h3graph.Buffer fails { h3graph.Problem } {
+    let values = Vec.filled(rows * cols, value)
+    g.floats(rows, cols, move values)?
+}
+
+struct Decoder {
+    precision: Precision
+    registers: h3graph.Buffer, rotation: h3graph.Buffer, ones: h3graph.Buffer,
+    layers: u64, frames: u64, height: u64, width: u64, patch: u64
+}
+
+@derive(Copy)
+enum Edge { Input, Output }
+
+fn Decoder.project_edge(d: Decoder, mut g: h3graph.Graph, x: h3graph.Buffer, edge: Edge) -> h3graph.Buffer fails { h3graph.Problem } {
+    match edge {
+        .Input => {
+            let mode: h3linear.Precision = if d.precision.accelerated { .Int8 } else { .Fp32 }
+            let conv = h3linear.project(mut g, x, "post_quant_conv", mode, false)?
+            h3linear.project(mut g, conv, "decoder.x_embedder", mode, false)?
+        }
+        .Output => {
+            let normal = norm(mut g, x, "decoder.norm_out")?
+            d.linear(mut g, normal, "decoder.proj_out")?
+        }
+    }
+}
+
+// Keep the MPS row count of each video projection so the dot products round identically.
+fn Decoder.project_tiles(d: Decoder, mut g: h3graph.Graph, x: h3graph.Buffer, batch: u64, edge: Edge) -> h3graph.Buffer fails { h3graph.Problem } {
+    if d.patch == 1 || batch == 1 { return d.project_edge(mut g, x, edge)? }
+    let n = x.rows / batch
+    let flat = x.reshape(n, batch * x.cols)?
+    let parts = Vec.with_capacity<h3graph.Buffer>(batch)
+    for i in 0..batch {
+        let tile = g.slice(flat, 0, n, i * x.cols, x.cols)?
+        parts.push(d.project_edge(mut g, tile, edge)?)
+    }
+    g.concat(parts, true)?.reshape(x.rows, parts[0].cols)?
+}
+
+fn tiles(mut g: h3graph.Graph, d: Decoder, rows: h3graph.Buffer, batch: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let dim = d.registers.cols
+    let embedded = d.project_tiles(mut g, rows, batch, .Input)?
+    let copies = Vec.filled(batch, d.registers)
+    let repeated = g.concat(copies, true)?
+    let registers = repeated.reshape(batch * d.registers.rows, dim)?
+    let zeros = filled(mut g, batch, dim, 0.0)?
+    let x = g.concat([embedded, registers, zeros], false)?
+    x = d.layers_for_tiles(mut g, x, batch)?
+    let output = d.project_tiles(mut g, x, batch, .Output)?
+    let projected = g.slice(output, 0, rows.rows, 0, output.cols)?
+    let f = d.frames * d.patch
+    let h = d.height * 16
+    let w = d.width * 16
+    let pixels = g.empty(batch * 3, f * h * w)?
+    g.run("video_unpatch", [projected, pixels],
+        [pixels.len().to_u32(), f.to_u32(), h.to_u32(), w.to_u32(), d.patch.to_u32(), batch.to_u32()], pixels.len(), false)?
+    pixels
+}

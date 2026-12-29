@@ -1,0 +1,57 @@
+namespace h3vae
+
+@derive(Copy)
+struct Axis { start: u64, kept: u64, overlap: u64 }
+
+fn split(length: u64, size: u64, overlap: u64) -> Vec<Axis> {
+    if length <= size { return [Axis { start: 0, kept: length, overlap: 0 }] }
+    let span = length - size
+    let gaps = 1 + (span - 1) / (size - overlap)
+    let result = Vec.with_capacity<Axis>(gaps + 1)
+    let start: u64 = 0
+    let previous: u64 = 0
+    for i in 0..gaps {
+        let kept = span / gaps + if i >= gaps - span % gaps { 1 } else { 0 }
+        result.push(Axis { start, kept, overlap: previous })
+        start += kept
+        previous = size - kept
+    }
+    result.push(Axis { start, kept: size, overlap: previous })
+    result
+}
+
+@derive(Copy)
+struct Time { chunks: u64, tokens: u64, frames: u64 }
+
+fn temporal(n: u64) -> Time {
+    if n == 1 { return Time { chunks: 1, tokens: 1, frames: 1 } }
+    let chunks = if n == 2 { 1 } else { (n + 2) / 5 }
+    let frames = chunks * 17 + 5
+    for i in n..(chunks * 5 + 2) {
+        frames -= if i % 5 == 0 { 1 } else { 4 }
+    }
+    Time { chunks, tokens: 7, frames }
+}
+
+fn axis_angles(mut values: Vec<f32>, i: u64, length: u64) {
+    let position: f32 = ((i.to_f32() + 0.5) / length.to_f32()) * 2.0 - 1.0
+    let inverse: Vec<f32> = [1.0, 0.56234132519, 0.31622776602, 0.177827941, 0.1, 0.05623413252, 0.03162277660, 0.01778279410]
+    for frequency in inverse { values.push(6.283185307179586 * position * frequency) }
+}
+
+fn angles(mut g: h3graph.Graph, frames: u64, h: u64, w: u64, suffix: u64, picture: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let width: u64 = if picture { 16 } else { 24 }
+    let tokens = frames * h * w + suffix
+    let values = Vec.with_capacity<f32>(tokens * width)
+    for t in 0..frames {
+        for y in 0..h {
+            for x in 0..w {
+                if !picture { axis_angles(mut values, t, frames) }
+                axis_angles(mut values, y, h)
+                axis_angles(mut values, x, w)
+            }
+        }
+    }
+    for _ in 0..(suffix * width) { values.push(0.0) }
+    g.floats(tokens, width, move values)?
+}

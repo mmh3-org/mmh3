@@ -1,12 +1,16 @@
 //! BigVGAN audio decoder. Convolutions use MPS products. Resampling and SnakeBeta use Metal.
 use crate::{Error, Result, model::Weights, ops::Array};
 use mmh3_core::{safetensors::SafeTensors, tensor::Tensor};
+use std::collections::HashMap;
 
 pub const SAMPLE_RATE: usize = 32_000;
 const UPSAMPLE: [(usize, usize); 7] = [(5, 9), (5, 9), (2, 4), (2, 4), (2, 4), (2, 4), (2, 4)];
 pub struct MetalAudioDecoder {
     weights: Weights,
     channels: usize,
+    latents_mean: Vec<f32>,
+    latents_std: Vec<f32>,
+    activations: HashMap<String, Array>,
 }
 
 impl MetalAudioDecoder {
@@ -19,7 +23,47 @@ impl MetalAudioDecoder {
         })?;
         weights.prepare_audio_convolutions()?;
         let channels = weights.shape("dec_in_proj.weight")?[1];
-        Ok(Self { weights, channels })
+        let latents_mean = weights.host("latents_mean")?.data;
+        let latents_std = weights.host("latents_std")?.data;
+        // Precompute SnakeBeta activation tables once on load so decode() never stalls the GPU
+        // pipeline with per-layer host readbacks.
+        let mut activations = HashMap::new();
+        let mut names = Vec::with_capacity(UPSAMPLE.len() * 3 * 6 + 1);
+        for stage in 0..UPSAMPLE.len() {
+            for block in 0..3 {
+                let p = format!("decoder.resblocks.{}", stage * 3 + block);
+                for index in 0..6 {
+                    names.push(format!("{p}.activations.{index}"));
+                }
+            }
+        }
+        names.push("decoder.activation_post".to_owned());
+        for name in names {
+            let alpha_key = format!("{name}.act.alpha");
+            let beta_key = format!("{name}.act.beta");
+            if !weights.contains(&alpha_key) || !weights.contains(&beta_key) {
+                continue;
+            }
+            let alpha = weights.host(&alpha_key)?.data;
+            let beta = weights.host(&beta_key)?.data;
+            if alpha.len() != beta.len() {
+                return Err(Error::new("invalid SnakeBeta parameters".into()));
+            }
+            let parameters: Vec<_> = alpha
+                .iter()
+                .map(|a| a.exp())
+                .chain(beta.iter().map(|b| 1.0 / (b.exp() + 1e-9)))
+                .collect();
+            let table = Array::from_f32(&weights.device, 2, alpha.len(), &parameters)?;
+            activations.insert(name, table);
+        }
+        Ok(Self {
+            weights,
+            channels,
+            latents_mean,
+            latents_std,
+            activations,
+        })
     }
 
     fn convolve(&self, x: &Array, name: &str, length: usize, dilation: usize) -> Result<Array> {
@@ -108,18 +152,23 @@ impl MetalAudioDecoder {
 
     fn activate(&self, x: &Array, name: &str, length: usize) -> Result<Array> {
         let w = &self.weights;
-        let alpha = w.host(&format!("{name}.act.alpha"))?.data;
-        let beta = w.host(&format!("{name}.act.beta"))?.data;
-        if alpha.len() != x.cols || beta.len() != x.cols {
-            return Err(Error::new("invalid SnakeBeta parameters".into()));
-        }
-
-        let parameters: Vec<_> = alpha
-            .iter()
-            .map(|a| a.exp())
-            .chain(beta.iter().map(|b| 1.0 / (b.exp() + 1e-9)))
-            .collect();
-        let parameters = Array::from_f32(&w.device, 2, x.cols, &parameters)?;
+        let parameters = match self.activations.get(name) {
+            Some(table) if table.cols == x.cols => table.clone(),
+            Some(_) => return Err(Error::new("invalid SnakeBeta parameters".into())),
+            None => {
+                let alpha = w.host(&format!("{name}.act.alpha"))?.data;
+                let beta = w.host(&format!("{name}.act.beta"))?.data;
+                if alpha.len() != x.cols || beta.len() != x.cols {
+                    return Err(Error::new("invalid SnakeBeta parameters".into()));
+                }
+                let values: Vec<_> = alpha
+                    .iter()
+                    .map(|a| a.exp())
+                    .chain(beta.iter().map(|b| 1.0 / (b.exp() + 1e-9)))
+                    .collect();
+                Array::from_f32(&w.device, 2, x.cols, &values)?
+            }
+        };
         let up = w.vector(&format!("{name}.upsample.filter"))?;
         let down = w.vector(&format!("{name}.downsample.lowpass.filter"))?;
 
@@ -156,8 +205,8 @@ impl MetalAudioDecoder {
         }
 
         let w = &self.weights;
-        let mean = w.host("latents_mean")?.data;
-        let std = w.host("latents_std")?.data;
+        let mean = &self.latents_mean;
+        let std = &self.latents_std;
         let mut rows = vec![0.0; latent.data.len()];
 
         for c in 0..channels {

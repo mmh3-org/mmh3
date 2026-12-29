@@ -1,0 +1,66 @@
+namespace h3cuda
+
+test "native failure and buffer checks" {
+    provide { Native } {
+        let failed = try {
+            let unexpected = allocate(999)?
+            free(move unexpected)?
+            false
+        } catch { Error.NativeStatus(code) => code == 42, e => fail e }
+        assert failed
+        let x = allocate(4)?
+        defer free(move x)?
+        let y = allocate(4)?
+        defer free(move y)?
+        fill(mut x, 2.0, 1)?
+        copy(x, mut y, 4)?
+        let data: [u8; 4] = [0; 4]
+        download(y, mut data)?
+        assert data[3] == 64
+        let small = try { upload(mut x, [1, 2, 3, 4, 5])?; false }
+            catch { Error.TooSmall => true, e => fail e }
+        assert small
+        select_device(1)?
+        defer select_device(0)?
+        let wrong = try { download(y, mut data)?; false }
+            catch { Error.WrongDevice => true, e => fail e }
+        assert wrong
+    }
+}
+
+test "kernel call shapes and nullable pointers" {
+    provide { Native } {
+        let s = stream()?
+        defer destroy(move s)?
+        let p = Product { m: 2, n: 128, k: 256 }
+        let x = allocate(1024)?
+        defer free(move x)?
+        let y = allocate(512)?
+        defer free(move y)?
+        let w = allocate(32768)?
+        defer free(move w)?
+        let xs = allocate(8)?
+        defer free(move xs)?
+        let ws = allocate(512)?
+        defer free(move ws)?
+        let a = allocate(512)?
+        defer free(move a)?
+        let b = allocate(16384)?
+        defer free(move b)?
+        let ax = allocate(2048)?
+        defer free(move ax)?
+        let bw = allocate(2048)?
+        defer free(move bw)?
+        let scale = allocate(4)?
+        defer free(move scale)?
+        let scratch = allocate(8)?
+        defer free(move scratch)?
+        attention_bf16(s, 2, 1, x, x, x, mut y)?
+        swiglu(s, 2, 128, x, mut y)?
+        rotate_int8(s, 2, 256, x, mut a, mut xs)?
+        int8_matmul(s, p, a, w, xs, ws, mut y)?
+        nvfp4_weights(s, 128, 256, w, ws, 2.0, mut b, mut bw)?
+        nvfp4_activations(s, 2, 256, x, mut a, mut ax, mut scale, mut scratch)?
+        nvfp4_matmul(s, p, a, b, ax, bw, scale, 2.0, mut scratch, mut y)?
+    }
+}

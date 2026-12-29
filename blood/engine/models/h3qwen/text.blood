@@ -1,0 +1,174 @@
+namespace h3qwen
+
+@derive(Copy)
+pub struct Position { time: u64, height: u64, width: u64 }
+pub struct Picture { start: u64, merged: h3graph.Buffer, deepstack: Vec<h3graph.Buffer> }
+pub struct Encoding { context: h3graph.Buffer, layers: Map<u64, h3graph.Buffer> }
+
+fn angles(positions: [Position]) -> Vec<f32> {
+    let theta: f32 = 5000000.0
+    let divisors = Vec.with_capacity<f32>(64)
+    for i in 0..64 { divisors.push(theta.pow(i.to_f32() / 64.0)) }
+    let values = Vec.with_capacity<f32>(positions.len() * 64)
+    for p in positions {
+        for i in 0..64 {
+            let axis = if i >= 60 { p.time } else if i % 3 == 1 { p.height } else if i % 3 == 2 { p.width } else { p.time }
+            values.push(axis.to_f32() / divisors[i])
+        }
+    }
+    values
+}
+
+fn embed(mut g: h3graph.Graph, ids: [u32]) -> h3graph.Buffer fails { h3graph.Problem } {
+    let name = "embed_tokens.weight"
+    let t = g.spec(name)?
+    let code: u32 = match t.dtype {
+        "F32" => 0
+        "F16" => 1
+        "BF16" => 2
+        _ => fail h3graph.Problem { message: "unsupported embedding type" }
+    }
+    let size: u64 = if code == 0 { 4 } else { 2 }
+    if ids.len() == 0 || t.shape.len() != 2 || t.shape[0] == 0 || t.shape[1] == 0 ||
+        t.bytes % t.shape[0] != 0 || t.bytes / t.shape[0] % size != 0 ||
+        t.bytes / t.shape[0] / size != t.shape[1] || t.offset > std.u64.MAX - t.bytes {
+        fail h3graph.Problem { message: "invalid prompt or embedding table" }
+    }
+    let width = t.shape[1]
+    if ids.len() > 4294967295 / width { fail h3graph.Problem { message: "matrix extent overflow" } }
+    for id in ids {
+        if id.to_u64() >= t.shape[0] { fail h3graph.Problem { message: "invalid token $id" } }
+    }
+    let bytes = width * size
+    let positions = Map.new<u32, u32>()
+    let order = Vec.with_capacity<u32>(ids.len())
+    let rows = Vec.with_capacity<h3graph.Buffer>(ids.len())
+    for id in ids {
+        if positions.lookup(id) is .Some(index) {
+            order.push(index)
+            continue
+        }
+        positions.insert(id, rows.len().to_u32())
+        order.push(rows.len().to_u32())
+        let row = g.bind(1, width, bytes, .Checkpoint { key: name.clone(), file: t.file, offset: t.offset + id.to_u64() * bytes })?
+        if code != 0 {
+            let out = g.empty(1, width)?
+            g.run("convert_float", [row, out], [width.to_u32(), code, 0], width, false)?
+            row = out
+        }
+        rows.push(row)
+    }
+    if rows.len() == ids.len() { return g.concat(rows, false)? }
+    let table = if rows.len() == 1 { rows[0] } else { g.concat(rows, false)? }
+    let indices = g.words(move order)?
+    let out = g.empty(ids.len(), width)?
+    g.run("embedding", [table, indices, out], [out.len().to_u32(), width.to_u32(), 0], out.len(), false)?
+    out
+}
+
+fn norm(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let w = g.vector("${name}.weight")?
+    let bias = "${name}.bias"
+    let y = g.norm(x, w, 0.000001, g.has(bias))?
+    if g.has(bias) {
+        let b = g.vector(bias)?
+        return g.add(y, b)?
+    }
+    y
+}
+
+fn rotate(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, rope: h3graph.Buffer) -> h3graph.Buffer fails { h3graph.Problem } {
+    if x.cols % 128 != 0 { fail h3graph.Problem { message: "invalid head width for $name" } }
+    let heads = x.cols / 128
+    let y = norm(mut g, x.reshape(x.rows * heads, 128)?, name)?
+    g.rope(y.reshape(x.rows, x.cols)?, heads, rope)?
+}
+
+fn block(mut g: h3graph.Graph, x: h3graph.Buffer, rope: h3graph.Buffer, layer: u64, half: bool, prefix: Option<h3attn.Prefix>) -> h3graph.Buffer fails { h3graph.Problem } {
+    let p = "layers.$layer"
+    let a = "${p}.self_attn"
+    let y = norm(mut g, x, "${p}.input_layernorm")?
+    let qkv = h3linear.linear_many(mut g, y, ["${a}.q_proj", "${a}.k_proj", "${a}.v_proj"])?
+    let q = rotate(mut g, qkv[0], "${a}.q_norm", rope)?
+    let k = rotate(mut g, qkv[1], "${a}.k_norm", rope)?
+    let v = qkv[2]
+    let attended = match prefix {
+        .Some(pass) => h3attn.prefix_attention(mut g, q, k, v, pass, layer)?
+        .None => h3attn.attention(mut g, q, k, v, q.cols / 128, k.cols / 128, true, half)?
+    }
+    let projected = h3linear.linear(mut g, attended, "${a}.o_proj")?
+    let hidden = g.add(x, projected)?
+    let z = norm(mut g, hidden, "${p}.post_attention_layernorm")?
+    let pair = h3linear.linear_many(mut g, z, ["${p}.mlp.gate_proj", "${p}.mlp.up_proj"])?
+    let activated = g.unary(pair[0], 1, 1.0)?
+    let gated = g.mul(activated, pair[1])?
+    let down = h3linear.linear(mut g, gated, "${p}.mlp.down_proj")?
+    g.add(hidden, down)?
+}
+
+fn splice(mut g: h3graph.Graph, x: h3graph.Buffer, pictures: [Picture], layer: Option<u64>) -> h3graph.Buffer fails { h3graph.Problem } {
+    let next: u64 = 0
+    let parts: Vec<h3graph.Buffer> = []
+    for pic in pictures {
+        let rows = pic.merged.rows
+        if pic.start < next || pic.start > x.rows || rows > x.rows - pic.start || pic.merged.cols != x.cols {
+            fail h3graph.Problem { message: "picture does not fit prompt" }
+        }
+        let replacement = pic.merged
+        if layer is .Some(i) {
+            if i >= pic.deepstack.len() { continue }
+            let original = g.slice(x, pic.start, rows, 0, x.cols)?
+            replacement = g.add(original, pic.deepstack[i])?
+        } else {
+            for feature in pic.deepstack {
+                if feature.rows != rows || feature.cols != x.cols { fail h3graph.Problem { message: "invalid DeepStack shape" } }
+            }
+        }
+        if next < pic.start { parts.push(g.slice(x, next, pic.start - next, 0, x.cols)?) }
+        parts.push(replacement)
+        next = pic.start + rows
+    }
+    if next == 0 { return x }
+    if next < x.rows { parts.push(g.slice(x, next, x.rows - next, 0, x.cols)?) }
+    g.concat(parts, false)?
+}
+
+pub fn encode_prompt(mut g: h3graph.Graph, ids: [u32], positions: [Position], pictures: [Picture], capture: [u64], half: bool) -> Encoding fails { h3graph.Problem } {
+    encode_pass(mut g, ids, positions, pictures, capture, half, .None)?
+}
+
+priv fn layer_count(g: h3graph.Graph) -> u64 fails { h3graph.Problem } {
+    let count: u64 = 0
+    while g.has("layers.${count}.input_layernorm.weight") { count += 1 }
+    if count == 0 { fail h3graph.Problem { message: "missing text layers" } }
+    for key in g.tensors.keys() {
+        if key.starts_with("layers.") {
+            let parts = key.split(".")
+            let index = std.num.parse_u64(parts[1]) ?? 0
+            if index >= count { fail h3graph.Problem { message: "missing text layer $count" } }
+        }
+    }
+    count
+}
+
+priv fn encode_pass(mut g: h3graph.Graph, ids: [u32], positions: [Position], pictures: [Picture], capture: [u64], half: bool, prefix: Option<h3attn.Prefix>) -> Encoding fails { h3graph.Problem } {
+    if ids.len() != positions.len() { fail h3graph.Problem { message: "prompt position count mismatch" } }
+    let count = layer_count(g)?
+    let hidden = embed(mut g, ids)?
+    hidden = splice(mut g, hidden, pictures, .None)?
+    let rope = g.floats(ids.len(), 64, angles(positions))?
+    let layers: Map<u64, h3graph.Buffer> = Map.new()
+    for i in 0..count {
+        hidden = block(mut g, hidden, rope, i, half, prefix)?
+        for index in capture { if i == index { layers.insert(i, hidden) } }
+        hidden = splice(mut g, hidden, pictures, .Some(i))?
+    }
+    for b in layers.values() { g.touch(b)? }
+    Encoding { context: hidden, layers: move layers }
+}
+
+pub fn encode(mut g: h3graph.Graph, ids: [u32]) -> h3graph.Buffer fails { h3graph.Problem } {
+    let positions = Vec.with_capacity<Position>(ids.len())
+    for i in 0..ids.len() { positions.push(Position { time: i, height: i, width: i }) }
+    encode_prompt(mut g, ids, positions, [], [], false)?.context
+}

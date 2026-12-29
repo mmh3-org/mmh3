@@ -59,7 +59,7 @@ impl Weights {
             pass.enter(index)?;
             let matrix = Int4::pack(&weights.device, &weights.weight(name)?.buffer)?;
             packed.insert(name.to_owned(), matrix);
-            pass.leave(index);
+            pass.leave();
         }
         drop(pass);
         weights.device.synchronize()?;
@@ -101,7 +101,7 @@ impl Int4 {
     }
 
     pub(super) fn unpack(&self, device: &Device) -> Result<Buffer> {
-        let target = device.alloc(self.count, None)?;
+        let target = device.scratch(self.count)?;
         device.run(
             "unpack_int4_weights",
             &[&self.codes, &self.endpoints, &target],

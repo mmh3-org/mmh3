@@ -1,0 +1,169 @@
+namespace h3
+
+struct VisionInput {
+    grid: h3picture.VisionGrid
+    patches: Vec<f32>
+}
+
+struct Media {
+    pictures: Vec<h3media.Picture> = []
+    frame_indices: Vec<u64> = []
+    clips: Vec<h3media.ReferenceClip> = []
+    sounds: Vec<Vec<f32>> = []
+    order: Vec<h3picture.PromptReference> = []
+    patches: Vec<VisionInput> = []
+}
+
+fn Media.picture(mut m: Media, p: h3media.Picture) {
+    let (grid, data) = h3picture.patchify_picture(p)
+    m.patches.push(VisionInput { grid, patches: move data })
+    m.order.push(.Picture(grid))
+}
+
+fn Media.clip(mut m: Media, move clip: h3media.ReferenceClip) fails { h3graph.Problem } {
+    let frames = clip.frames.len()
+    if frames < 5 { fail h3graph.Problem { message: "empty reference clip" } }
+    let w = clip.frames[0].width
+    let h = clip.frames[0].height
+    let canvas = h3picture.canvas_for(w,h)
+    let (cw,ch) = if w*h < canvas.0*canvas.1 { h3picture.reference_size(w,h,w,h) } else { canvas }
+    for i in 0..frames { clip.frames[i] = h3picture.resize(clip.frames[i],cw,ch) }
+    let grid = h3picture.VisionGrid.for_picture(ch,cw)
+    let timestamps = Vec.new<f32>()
+    let i: u64 = 0
+    while i < frames {
+        let j = if i + h3layout.FPS/2 < frames { i + h3layout.FPS/2 } else { i }
+        let (_, patches) = h3picture.patchify_frames(clip.frames[i], clip.frames[j])
+        m.patches.push(VisionInput { grid, patches: move patches })
+        timestamps.push((i+j).to_f32() / (2*h3layout.FPS).to_f32())
+        i += h3layout.FPS
+    }
+    if clip.sound.is_some() { m.order.push(.Sound) }
+    m.order.push(.Clip { grid, timestamps: move timestamps })
+    m.clips.push(move clip)
+}
+
+fn read_media(mut o: h3cli.Options) -> Media needs { h3codec.Media, std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, h3media.Error, h3graph.Problem, h3cli.Error } {
+    let m = Media {}
+    for side in 0..2 {
+        let path = if side == 0 { o.first_frame.clone() } else { o.last_frame.clone() }
+        if path.is_empty() { continue }
+        let raw = h3codec.still(path)?
+        if o.width == 0 {
+            let (w,h) = h3cli.keyframe_canvas(raw.width,raw.height)?
+            o.width = w
+            o.height = h
+        }
+        let p = h3picture.fit(raw,o.width,o.height,m.pictures.is_empty())
+        m.picture(p)
+        m.pictures.push(move p)
+        m.frame_indices.push(if side == 0 { 0 } else { o.frames-1 })
+    }
+    for path in o.references {
+        let raw = h3codec.still(path)?
+        if o.command == "image" {
+            let ref = h3picture.edit_reference(raw) ?? fail h3graph.Problem { message: "a reference picture needs at least 32 pixels per side" }
+            m.picture(ref.vision)
+            m.pictures.push(move ref.encoded)
+        } else {
+            let (w,h) = h3picture.reference_size(raw.width, raw.height, o.width, o.height)
+            let p = h3picture.resize(raw,w,h)
+            m.picture(p)
+            m.pictures.push(move p)
+        }
+    }
+    for path in o.reference_video { m.clip(h3codec.clip(path,o.frames)?)? }
+    for path in o.reference_audio {
+        m.order.push(.Sound)
+        m.sounds.push(h3codec.audio(path)?)
+    }
+    m
+}
+
+fn multimodal(d: h3gpu.Device, mut m: MediaCache, o: h3cli.Options, root: str, media: Media, mut conditions: h3lead.Conditions,
+    identity: Option<PromptIdentity>, mut slot: Option<PicturePrefix>) -> Vec<f32>
+    needs { h3numeric.HostMath, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
+    fails { std.sys.IoError, std.Malformed, h3graph.Problem, h3cli.Error } {
+    if media.order.is_empty() {
+        close_prefix(slot.take())
+        return embed_text(d,mut m,o,root,identity)?
+    }
+    let start = std.perf.now_ns()
+    let source = h3cli.read_prompt(o)?
+    let tokenizer = h3tokens.Tokenizer.new(std.sys.Fs.read_text("$root/crates/mmh3-core/src/tokenizer/merges.txt")?)?
+    let p = if o.command == "image" {
+        let grids = Vec.new<h3picture.VisionGrid>()
+        for v in media.patches { grids.push(v.grid) }
+        h3picture.picture_prompt(tokenizer, source, grids, 4096)
+    } else {
+        h3picture.vision_prompt(tokenizer, source, media.order)
+    }
+    if p.ids.is_empty() || p.picture_starts.len() != media.patches.len() {
+        fail h3graph.Problem { message: "picture spans do not match the prompt" }
+    }
+    let positions = Vec.with_capacity<h3qwen.Position>(p.positions.len())
+    for r in p.positions { positions.push(h3qwen.Position { time: r.time, height: r.height, width: r.width }) }
+    let g = h3graph.Graph.new()
+    let index = m.index_encoder(mut g,o.text_encoder,identity)?
+    let src = m.sources[index]
+    if picture_key(d,g,o,media,p,identity)? is .Some(wanted) {
+        let rows = wanted.ids.len()
+        let reuse = match slot {
+            .Some(saved) => saved.key.matches(wanted)
+            .None => false
+        }
+        let result = if reuse {
+            continue_picture(mut slot,d,mut m.weights,m.encoder_reserve,mut g,p.ids,positions)?
+        } else {
+            close_prefix(slot.take())
+            let features = picture_features(mut g,src,o,media,p)?
+            save_picture(mut slot,move wanted,d,mut m.weights,m.encoder_reserve,mut g,p.ids,positions,features)?
+        }
+        if move result is .Some(context) {
+            conditions.modalities = move p.modalities
+            if reuse {
+                std.sys.Stdio.eprintln("reused $rows picture prompt tokens, encoded ${p.ids.len()-rows} more in ${(std.perf.now_ns()-start)/1000000} ms")
+            } else {
+                std.sys.Stdio.eprintln("encoded ${p.ids.len()} prompt tokens with ${media.patches.len()} vision blocks in ${(std.perf.now_ns()-start)/1000000} ms")
+            }
+            return context
+        }
+        // The retained graph exceeds the working set. Rebuild without any
+        // of its extra bindings before executing the ordinary pass.
+        g = h3graph.Graph.new()
+        h3lead.index(mut g,src.header,src.id,"model.")?
+    }
+    close_prefix(slot.take())
+    let features = picture_features(mut g,src,o,media,p)?
+    let enc = h3qwen.encode_prompt(mut g,p.ids,positions,features,[],o.half_attention())?
+    let context = m.weights.encode(d,g,enc.context,m.encoder_reserve)?
+    conditions.modalities = move p.modalities
+    std.sys.Stdio.eprintln("encoded ${p.ids.len()} prompt tokens with ${features.len()} vision blocks in ${(std.perf.now_ns()-start)/1000000} ms")
+    context
+}
+
+priv fn picture_features(mut g: h3graph.Graph, src: Source, o: h3cli.Options,
+    media: Media, p: h3picture.VisionPrompt) -> Vec<h3qwen.Picture>
+    needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    let features = Vec.new<h3qwen.Picture>()
+    if !media.patches.is_empty() {
+        for t in src.header.tensors {
+            if t.name.starts_with("visual.") { h3lead.register(mut g,t.name,t,src.id)? }
+        }
+        let fd = std.sys.Fs.open(o.text_encoder,.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        src.file.verify_descriptor(fd)?
+        let table = h3lead.tensor_values(fd,src.header,"visual.pos_embed.weight")?
+        src.file.verify_descriptor(fd)?
+        if table.len() != 2304*1152 { fail h3graph.Problem { message: "expected 48 by 48 vision positions" } }
+        for j in 0..media.patches.len() {
+            let item = media.patches[j]
+            let grid = item.grid
+            let x = g.floats(grid.patches(),1536,item.patches.clone())?
+            let y = g.floats(grid.patches(),1152,h3picture.position_embeddings(table,grid))?
+            features.push(h3qwen.vision(mut g,x,y,grid.width,p.picture_starts[j],o.half_attention())?)
+        }
+    }
+    features
+}

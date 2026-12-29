@@ -1,0 +1,1 @@
+Package { name: "h3veda", caps: [], deps: [Dep { name: "h3graph" }, Dep { name: "h3attn" }] }

@@ -1,0 +1,15 @@
+namespace h3
+
+fn MediaCache.yuv(mut media: MediaCache, d: h3gpu.Device, i: u64, g: h3graph.Graph, pixels: h3graph.Buffer,
+    width: u64, height: u64, frames: u64) -> Vec<u8>
+    needs { h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader, std.sys.Fs } fails { h3graph.Problem } {
+    let role = media.sources[i].role
+    // A failed first reply never starts the worker idle timer. Drop the decoder on conversion errors too.
+    errdefer media.forget(role)
+    let result = media.output(d,i,g,pixels)?
+    defer h3gpu.Output.close(move result)
+    if d.try_yuv420(pixels,result,media.weights.held(),width,height,frames)? is .Some(data) { return data }
+    let rgb = Vec.filled<f32>(pixels.len(),0.0)
+    if h3gpu.Gpu.read(result.handle(),mut rgb,result.bytes) != 0 { fail h3graph.Problem { message: "video read failed" } }
+    h3media.yuv420(rgb,width,height,frames) ?? fail h3graph.Problem { message: "video conversion failed" }
+}

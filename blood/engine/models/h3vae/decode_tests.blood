@@ -1,0 +1,340 @@
+namespace h3vae
+
+fn tensor(mut g: h3graph.Graph, key: str, move shape: Vec<u64>) {
+    let bytes: u64 = 4
+    for n in shape { bytes *= n }
+    g.tensors.insert(key.clone(), h3graph.Tensor { shape: move shape, dtype: "F32", offset: 0, bytes })
+}
+
+fn fixture(patch: u64) -> h3graph.Graph {
+    let g = h3graph.Graph.new()
+    if patch == 4 {
+        tensor(mut g, "latents_mean", [24])
+        tensor(mut g, "latents_std", [24])
+    }
+    tensor(mut g, "post_quant_conv.weight", [24, 24, 1, 1])
+    tensor(mut g, "decoder.x_embedder.weight", [64, 24])
+    tensor(mut g, "decoder.register_tokens", [1, 4, 64])
+    let p = "decoder.transformer_blocks.0"
+    tensor(mut g, "${p}.norm1.weight", [64])
+    tensor(mut g, "${p}.norm2.weight", [64])
+    tensor(mut g, "${p}.scale1", [64])
+    tensor(mut g, "${p}.scale2", [64])
+    tensor(mut g, "${p}.attn.to_qkv.weight", [192, 64])
+    tensor(mut g, "${p}.attn.to_out.weight", [64, 64])
+    tensor(mut g, "${p}.ff.w1.weight", [256, 64])
+    tensor(mut g, "${p}.ff.w2.weight", [64, 128])
+    tensor(mut g, "decoder.norm_out.weight", [64])
+    tensor(mut g, "decoder.norm_out.bias", [64])
+    tensor(mut g, "decoder.proj_out.weight", [patch * 768, 64])
+    g
+}
+
+test "distribute extra overlap from the leading edge" {
+    let axis = split(47, 16, 2)
+    assert axis.len() == 4
+    assert axis[0].kept == 10 && axis[1].kept == 10 && axis[2].kept == 11
+    assert axis[3].start == 31 && axis[3].overlap == 5
+    assert temporal(2).frames == 5
+    assert temporal(7).frames == 22
+    assert temporal(12).frames == 39
+    assert temporal(37).frames == 124
+}
+
+test "picture batches four overlapping tiles and omits temporal angles" {
+    let g = fixture(1)
+    let latent = g.input("latent", 24, 17 * 18)?
+    let rgb = decode(mut g, latent, 1, 17, 18)?
+    assert rgb.rows == 3 && rgb.cols == 17 * 18 * 256
+    let blends: u64 = 0
+    let batches: u64 = 0
+    for op in g.ops {
+        if op is .Kernel { name, params, .. } {
+            if name == "video_unpatch" {
+                assert params[4] == 1 && params[5] == 4
+                batches += 1
+            }
+            if name == "video_blend_tile" {
+                if blends == 3 { assert params[9] == 240 && params[10] == 224 }
+                blends += 1
+            }
+        }
+        if op is .Bind { buf, source: .Floats(values) } {
+            if buf.rows == 261 {
+                assert buf.cols == 16 && values[256 * 16] == 0.0
+            }
+        }
+    }
+    assert batches == 1 && blends == 4
+}
+
+test "video carries five frames and writes the final tail in planar order" {
+    let g = fixture(4)
+    let latent = g.input("latent", 24, 12)?
+    let rgb = decode(mut g, latent, 12, 1, 1)?
+    assert rgb.rows == 3 && rgb.cols == 39 * 256
+    let writes: u64 = 0
+    for op in g.ops {
+        if op is .Kernel { name, args, params, .. } {
+            if name == "video_write_frames" {
+                assert args[2] == rgb && params[3] == 39
+                if writes == 1 { assert params[6] == 1 && params[7] == 17 && args[1].cols == 5 * 256 }
+                if writes == 2 { assert params[4] == 23 && params[5] == 5 && params[7] == 34 }
+                writes += 1
+            }
+        }
+    }
+    assert writes == 3
+}
+
+test "one video token keeps the last frame" {
+    let g = fixture(4)
+    let latent = g.input("latent", 24, 1)?
+    let rgb = decode(mut g, latent, 1, 1, 1)?
+    assert rgb.cols == 256
+    let .Kernel { name, params, .. } = g.ops[g.ops.len() - 1] else { assert false; return }
+    assert name == "video_write_frames" && params[4] == 3
+}
+
+test "refuse invalid picture time and inconsistent residual scales" {
+    let g = fixture(1)
+    let latent = g.input("latent", 24, 2)?
+    let invalid = try {
+        let _ = decode(mut g, latent, 2, 1, 1)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert invalid
+    tensor(mut g, "decoder.transformer_blocks.0.scale1", [63])
+    let mismatch = try {
+        let _ = decode(mut g, latent, 1, 1, 2)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert mismatch
+}
+
+test "gather interleaves tiles and repeats the final latent frame" {
+    let g = h3graph.Graph.new()
+    let b = g.empty(1, 1)?
+    let d = Decoder { precision: Precision {}, registers: b, rotation: b, ones: b, layers: 1, frames: 7, height: 1, width: 2, patch: 4 }
+    let grid = Grid { frames: 8, height: 1, width: 3, rows: split(1, 2, 1), cols: split(3, 2, 1) }
+    let map = indices(grid, d, 1, 0, 2)
+    assert map.len() == 28
+    assert map[0] == 15 && map[1] == 16 && map[2] == 16 && map[3] == 17
+    assert map[8] == 21 && map[24] == 21 && map[27] == 23
+}
+
+test "decode only the requested padded chunk without temporal writes" {
+    let g = fixture(4)
+    let latent = g.input("latent", 24, 8)?
+    let result = decode_chunk(mut g, latent, 8, 1, 1, 256, 32, Precision {}, 1)?
+    assert result.rows == 3 && result.cols == 28 * 256 && result.bytes == 12 * 28 * 256
+    let blends: u64 = 0
+    let maps: u64 = 0
+    for op in g.ops {
+        if op is .Bind { source: .Words(values), .. } {
+            assert values.len() == 7 && values[0] == 5 && values[6] == 7
+            maps += 1
+        }
+        if op is .Kernel { name, args, .. } {
+            assert name != "video_write_frames"
+            if name == "video_blend_tile" {
+                assert args[3] == result
+                blends += 1
+            }
+        }
+    }
+    assert blends == 1 && maps == 1
+}
+
+test "assemble remote video without weights and trim partial writes" {
+    let g = h3graph.Graph.new()
+    let a = g.input("a", 3, 28 * 256)?
+    let b = g.input("b", 3, 28 * 256)?
+    let short = blend_canvases(mut g, [a], 2, 1, 1, 4)?
+    assert short.cols == 5 * 256
+    let partial = blend_canvases(mut g, [a], 6, 1, 1, 4)?
+    assert partial.cols == 18 * 256
+    let rgb = blend_canvases(mut g, [a, b], 8, 1, 1, 4)?
+    assert rgb.rows == 3 && rgb.cols == 26 * 256
+    let writes: u64 = 0
+    for op in g.ops {
+        if op is .Kernel { name, args, params, .. } {
+            if name == "video_write_frames" {
+                if writes == 0 { assert params[4] == 3 && params[5] == 5 }
+                if writes == 2 { assert params[4] == 23 && params[5] == 1 }
+                if writes == 4 {
+                    assert args[0] == b && args[1].cols == 5 * 256 && args[2] == rgb
+                    assert params[5] == 9 && params[6] == 1 && params[7] == 17
+                }
+                writes += 1
+            }
+        }
+    }
+    assert writes == 5
+}
+
+test "one token selects the last frame of a picture or video canvas" {
+    for patch in [1u64, 4] {
+        let g = fixture(patch)
+        let latent = g.input("latent", 24, 1)?
+        let source = decode_chunk(mut g, latent, 1, 1, 1, 256, 32, Precision {}, 0)?
+        assert source.cols == patch * 256
+        let rgb = blend_canvases(mut g, [source], 1, 1, 1, patch)?
+        assert rgb.cols == 256
+        let .Kernel { params, .. } = g.ops[g.ops.len() - 1] else { assert false; return }
+        assert params[4] == (patch - 1).to_u32()
+    }
+}
+
+test "reject invalid chunk indices, dimensions, canvas counts and storage" {
+    let g = fixture(4)
+    let latent = g.input("latent", 24, 8)?
+    let invalid = try {
+        let _ = decode_chunk(mut g, latent, 8, 1, 1, 256, 32, Precision {}, 2)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert invalid && g.ops.len() == 1
+    let a = g.input("a", 3, 28 * 256)?
+    let half = g.bind(3, a.cols, a.bytes / 2, .Empty)?
+    let missing = try {
+        let _ = blend_canvases(mut g, [a], 8, 1, 1, 4)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    let wrong = try {
+        let _ = blend_canvases(mut g, [a, half], 8, 1, 1, 4)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    let oversized = try {
+        let _ = blend_canvases(mut g, [a], 1, 4294967296, 4294967296, 4)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert missing && wrong && oversized && g.ops.len() == 3
+}
+
+priv fn packed_layer(mut g: h3graph.Graph, name: str, outputs: u64, inputs: u64) {
+    g.tensors.insert("${name}.weight", h3graph.Tensor {
+        shape: [outputs, inputs], dtype: "I8", offset: 0, bytes: outputs * inputs
+    })
+    tensor(mut g, "${name}.weight_scale", [outputs, 1])
+}
+
+priv fn packed_video() -> h3graph.Graph {
+    let g = fixture(4)
+    let p = "decoder.transformer_blocks.0"
+    tensor(mut g, "decoder.x_embedder.weight", [256, 24])
+    tensor(mut g, "decoder.register_tokens", [1, 4, 256])
+    for part in ["norm1.weight", "norm2.weight", "scale1", "scale2"] {
+        tensor(mut g, "${p}.${part}", [256])
+    }
+    packed_layer(mut g, "${p}.attn.to_qkv", 768, 256)
+    packed_layer(mut g, "${p}.attn.to_out", 256, 256)
+    packed_layer(mut g, "${p}.ff.w1", 2048, 256)
+    packed_layer(mut g, "${p}.ff.w2", 256, 1024)
+    tensor(mut g, "decoder.norm_out.weight", [256])
+    tensor(mut g, "decoder.norm_out.bias", [256])
+    tensor(mut g, "decoder.proj_out.weight", [3072, 256])
+    g
+}
+
+test "packed video keeps one set of heads per tile and projects edges separately" {
+    let g = packed_video()
+    let x = g.input("latent", 24, 7 * 13 * 25)?
+    let mode = Precision { accelerated: true, half_attention: true, fused_qkv: true, available: std.u64.MAX }
+    let y = decode_using(mut g, x, 7, 13, 25, 128, 32, mode)?
+    let _ = g.schedule([y])?
+    let qkv: u64 = 0
+    let heads: Vec<u32> = []
+    let edges: u64 = 0
+    for op in g.ops {
+        if op is .Product { x: input, .. } {
+            assert input.rows == 448 || input.rows == 453
+            edges += 1
+        }
+        if op is .Kernel { name, args, params, .. } {
+            if name == "mpp_int8_qkv_per_head_64" {
+                assert args[9].rows == args[0].rows && args[9].cols == 24
+                qkv += 1
+            }
+            if name == "mpp_attention_unmasked_64" {
+                assert params[0] == 453 && params[5] == 453
+                heads.push(params[1])
+            }
+        }
+    }
+    assert qkv == 2 && edges == 24
+    assert heads.len() == 2 && heads[0] == 24 && heads[1] == 8
+}
+
+test "video chunks reduce the group to fit the scheduled peak and retain the separate path" {
+    let mode = Precision { accelerated: true, half_attention: true, fused_qkv: true, available: std.u64.MAX }
+    let full = packed_video()
+    let x = full.input("latent", 24, 7 * 8 * 13)?
+    let out = decode_chunk(mut full, x, 7, 8, 13, 128, 32, mode, 0)?
+    let peak = full.schedule([out])?.peak
+    for enabled in [true, false] {
+        let g = packed_video()
+        let latent = g.input("latent", 24, 7 * 8 * 13)?
+        let options = Precision { fused_qkv: enabled, available: if enabled { peak - 1 } else { std.u64.MAX }, ..mode }
+        let result = decode_chunk(mut g, latent, 7, 8, 13, 128, 32, options, 0)?
+        let _ = g.schedule([result])?
+        let batches: u64 = 0
+        let packed: u64 = 0
+        for op in g.ops {
+            if op is .Kernel { name, params, .. } {
+                if name == "video_unpatch" { assert params[5] == 1; batches += 1 }
+                if name == "mpp_int8_qkv_per_head_64" { packed += 1 }
+            }
+        }
+        assert batches == 2
+        assert packed == (if enabled { 2 } else { 0 })
+    }
+}
+
+priv fn video_plan_peak(mode: Precision, limit: u64) -> u64 fails { h3graph.Problem } {
+    let g = packed_video()
+    let x = g.input("latent", 24, 12 * 13 * 25)?
+    let layout = geometry(12, 13, 25, 4)?
+    let out = g.empty(3, layout.time.frames * layout.plane)?
+    let p = prepare(mut g, x, 12, 13, 25, 128, 32, mode, layout)?
+    let result = p.render(mut g, layout, .All(out), limit)?
+    g.schedule([result])?.peak
+}
+
+test "the whole clip selects the largest group that fits including retained canvases" {
+    let mode = Precision { accelerated: true, half_attention: true, fused_qkv: true, available: std.u64.MAX }
+    let room = video_plan_peak(mode, 5)?
+    assert video_plan_peak(mode, 6)? > room
+    let g = packed_video()
+    let x = g.input("latent", 24, 12 * 13 * 25)?
+    let y = decode_using(mut g, x, 12, 13, 25, 128, 32, Precision { available: room, ..mode })?
+    assert g.schedule([y])?.peak == room
+    let batches: Vec<u32> = []
+    for op in g.ops {
+        if op is .Kernel { name, params, .. } {
+            if name == "video_unpatch" { batches.push(params[5]) }
+        }
+    }
+    assert batches.len() == 4
+    assert batches[0] == 5 && batches[1] == 3 && batches[2] == 5 && batches[3] == 3
+}
+
+test "video limits respect attention precision, packed products and adapter row bounds" {
+    let mode = Precision { accelerated: true, half_attention: true, fused_qkv: true, available: std.u64.MAX }
+    let g = packed_video()
+    let x = g.input("latent", 24, 7 * 13 * 25)?
+    let layout = geometry(7, 13, 25, 4)?
+    let p = prepare(mut g, x, 7, 13, 25, 128, 32, mode, layout)?
+    let d = p.decoder
+    assert d.tile_limit(g, 8)? == 6
+    d.precision.available = 0
+    assert d.tile_limit(g, 8)? == 1
+    d.precision.available = std.u64.MAX
+    d.precision.half_attention = false
+    assert d.tile_limit(g, 8)? == 1
+    d.precision.half_attention = true
+    let rank = 2147483647u64 / (453 * 4)
+    tensor(mut g, "lora.decoder.transformer_blocks.0.ff.w2.down", [rank, 1024])
+    assert d.tile_limit(g, 8)? == 4
+    tensor(mut g, "decoder.transformer_blocks.0.attn.to_out.weight", [256, 256])
+    assert d.tile_limit(g, 8)? == 1
+}

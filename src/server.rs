@@ -21,7 +21,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -308,22 +308,14 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     }
     crate::generation::Settings::check_machines(&options, &defaults)?;
     let idle_unload = crate::cli::option_number(&options, "idle-unload", 0)?;
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    if idle_unload > 0 {
-        crate::resident::release_when_idle(Duration::from_secs(idle_unload as u64));
-    }
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     if idle_unload > 0 {
         return Err(
             "this build holds no models, so it has none for --idle-unload to let go of".into(),
         );
     }
-    // NOTE: a run that has nothing to hand its work to reads every model itself and lets go of
-    // them when it ends, which is right for a command and wrong for a server. A worker is what
-    // holds models between the runs that use them, with the budget it is held to and the letting
-    // go it does when a card has no memory left, so a run here that names no worker lends this
-    // machine's cards through the one worker in this process, even a run with one card. A server
-    // told to use machines of its own is left alone: it lends its cards only with --local-worker.
+    // Even a one-card server lends its cards to ordinary video requests through a worker.
+    // Images and pi-H3 DWD on Metal can use the same table without that worker.
     crate::generation::keep_models();
 
     let (queue, waiting) = channel();
@@ -344,9 +336,16 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     std::thread::Builder::new()
         .name("generate".to_owned())
         .spawn(move || {
-            for id in waiting {
-                generate(&generating, &id);
-            }
+            let idle = Duration::from_secs(idle_unload as u64);
+            run_queue(
+                waiting,
+                idle,
+                |id| generate(&generating, &id),
+                || {
+                    #[cfg(any(feature = "cuda", feature = "metal"))]
+                    crate::resident::release_idle(idle);
+                },
+            );
         })?;
 
     let application = Router::new()
@@ -371,6 +370,27 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         axum::serve(listener, application).await
     })?;
     Ok(())
+}
+
+// A job can work outside the model table for minutes. Only time spent waiting for
+// the next job counts towards idle unload.
+fn run_queue<T>(
+    waiting: Receiver<T>,
+    idle: Duration,
+    mut run: impl FnMut(T),
+    mut unload: impl FnMut(),
+) {
+    if idle.is_zero() {
+        waiting.into_iter().for_each(run);
+        return;
+    }
+    loop {
+        match waiting.recv_timeout(idle) {
+            Ok(job) => run(job),
+            Err(RecvTimeoutError::Timeout) => unload(),
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
 }
 
 /// Runs one job to its end, whichever end that is.
@@ -927,6 +947,38 @@ impl IntoResponse for Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_waiting_between_jobs_can_unload_models() {
+        for idle in [Duration::ZERO, Duration::from_millis(5)] {
+            let (send, waiting) = channel();
+            send.send(1).unwrap();
+            send.send(2).unwrap();
+            let mut sender = (!idle.is_zero()).then_some(send);
+            let (record, events) = channel();
+            run_queue(
+                waiting,
+                idle,
+                |id| {
+                    std::thread::sleep(2 * idle);
+                    record.send(id).unwrap();
+                },
+                || {
+                    record.send(3).unwrap();
+                    drop(sender.take());
+                },
+            );
+            let trace: Vec<_> = events.try_iter().collect();
+            assert_eq!(
+                trace,
+                if idle.is_zero() {
+                    vec![1, 2]
+                } else {
+                    vec![1, 2, 3]
+                }
+            );
+        }
+    }
 
     #[test]
     fn a_request_gives_what_to_generate_and_not_the_machine() {

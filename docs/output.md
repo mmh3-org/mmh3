@@ -23,8 +23,12 @@ Decoded RGB frames stay in a Metal buffer. A compute kernel converts each frame 
 limited-range NV12 by writing directly into the two planes of an IOSurface-backed CVPixelBuffer.
 VideoToolbox reads that same pixel buffer. The adapter waits for GPU conversion before encoding
 and for the encoded packet before reusing the input. Only compressed video is copied to the CPU
-for native MP4 output. Explicit ffmpeg and WebM output still read back pixels for their host-input
-encoders.
+for native MP4 output.
+
+For ffmpeg, WebM and whole video replies to a leader, Metal converts the complete clip to planar
+BT.709 limited-range YUV420 before readback. Each four pixels occupy six bytes, down from 48 for
+planar FP32 RGB. If the extra device buffer does not fit, the host converts the RGB frames with
+the same rounding. Workers sending unblended chunks still return FP32 values.
 
 Audio is encoded on the CPU using `rusty_aac`, preserving the VAE's 32 kHz sample rate.
 Audio is trimmed or silence-padded to the video duration. MP4 edit lists compensate for

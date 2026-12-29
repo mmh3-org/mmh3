@@ -1,0 +1,84 @@
+namespace h3media
+
+pub struct ReferenceClip {
+    pub frames: Vec<Picture>,
+    pub fps: f64,
+    pub sound: Option<Vec<f32>>,
+}
+
+fn probe(file: str, stream: str, fields: str) -> str needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = ["-v","error","-protocol_whitelist","file","-select_streams",stream.clone(),"-show_entries","stream=$fields","-of","default=nw=1:nk=1","-i",file.clone()]
+    let result = std.sys.run_bytes(cmd,4096)?
+    if result.truncated || result.status != (std.sys.Exit.Code { code: 0 }) { fail bad("cannot inspect media stream") }
+    let value = std.text.from_utf8_slice(result.stdout) ?? fail bad("invalid stream metadata")
+    value.trim().clone()
+}
+
+fn frame_rate(value: str) -> f64 fails { Error } {
+    let parts = value.split("/")
+    if parts.len() != 2 { fail bad("missing frame rate") }
+    let n = std.num.parse_u64(parts[0]) ?? 0
+    let d = std.num.parse_u64(parts[1]) ?? 0
+    if n == 0 || d == 0 { fail bad("invalid frame rate") }
+    n.to_f64()/d.to_f64()
+}
+
+fn planar(data: [u8]) -> Vec<f32> fails { Error } {
+    if data.len() == 0 || data.len()%8 != 0 { fail bad("expected non-empty stereo audio") }
+    let samples = Vec.with_capacity<f32>(data.len()/4)
+    for c in 0..2 {
+        for k in 0..(data.len()/8) {
+            let x = std.f32.from_bits(std.bytes.load_u32_le(data,8*k+4*c))
+            if !x.is_finite() { fail bad("non-finite audio sample") }
+            samples.push(x.max(-1.0).min(1.0))
+        }
+    }
+    samples
+}
+
+fn soundtrack(file: str) -> Option<Vec<f32>> needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let info = probe(file,"a:0","channels,time_base,duration_ts")?
+    if info.is_empty() { return .None }
+    let fields = info.split("\n")
+    let channels = std.num.parse_u64(fields[0]) ?? 0
+    if channels == 0 { fail bad("invalid channel count") }
+    let right = if channels == 1 { "c0" } else { "c1" }
+    let filter = "pan=stereo|c0=c0|c1=$right"
+    let trim = ""
+    if fields.len() >= 3 && fields[2] != "N/A" {
+        let ticks = std.num.parse_u64(fields[2]) ?? fail bad("invalid audio duration")
+        let base = fields[1].split("/")
+        if base.len() != 2 { fail bad("missing audio time base") }
+        let num = std.num.parse_u64(base[0]) ?? 0
+        let den = std.num.parse_u64(base[1]) ?? 0
+        if num == 0 || den == 0 || ticks > std.u64.MAX/32000/num { fail bad("invalid audio timing") }
+        let n = ticks*32000*num/den
+        if n == 0 || n > 134217728/8 { fail bad("audio exceeds 128 MiB or is empty") }
+        // Very short streams can end before the resampler emits its first sample.
+        if n < 256 { filter = "$filter,apad=whole_dur=0.01" }
+        trim = ",atrim=end_sample=$n"
+    }
+    filter = "$filter,aresample=32000:filter_size=128:kaiser_beta=12$trim"
+    let data = decode(["-nostdin","-v","error","-protocol_whitelist","file","-i",file.clone(),"-map","0:a:0","-af",filter,"-f","f32le","-"],134217728)?
+    .Some(planar(data)?)
+}
+
+pub fn audio(path: str) -> Vec<f32> needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    soundtrack(local_file(path)?)? ?? fail bad("file has no audio track")
+}
+
+fn snap_frames(n: u64) -> u64 fails { Error } {
+    if n < 5 { fail bad("a reference clip needs at least five frames") }
+    n - (n-5)%17
+}
+
+pub fn clip(path: str, limit: u64) -> ReferenceClip needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let count = snap_frames(std.num.min(limit,2147483647))?
+    let file = local_file(path)?
+    let fps = frame_rate(probe(file,"v:0","avg_frame_rate")?)?
+    let frames = video_frames(file, count)?
+    let keep = snap_frames(frames.len())?
+    while frames.len() > keep { let _ = frames.pop() ?? fail bad("missing frame") }
+    ReferenceClip { frames, fps, sound: soundtrack(file)? }
+}

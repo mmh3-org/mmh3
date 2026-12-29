@@ -1,0 +1,162 @@
+namespace h3rdma
+
+test "sorted paths, wire addresses, registered transfers and cleanup" {
+    provide { Native } {
+        let names = devices()?
+        assert names.len() == 2 && names[0][0] == 97 && names[1][0] == 98
+        let single = open(names[1], DEFAULT_GLOBAL_ID)?
+        assert paths(single) == 1
+        close(move single)
+        let d = open([], DEFAULT_GLOBAL_ID)?
+        defer close(move d)
+        assert paths(d) == 2
+        let partial = try {
+            let bad = register(d, 7)?
+            unregister(move bad)
+            false
+        } catch { Error.NativeStatus(_) => true, e => fail e }
+        assert partial
+        let l = link(d)?
+        defer unlink(move l)
+        let peers = addresses(l)?
+        assert peers[0][0] == 40 && peers[0][1] == 2 && peers[1][0] == 41
+        assert peers[0][4] == 17 && peers[0][6] == 238
+        assert peers[0][8] == 52 && peers[0][9] == 18 && peers[0][25] == 229
+        let mismatch = try { connect(mut l, [])?; false }
+            catch { Error.InvalidPaths => true, e => fail e }
+        assert mismatch
+        connect(mut l, peers)?
+        let local = register(d, 9005)?
+        defer unregister(move local)
+        let peer = register(d, 9000)?
+        defer unregister(move peer)
+        let keys = remote_keys(peer)
+        let base = address(peer)
+        assert keys.len() == 2 && keys[0] == 40 && keys[1] == 41
+        put(mut local, 4100, [7, 8])?
+        put(mut local, 9004, [9])?
+        write_out(mut l, local, 5, base, keys, 9000, 100)?
+        let pair: [u8; 2] = [0; 2]
+        get(peer, 4095, mut pair)?
+        assert pair[0] == 7 && pair[1] == 8
+        put(mut local, 9004, [0])?
+        read_into(mut l, mut local, 5, base, keys, 9000, 100)?
+        get(local, 9003, mut pair)?
+        assert pair[1] == 9
+        let large = try { get(local, 0xffffffffffffffff, mut pair)?; false }
+            catch { Error.InvalidRange => true, e => fail e }
+        assert large
+        let timeout = try { write_out(mut l, local, 5, base, keys, 9000, 1)?; false }
+            catch { Error.NativeStatus(code) => code == -42, e => fail e }
+        assert timeout
+        let closed = try { addresses(l)?; false }
+            catch { Error.NativeStatus(_) => true, e => fail e }
+        assert closed
+    }
+}
+
+test "invalid names, ranges and mismatched registrations" {
+    provide { Native } {
+        let invalid = try {
+            let d = open([97, 0], 3)?
+            close(move d)
+            false
+        } catch { Error.InvalidName => true, e => fail e }
+        assert invalid
+        let d = open([], 3)?
+        defer close(move d)
+        let l = link(d)?
+        defer unlink(move l)
+        let peers = addresses(l)?
+        connect(mut l, peers)?
+        let other = open([97], 3)?
+        defer close(move other)
+        let r = register(other, 8)?
+        defer unregister(move r)
+        let wrong = try { read_from(mut l, mut r, 1, [1], 1, 100)?; false }
+            catch { Error.NativeStatus(_) => true, e => fail e }
+        assert wrong
+        let overflow = try { read_from(mut l, mut r, 0xffffffffffffffff, [1], 2, 100)?; false }
+            catch { Error.InvalidRange => true, e => fail e }
+        assert overflow
+        let empty = try { read_from(mut l, mut r, 1, [], 1, 100)?; false }
+            catch { Error.InvalidPaths => true, e => fail e }
+        assert empty
+    }
+}
+
+test "a link retains its device" {
+    provide { Native } {
+        let d = open([], 3)?
+        let l = try { link(d)? } catch { e => { close(move d); fail e } }
+        defer unlink(move l)
+        close(move d)
+        assert addresses(l)?.len() == 2
+    }
+}
+
+test "the native boundary rejects oversized names and out of range paths and spans" {
+    provide { Native } {
+        let handle: Option<std.ffi.MutPtr<u8>> = .None
+        let oversized: [u8; 64] = [97; 64]
+        assert Native.open(oversized,64,DEFAULT_GLOBAL_ID,mut handle) < 0
+        assert handle is .None
+        let d = open([],DEFAULT_GLOBAL_ID)?
+        defer close(move d)
+        let l = link(d)?
+        defer unlink(move l)
+        let wire: [u8; 26] = [0; 26]
+        assert Native.address(l.ptr,2,mut wire) != 0
+        assert Native.connect(l.ptr,std.u64.MAX,wire) != 0
+        let all = addresses(l)?
+        connect(mut l,all)?
+        let r = register(d,9000)?
+        defer unregister(move r)
+        let keys = remote_keys(r)
+        assert Native.put(r.ptr,9000,[1],1) != 0
+        assert Native.get(r.ptr,std.u64.MAX,mut wire,1) != 0
+        for count in [0i32,3i32] {
+            assert Native.transfer(l.ptr,r.ptr,0,address(r),keys,count,9000,4096,100,1) != 0
+        }
+        assert Native.transfer(l.ptr,r.ptr,1,address(r),keys,2,9000,4096,100,1) != 0
+        assert Native.transfer(l.ptr,r.ptr,0,address(r),keys,2,9000,std.u64.MAX,100,1) != 0
+    }
+}
+
+test "remote registrations, short tails and invalid transfers" {
+    provide { Native } {
+        let d = open([], 3)?
+        defer close(move d)
+        let other = open([], 3)?
+        defer close(move other)
+        let local = register(d, 9000)?
+        defer unregister(move local)
+        let peer = register(other, 9003)?
+        defer unregister(move peer)
+        let base = address(peer) + 3
+        let keys = remote_keys(peer)
+        let l = link(d)?
+        defer unlink(move l)
+        let peers = addresses(l)?
+        connect(mut l, peers)?
+        put(mut local, 2, [11, 12])?
+        write_out(mut l, local, 2, base, keys, 2, 25)?
+        let pair: [u8; 2] = [0; 2]
+        get(peer, 3, mut pair)?
+        assert pair[0] == 11 && pair[1] == 12
+        read_into(mut l, mut local, 8, base, [40], 2, 200)?
+        get(local, 8, mut pair)?
+        assert pair[0] == 11 && pair[1] == 12
+        let bad_key = try { write_out(mut l, local, 0, base, [40, 40], 9000, 25)?; false }
+            catch { Error.NativeStatus(code) => code == -2, e => fail e }
+        assert bad_key
+        get(peer, 3, mut pair)?
+        assert pair[0] == 11 && pair[1] == 12
+        let next = link(d)?
+        defer unlink(move next)
+        connect(mut next, peers)?
+        let overrun = try { read_from(mut next, mut local, base + 1, keys, 9000, 25)?; false }
+            catch { Error.NativeStatus(code) => code == -2, e => fail e }
+        assert overrun
+    }
+}

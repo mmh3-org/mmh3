@@ -572,6 +572,13 @@ int launch_attention(const Mmh3QuantizedWorkspace &workspace, __nv_bfloat16 *out
 
 } // namespace
 
+// An architecture check alone misses a worker built without an image for the selected card.
+extern "C" int mmh3_attention_supports_int8_fp8() {
+    cudaFuncAttributes attributes{};
+    return cudaFuncGetAttributes(&attributes, attention_kernel<Pattern::DENSE>) == cudaSuccess &&
+           attributes.binaryVersion >= 89;
+}
+
 extern "C" int mmh3_attention_quantized(const void *query, const void *key, const void *value,
                                         void *output, int tokens, int heads,
                                         const Mmh3AttentionLayout *layout, float scale,

@@ -1,0 +1,282 @@
+namespace h3server
+
+linear struct Weights { serial: u64 }
+linear struct Cache { model: Option<Weights>, loads: u64 }
+
+fn drop_model(move held: Option<Weights>) {
+    if move held is .Some(m) { let Weights { .. } = move m }
+}
+
+fn Cache.empty() -> Cache { Cache { model: .None, loads: 0 } }
+
+fn Cache.close(move cache: Cache) {
+    let Cache { model, .. } = move cache
+    drop_model(move model)
+}
+
+fn Cache.unload(mut cache: Cache) {
+    drop_model(std.mem.replace(mut cache.model, .None))
+}
+
+fn Cache.load(mut cache: Cache) -> u64 {
+    if cache.model is .Some(m) { return m.serial }
+    cache.loads += 1
+    drop_model(std.mem.replace(mut cache.model, .Some(Weights { serial: cache.loads })))
+    cache.loads
+}
+
+fn Cache.render(mut cache: Cache, args: [str]) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let serial = cache.load()
+    let prompt = ""
+    let out = ""
+    let i = 1u64
+    while i + 1 < args.len() {
+        if args[i] == "--prompt" { prompt = args[i+1].clone() }
+        if args[i] == "--out" { out = args[i+1].clone() }
+        i += 2
+    }
+    if prompt == "refuse" { fail bad("the \"scene\" was refused") }
+    if prompt == "empty" { return prompt }
+    let prefix = if prompt == "last" { std.text.repeat("frame",27000) } else { "" }
+    std.sys.Fs.write(out, std.bytes.of_str("$prefix$prompt from model $serial"))?
+    prompt
+}
+
+fn release(move state: std.sync.Shared<std.sync.Mutex<Cache>>) {
+    std.sync.Shared.release_mutex_with(move state, { move c => Cache.close(move c) })
+}
+
+layer Resident(events: std.sync.Channel<str>, gate: std.sync.Channel<bool>): Generate needs { Status, std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<Cache>> = std.sync.Shared.new_mutex<Cache>(Cache.empty())
+    defer release(move state)
+    fn render(args: [str]) -> Option<str> {
+        Status.memory(.Some(Memory { free: 80, total: 100 }))
+        Status.progress(.Some(Progress { step: 1, steps: 2 }))
+        let _ = events.try_send("render")
+        let _ = try gate.recv()
+        Status.progress(.Some(Progress { step: 2, steps: 2 }))
+        let problem: Option<str> = std.sync.Shared.with_mutex(state, { mut c =>
+            try { let _ = c.render(args)?; Option<str>.None } catch {
+                Error { message, .. } => .Some(message),
+                std.sys.IoError { .. } => .Some("could not write the output")
+            }
+        })
+        Status.models(.Some([.Dit, .TextEncoder, .Dit]))
+        Status.memory(.Some(Memory { free: 30, total: 100 }))
+        problem
+    }
+    fn unload() {
+        std.sync.Shared.with_mutex(state, { mut c => c.unload() })
+        Status.models(.Some([]))
+        Status.memory(.Some(Memory { free: 100, total: 100 }))
+        let _ = events.try_send("unload")
+    }
+}
+
+fn call(port: u16, method: str, path: str, extra: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$method $path HTTP/1.1\r\nHost: localhost:$port\r\n${extra}Content-Length: ${body.len()}\r\n\r\n$body")?
+    let answer = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut answer, 65536)? != 0 {}
+    answer.to_str()?
+}
+
+fn ask(port: u16, method: str, path: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    call(port, method, path, "Authorization: Bearer secret\r\n", "")?
+}
+
+fn generate(port: u16, prompt: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Error } {
+    let form = "--x\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n$prompt\r\n--x--\r\n"
+    let answer = call(port, "POST", "/v1/images", "Authorization: Bearer secret\r\nContent-Type: multipart/form-data; boundary=x\r\n", form)?
+    if !answer.starts_with("HTTP/1.1 202 ") { fail bad("not accepted: $answer") }
+    let from = (answer.find("\"id\":\"") ?? fail bad("no id")) + 6
+    let to = answer.find_from("\"", from) ?? fail bad("no id")
+    let id = answer[from..to].clone()
+    if !answer.contains("\r\nLocation: /v1/generations/$id\r\n") { fail bad("no location: $answer") }
+    id
+}
+
+fn expect(events: std.sync.Channel<str>, want: str) fails { Error } {
+    match events.recv_timeout(20000000000) {
+        .Ok(got) => if got != want { fail bad("expected $want, got $got") },
+        .Err(_) => fail bad("no $want")
+    }
+}
+
+fn settle(port: u16, id: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    ask(port, "GET", "/v1/generations/$id/events")?
+}
+
+fn exercise(port: u16, events: std.sync.Channel<str>, gate: std.sync.Channel<bool>) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Error } {
+    assert call(port, "GET", "/v1/status", "", "")?.starts_with("HTTP/1.1 401 ")
+    assert call(port, "GET", "/v1/status", "Authorization: Bearer wrong\r\n", "")?.starts_with("HTTP/1.1 401 ")
+    assert call(port, "GET", "/v1/status", "Authorization: Bearer secret\r\nOrigin: http://localhost\r\n", "")?.starts_with("HTTP/1.1 403 ")
+    assert ask(port, "GET", "/v1/status")?.ends_with("\r\n\r\n{\"generating\":null,\"generations\":0,\"memory\":null,\"models\":[],\"queued\":0}")
+
+    let first = generate(port, "first")?
+    expect(events, "render")?
+    let running = ask(port, "GET", "/v1/generations/$first")?
+    assert running.contains("{\"error\":null,\"id\":\"$first\",\"queued\":")
+    assert running.ends_with("\"seconds\":null,\"state\":\"running\",\"step\":1,\"steps\":2}")
+    let dropped = generate(port, "dropped")?
+    let all = ask(port, "GET", "/v1/generations")?
+    assert all.contains("\r\n\r\n{\"generations\":[{\"error\":null,\"id\":\"$dropped\",") && all.ends_with("}]}")
+    assert all.contains("\"state\":\"queued\",\"step\":null,\"steps\":null}")
+    assert all.contains("\"state\":\"running\",\"step\":1,\"steps\":2}")
+    assert ask(port, "GET", "/v1/status")?.ends_with("{\"generating\":\"$first\",\"generations\":2,\"memory\":{\"free\":80,\"total\":100},\"models\":null,\"queued\":1}")
+    let refused = generate(port, "refuse")?
+    let empty = generate(port, "empty")?
+    let last = generate(port, "last")?
+    assert ask(port, "DELETE", "/v1/generations/$first")?.starts_with("HTTP/1.1 409 ")
+    assert ask(port, "GET", "/v1/generations/$first/image")?.starts_with("HTTP/1.1 409 ")
+    assert ask(port, "DELETE", "/v1/generations/$dropped")?.starts_with("HTTP/1.1 204 ")
+    let _ = gate.try_send(true)
+    for _ in 0..3 {
+        expect(events, "render")?
+        let _ = gate.try_send(true)
+    }
+    assert settle(port, last)?.contains("\"state\":\"done\",\"step\":null,\"steps\":null}")
+    assert ask(port, "GET", "/v1/generations/$dropped")?.starts_with("HTTP/1.1 404 ")
+    assert settle(port, refused)?.contains("\"error\":\"the \\\"scene\\\" was refused\"")
+    assert settle(port, empty)?.contains("\"error\":\"missing output\"")
+    let head = ask(port,"HEAD","/v1/generations/$first/image")?
+    assert head.contains("\r\nContent-Length: 18\r\n") && head.ends_with("\r\n\r\n")
+    assert ask(port, "GET", "/v1/generations/$first/image")?.ends_with("\r\n\r\nfirst from model 1")
+    let media = ask(port, "GET", "/v1/generations/$last/image")?
+    let frames = std.text.repeat("frame",27000)
+    assert media.contains("\r\nContent-Length: 135017\r\n")
+    assert media.ends_with("\r\n\r\n${frames}last from model 1")
+    let video = ask(port, "GET", "/v1/generations/$first/video")?
+    assert video.starts_with("HTTP/1.1 404 ") && video.ends_with("{\"error\":\"that generation writes a picture\"}")
+    assert ask(port, "GET", "/v1/generations/$refused/image")?.ends_with("{\"error\":\"that generation failed\"}")
+    assert ask(port, "GET", "/v1/status")?.contains("\"memory\":{\"free\":30,\"total\":100},\"models\":[\"text_encoder\",\"dit\"],")
+
+    expect(events, "unload")?
+    assert ask(port, "GET", "/v1/status")?.contains("\"memory\":{\"free\":100,\"total\":100},\"models\":[],")
+    assert ask(port, "DELETE", "/v1/generations/$first")?.starts_with("HTTP/1.1 204 ")
+    assert ask(port, "GET", "/v1/generations/$first/image")?.starts_with("HTTP/1.1 404 ")
+    let again = generate(port, "again")?
+    expect(events, "render")?
+    let _ = gate.try_send(true)
+    assert settle(port, again)?.contains("\"state\":\"done\"")
+    assert ask(port, "GET", "/v1/generations/$again/image")?.ends_with("\r\n\r\nagain from model 2")
+}
+
+fn interrupt(port: u16, events: std.sync.Channel<str>) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Error } {
+    let _ = generate(port, "running")?
+    expect(events, "render")?
+    let id = generate(port, "waiting")?
+    let one = subscribe(port,id)?
+    defer std.sys.Net.close_quiet(move one)
+    let two = subscribe(port,id)?
+    defer std.sys.Net.close_quiet(move two)
+    assert ask(port,"GET","/v1/generations/$id/events")?.starts_with("HTTP/1.1 503 ")
+    assert ask(port,"GET","/v1/status")?.starts_with("HTTP/1.1 200 ")
+    assert ask(port,"HEAD","/v1/generations/$id/events")?.starts_with("HTTP/1.1 200 ")
+}
+
+fn subscribe(port: u16, id: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Error } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /v1/generations/$id/events HTTP/1.1\r\nHost: localhost:$port\r\nAuthorization: Bearer secret\r\n\r\n")?
+    let answer = std.bytes.Bytes.new()
+    while !answer.to_str()?.contains("\"state\":\"queued\"") {
+        if std.sys.Net.recv_upto(fd, mut answer, 65536)? == 0 { fail bad("the stream closed") }
+    }
+    move fd
+}
+
+fn routes(port: u16) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let denied = call(port, "GET", "/v1/status", "", "")?
+    assert denied.starts_with("HTTP/1.1 401 ") && denied.contains("\r\nWWW-Authenticate: Bearer\r\n")
+    for path in ["/", "/v1", "/v1/generations/", "/v1/generations/x/other", "/v1/generations/x/image/y", "/v1/status/"] {
+        let answer = ask(port, "GET", path)?
+        assert answer.starts_with("HTTP/1.1 404 ") && answer.ends_with("\r\n\r\n")
+    }
+    for (method, path, allow) in [
+        ("DELETE", "/v1/generations", "POST,GET,HEAD"), ("GET", "/v1/images", "POST"), ("POST", "/v1/status", "GET,HEAD"),
+        ("PUT", "/v1/generations/x", "GET,HEAD,DELETE"), ("DELETE", "/v1/generations/x/events", "GET,HEAD")
+    ] {
+        let answer = ask(port, method, path)?
+        assert answer.starts_with("HTTP/1.1 405 ") && answer.contains("\r\nAllow: $allow\r\n")
+    }
+    for path in ["/v1/generations/x", "/v1/generations/x/events", "/v1/generations/x/video", "/v1/generations/x/image"] {
+        let answer = ask(port, "GET", path)?
+        assert answer.starts_with("HTTP/1.1 404 ") && answer.ends_with("{\"error\":\"no such generation\"}")
+    }
+    assert ask(port, "GET", "/v1/generations?limit=1")?.ends_with("\r\n\r\n{\"generations\":[]}")
+    let head = ask(port, "HEAD", "/v1/generations")?
+    assert head.starts_with("HTTP/1.1 200 ") && head.contains("\r\nContent-Length: 18\r\n") && head.ends_with("\r\n\r\n")
+    let missing = ask(port, "HEAD", "/v1/generations/x")?
+    assert missing.starts_with("HTTP/1.1 404 ") && missing.ends_with("\r\n\r\n")
+}
+
+fn client(port: u16, events: std.sync.Channel<str>, gate: std.sync.Channel<bool>, interrupted: bool) needs { std.sys.Net } fails { Error } {
+    try {
+        routes(port)?
+        if interrupted { interrupt(port, events)? } else { exercise(port, events, gate)? }
+    } catch {
+        std.sys.IoError { .. } => fail bad("client I/O failed"),
+        std.Malformed { .. } => fail bad("the response is not text"),
+        _ => ?
+    }
+}
+
+fn hosted(jobs: str, events: std.sync.Channel<str>, gate: std.sync.Channel<bool>, interrupted: bool)
+    needs { Status, std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let c = config(["--jobs", jobs.clone()])?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    c.address = std.sys.SocketAddr.localhost(port)
+    c.auth = "secret"
+    c.idle = 1
+    provide { Resident(events, gate) } {
+        scope {
+            let token = std.tasks.scope_token()
+            let done = fork {
+                defer token.cancel()
+                client(port, events, gate, interrupted)?
+            }
+            let served = try serve(c, move listener, true)
+            assert served.is_err()
+            std.tasks.Task.join(move done)?
+        }
+    }
+}
+
+test "jobs share one resident model over HTTP" {
+    provide { Status.Live, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("h3server")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let events = std.sync.Channel.new<str>(0)
+        defer std.sync.Channel.release(move events)
+        let gate = std.sync.Channel.new<bool>(0)
+        defer std.sync.Channel.release(move gate)
+        hosted(dir.path(), events, gate, false)?
+        expect(events, "unload")?
+        assert events.try_recv().is_err()
+    }
+}
+
+test "cancelling the scope ends streams, skips queued jobs and unloads" {
+    provide { Status.Live, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("h3server")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let events = std.sync.Channel.new<str>(0)
+        defer std.sync.Channel.release(move events)
+        let gate = std.sync.Channel.new<bool>(0)
+        defer std.sync.Channel.release(move gate)
+        hosted(dir.path(), events, gate, true)?
+        expect(events, "unload")?
+        assert events.try_recv().is_err()
+    }
+}
+
+test "the executable layer reports a failed process" {
+    provide { std.sys.Host } {
+        provide { Spawn("/usr/bin/false") } { assert Generate.render(["image"]) == .Some("generator failed") }
+        provide { Spawn("/usr/bin/true") } { assert Generate.render(["image"]).is_none() }
+        provide { Spawn("/nonexistent/generator") } { assert Generate.render([]) == .Some("could not run generator") }
+    }
+}

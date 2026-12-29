@@ -1,0 +1,194 @@
+namespace h3linear
+
+@derive(Copy, Eq, Show)
+pub enum Precision { Int8, Fp16, MpsFp16, Fp32 }
+
+pub struct Packed {
+    priv original: Option<h3graph.Buffer>
+    priv values: h3graph.Buffer
+    priv scales: h3graph.Buffer
+    priv precision: Precision
+}
+
+@derive(Copy, Eq)
+enum Packing { Plain, Rotate, GatedRotate }
+
+fn pack_rows(mut g: h3graph.Graph, x: h3graph.Buffer, precision: Precision, packing: Packing) -> Packed fails { h3graph.Problem } {
+    let rotated = packing != .Plain
+    let gated = packing == .GatedRotate
+    let cols = if gated { x.cols / 2 } else { x.cols }
+    if (gated && x.cols % 2 != 0) || x.bytes != x.len() * 4 || precision == .Fp32 || (rotated && cols % 256 != 0) {
+        fail h3graph.Problem { message: "invalid input for packed projection" }
+    }
+    let int8 = precision == .Int8
+    let bytes = if int8 { x.rows * cols } else { x.rows * cols * 2 }
+    let values = g.bind(x.rows, cols, bytes, .Empty)?
+    let scales = g.empty(x.rows, 1)?
+    let kernel = if rotated { "rotate_pack_linear_input" } else { "pack_linear_input" }
+    g.run(kernel, [x, values, scales], [cols.to_u32(), if int8 { 1 } else { 0 }, if gated { 1 } else { 0 }], x.rows, true)?
+    Packed { original: .Some(x), values, scales, precision }
+}
+
+pub fn pack(mut g: h3graph.Graph, x: h3graph.Buffer, precision: Precision) -> Packed fails { h3graph.Problem } {
+    pack_rows(mut g, x, precision, .Rotate)?
+}
+
+// A single group per row needs enough rows to fill the GPU. Above seven
+// blocks per SIMD group the kernel would repeat the rotation.
+fn direct_rotation(x: h3graph.Buffer) -> bool {
+    x.rows >= 64 && x.cols % 256 == 0 && x.cols <= 7 * 8 * 256
+}
+
+fn split_rotation(mut g: h3graph.Graph, x: h3graph.Buffer) -> Packed fails { h3graph.Problem } {
+    let rotated = rotate(mut g, x)?
+    pack_rows(mut g, rotated, .Int8, .Plain)?
+}
+
+fn pack_down(mut g: h3graph.Graph, key: str) -> Packed fails { h3graph.Problem } {
+    let x = g.weight(key)?
+    let code = g.value_code(key)?
+    if code > 2 || !direct_rotation(x) {
+        let rows = g.array(key)?
+        return split_rotation(mut g, rows)?
+    }
+    let width: u64 = if code == 0 { 4 } else { 2 }
+    if x.bytes != x.len() * width { fail h3graph.Problem { message: "incompatible storage for $key" } }
+    let values = g.bind(x.rows, x.cols, x.len(), .Empty)?
+    let scales = g.empty(x.rows, 1)?
+    g.run("rotate_pack_int8", [x, values, scales], [x.cols.to_u32(), code, 0], x.rows, true)?
+    Packed { original: .None, values, scales, precision: .Int8 }
+}
+
+struct Finish {
+    scales: Option<h3graph.Buffer> = .None
+    bias: Option<h3graph.Buffer> = .None
+    addend: Option<h3graph.Buffer> = .None
+    mid: Option<h3graph.Buffer> = .None
+    up: Option<h3graph.Buffer> = .None
+    gated: bool = false
+}
+
+fn tiles(n: u64, side: u64) -> u64 { (n + side - 1) / side }
+
+// The product kernels' optional operands. Absent ones bind the row scales, which are never read.
+priv struct Slots {
+    flags: u32, scales: h3graph.Buffer, bias: h3graph.Buffer, mid: h3graph.Buffer, up: h3graph.Buffer, rank: u32
+}
+
+priv fn slots(p: Packed, f: Finish) -> Slots {
+    let s = Slots { flags: 0, scales: p.scales, bias: p.scales, mid: p.scales, up: p.scales, rank: 0 }
+    if f.scales is .Some(b) {
+        s.scales = b
+        s.flags += 1
+    }
+    if f.bias is .Some(b) {
+        s.bias = b
+        s.flags += 2
+    }
+    if f.addend is .Some(_) { s.flags += 4 }
+    if f.mid is .Some(a) {
+        s.mid = a
+        s.flags += 8
+        s.rank = a.cols.to_u32()
+    }
+    if f.up is .Some(b) { s.up = b }
+    if f.gated { s.flags += 16 }
+    s
+}
+
+@derive(Copy, Eq)
+enum QkvLayout { Planar128, Interleaved64 }
+
+fn QkvLayout.dim(layout: QkvLayout) -> u64 {
+    match layout { .Planar128 => 128, .Interleaved64 => 64 }
+}
+
+fn qkv_product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish, layout: QkvLayout, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> (h3graph.Buffer, h3graph.Buffer, h3graph.Buffer) fails { h3graph.Problem } {
+    let Slots { flags, scales, bias, mid, up, rank } = slots(p, f)
+    let m = p.values.rows
+    let width = heads * layout.dim()
+    let columns = width / 128
+    let kernel = match layout {
+        .Planar128 => "mpp_int8_qkv_inside"
+        .Interleaved64 => "mpp_int8_qkv_per_head_64"
+    }
+    let pairs: u64 = 0
+    let rotation = q_norm
+    if angles is .Some(a) {
+        pairs = a.cols
+        rotation = a
+    }
+    let q = g.bind(m, width, m * width * 2, .Empty)?
+    let k = g.bind(m, width, m * width * 2, .Empty)?
+    let v = g.bind(m, width, m * width * 2, .Empty)?
+    g.run(kernel, [p.values, w, p.scales, scales, bias, mid, up, q_norm, k_norm, rotation, q, k, v],
+        [m.to_u32(), columns.to_u32(), p.values.cols.to_u32(), flags, rank, 4, pairs.to_u32(), epsilon.to_bits()],
+        tiles(m, 128) * 3 * columns, true)?
+    (q, k, v)
+}
+
+// Each signed weight contributes at most 128 * 127 to the integer accumulator.
+pub fn int8_fits(cols: u64) -> bool { cols <= 2147483647 / 16256 }
+
+// Keep the same product lanes and leave enough rows to avoid the short kernel.
+pub fn discardable(prefix: u64, rows: u64) -> u64 {
+    if rows < 64 { return 0 }
+    std.num.min(prefix,rows-64) / 128 * 128
+}
+
+fn product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish) -> h3graph.Buffer fails { h3graph.Problem } {
+    let x = p.values
+    let m = x.rows
+    let n = w.rows
+    let k = x.cols
+    let width = if f.gated { n / 2 } else { n }
+    if p.precision == .Int8 && !int8_fits(k) {
+        fail h3graph.Problem { message: "INT8 dot product exceeds signed accumulation range" }
+    }
+    if x.cols != w.cols || x.len() > 2147483647 || w.len() > 2147483647 || m * width > 2147483647 {
+        fail h3graph.Problem { message: "packed product exceeds signed matrix extents" }
+    }
+    let Slots { flags, scales, bias, mid, up, rank } = slots(p, f)
+    if p.precision == .MpsFp16 {
+        let out = slabs(mut g, x, w, 3, true)?
+        let extra = if f.addend is .Some(a) { a } else { out }
+        g.run("finish_linear", [out, p.scales, scales, bias, extra], [out.len().to_u32(), n.to_u32(), flags], out.len(), false)?
+        return out
+    }
+    let out = if f.addend is .Some(a) { a } else { g.empty(m, width)? }
+    let kernel = if w.bytes == w.len() { "mpp_fp16" } else { "mpp_fp16_weights" }
+    let band: u32 = 4
+    let tile_rows: u64 = 128
+    let tile_cols: u64 = 64
+    if p.precision == .Int8 {
+        let whole = n >= 32 && k % 256 == 0
+        let short = whole && m < 64
+        tile_cols = if short { 256 } else { 128 }
+        if short {
+            kernel = if f.gated { "mpp_int8_halves_short" } else { "mpp_int8_short" }
+        } else if whole && n <= 128 && !f.gated {
+            kernel = "mpp_int8_narrow"
+            tile_rows = 64
+            tile_cols = 32
+        } else if f.gated {
+            kernel = if whole { "mpp_int8_halves_inside" } else { "mpp_int8_halves" }
+        } else {
+            kernel = if whole { "mpp_int8_inside" } else { "mpp_int8" }
+        }
+    } else if m > 4096 {
+        band = if n >= 2 * k { 16 } else { 2 }
+    }
+    g.run(kernel, [x, w, out, p.scales, scales, bias, mid, up],
+        [m.to_u32(), n.to_u32(), k.to_u32(), flags, rank, band], tiles(m, tile_rows) * tiles(n, tile_cols), true)?
+    out
+}
+
+/// Projects plain rows with a signed byte matrix and no output scaling or bias.
+pub fn unscaled_int8(mut g: h3graph.Graph, x: h3graph.Buffer, w: h3graph.Buffer)
+    -> h3graph.Buffer fails { h3graph.Problem } {
+    if w.len() != w.bytes { fail h3graph.Problem { message: "expected INT8 weights" } }
+    let packed = pack_rows(mut g,x,.Int8,.Plain)?
+    product(mut g,packed,w,Finish {})?
+}

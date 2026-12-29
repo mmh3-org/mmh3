@@ -1,0 +1,227 @@
+namespace h3file
+
+pub struct Tensor {
+    pub name: str,
+    pub dtype: str,
+    pub shape: Vec<u64>,
+    pub offset: u64,
+    pub length: u64,
+}
+
+pub struct Index {
+    pub data_offset: u64,
+    pub tensors: Vec<Tensor>,
+    pub metadata: Vec<(str, str)>,
+    priv positions: Map<str, u64>,
+}
+
+pub fn Index.lookup(index: Index, name: str) -> Option<Tensor> {
+    let .Some(i) = index.positions.get_cloned_str(name) else { return .None }
+    .Some(index.tensors[i].clone())
+}
+
+priv fn width(dtype: str) -> u64 {
+    match dtype {
+        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E4M3FN" | "F8_E5M2" => 1,
+        "U16" | "I16" | "F16" | "BF16" => 2,
+        "U32" | "I32" | "F32" => 4,
+        "U64" | "I64" | "F64" => 8,
+        _ => 0,
+    }
+}
+
+priv fn byte_count(shape: Vec<u64>, unit: u64, at: u64) -> u64 fails { std.Malformed } {
+    let count = unit
+    for d in shape {
+        if d != 0 && count > std.u64.MAX / d { fail std.Malformed { at } }
+        count *= d
+    }
+    count
+}
+
+priv fn sizes(mut p: std.json.Pull) -> Vec<u64> fails { std.Malformed, std.json.Bad } {
+    let result = Vec.new<u64>()
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let n = p.read_f64()?
+        if n < 0.0 || n > 9007199254740992.0 || n.to_u64().to_f64() != n {
+            fail std.Malformed { at: p.offset() }
+        }
+        result.push(n.to_u64())
+    }
+    result
+}
+
+priv fn tensor(mut p: std.json.Pull, move name: str, base: u64, available: u64) -> Tensor fails { std.Malformed, std.json.Bad } {
+    let at = p.offset()
+    let dtype: Option<str> = .None
+    let shape: Option<Vec<u64>> = .None
+    let offsets: Option<Vec<u64>> = .None
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if dtype is .None && std.json.key_eq(key, "dtype") {
+            dtype = .Some(p.read_str()?)
+        } else if shape is .None && std.json.key_eq(key, "shape") {
+            shape = .Some(sizes(mut p)?)
+        } else if offsets is .None && std.json.key_eq(key, "data_offsets") {
+            offsets = .Some(sizes(mut p)?)
+        } else {
+            p.skip_value()?
+        }
+    }
+    let .Some(kind) = dtype else { fail std.Malformed { at } }
+    let .Some(dims) = shape else { fail std.Malformed { at } }
+    let .Some(range) = offsets else { fail std.Malformed { at } }
+    let unit = width(kind)
+    if unit == 0 || range.len() != 2 || range[0] > range[1] || range[1] > available {
+        fail std.Malformed { at }
+    }
+    let length = byte_count(dims, unit, at)?
+    if length != range[1] - range[0] { fail std.Malformed { at } }
+    Tensor { name, dtype: kind, shape: dims, offset: base + range[0], length }
+}
+
+priv fn header(json: str, base: u64, available: u64) -> Index fails { std.Malformed, std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(json, .Reject)
+    let tensors = Vec.new<Tensor>()
+    let metadata = Vec.new<(str, str)>()
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let name = std.json.key_str(raw)?
+        if name == "__metadata__" {
+            metadata.clear()
+            p.enter_object()?
+            while p.next_field_key()? is .Some(k) {
+                let key = std.json.key_str(k)?
+                metadata.push((key, p.read_str()?))
+            }
+        } else {
+            tensors.push(tensor(mut p, move name, base, available)?)
+        }
+    }
+    if !p.at_end() { fail std.Malformed { at: p.offset() } }
+    tensors.sort_by(|a, b| std.Ord.cmp(a.offset, b.offset))
+    let positions = Map.with_capacity<str, u64>(tensors.len())
+    for i in 0..tensors.len() { positions.insert(tensors[i].name.clone(), i) }
+    Index { data_offset: base, tensors, metadata, positions }
+}
+
+pub fn parse(json: str, base: u64, size: u64) -> Index fails { std.Malformed } {
+    if size < base { fail std.Malformed { at: 0 } }
+    try { header(json, base, size - base)? } catch {
+        std.json.Bad { at, .. } => fail std.Malformed { at },
+        _ => ?,
+    }
+}
+
+pub fn read_header(fd: std.os.Fd) -> Index needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let size = std.sys.Fs.size(fd)?
+    let buf = std.bytes.Bytes.new()
+    if size < 8 || std.sys.Fs.read_at(fd, 0, 8, mut buf)? != 8 { fail std.Malformed { at: 0 } }
+    let n = std.bytes.load_u64_le(buf.view_of(), 0)
+    if n > size - 8 || n > 100000000 { fail std.Malformed { at: 0 } }
+    buf.clear()
+    if std.sys.Fs.read_at(fd, 8, n, mut buf)? != n { fail std.Malformed { at: 8 } }
+    parse(buf.to_str()?, 8 + n, size)?
+}
+
+pub fn open(path: str) -> Index needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let index = {
+        errdefer { std.sys.Fs.close(move fd)?? () }
+        read_header(fd)?
+    }
+    std.sys.Fs.close(move fd)?
+    index
+}
+
+pub struct F32Tensor {
+    pub name: str,
+    pub shape: Vec<u64>,
+    pub values: Vec<f32>,
+}
+
+priv fn encode(tensors: Vec<F32Tensor>, metadata: Vec<(str, str)>) -> std.bytes.Bytes fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(0)
+    out.push_str(r#"{"__metadata__":{"#)
+    for i in 0..metadata.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, metadata[i].0)
+        out.push_byte(':')
+        std.json.push_str(mut out, metadata[i].1)
+    }
+    out.push_byte('}')
+    let offset: u64 = 0
+    for t in tensors {
+        let count = byte_count(t.shape, 4, offset)?
+        if t.name == "__metadata__" || count / 4 != t.values.len() || count > std.u64.MAX - offset {
+            fail std.Malformed { at: offset }
+        }
+        out.push_byte(',')
+        std.json.push_str(mut out, t.name)
+        out.push_str(r#":{"dtype":"F32","shape":["#)
+        for i in 0..t.shape.len() {
+            if i > 0 { out.push_byte(',') }
+            if t.shape[i] > 9007199254740992 { fail std.Malformed { at: offset } }
+            out.push_u64(t.shape[i])
+        }
+        out.push_str(r#"],"data_offsets":["#)
+        out.push_u64(offset)
+        out.push_byte(',')
+        offset += count
+        out.push_u64(offset)
+        out.push_str("]}")
+    }
+    out.push_byte('}')
+    while out.len() % 8 != 0 { out.push_byte(' ') }
+    if out.len() - 8 > 100000000 { fail std.Malformed { at: 0 } }
+    out.put_u64_le(0, out.len() - 8)
+    out
+}
+
+pub fn write_f32(path: str, tensors: Vec<F32Tensor>, metadata: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let buf = encode(tensors, metadata)?
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    {
+        errdefer { std.sys.Fs.close(move fd)?? () }
+        for t in tensors {
+            for value in t.values {
+                if buf.len() >= 65536 {
+                    std.sys.Fs.write_all(fd, buf.view_of())?
+                    buf.clear()
+                }
+                buf.push_u32_le(value.to_bits())
+            }
+        }
+        std.sys.Fs.write_all(fd, buf.view_of())?
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn convrot(json: str) -> bool fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(json, .Reject)
+    let format = false
+    let enabled = false
+    let group = false
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if !format && std.json.key_eq(key, "format") {
+            if p.read_str()? != "int8_tensorwise" { return false }
+            format = true
+        } else if !enabled && std.json.key_eq(key, "convrot") {
+            if !p.read_bool()? { return false }
+            enabled = true
+        } else if !group && std.json.key_eq(key, "convrot_groupsize") {
+            if p.read_f64()? != 256.0 { return false }
+            group = true
+        } else {
+            p.skip_value()?
+        }
+    }
+    format && enabled && group && p.at_end()
+}
+
+pub fn check_int8_convrot(json: str) fails { std.Malformed } {
+    if !(convrot(json)?? false) { fail std.Malformed { at: 0 } }
+}

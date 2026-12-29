@@ -59,6 +59,9 @@ __device__ __forceinline__ void mma_s8(int32_t (&accumulator)[4], const uint32_t
 template <int BLOCK_M, int BLOCK_N, int WARPS_M> struct Int8GemmConfig {
     static constexpr int block_m = BLOCK_M;
     static constexpr int block_n = BLOCK_N;
+    static constexpr bool covers(int n, int k) {
+        return n > 0 && n % block_n == 0 && k > 0 && k % BLOCK_K == 0;
+    }
     static constexpr int warps_n = WARPS / WARPS_M;
     static constexpr int warp_m = BLOCK_M / WARPS_M;
     static constexpr int warp_n = BLOCK_N / warps_n;
@@ -637,7 +640,7 @@ int launch(int group_m, const int8_t *activations, const int8_t *weights,
            ColumnMaxima maxima, cudaStream_t stream) {
     const bool adapted = has_adapter(adapter);
     const int adapter_blocks = adapted ? adapter.rank * 2 / BLOCK_K : 0;
-    if (n % Config::block_n != 0 || k % BLOCK_K != 0 || m <= 0 || group_m <= 0 ||
+    if (!Config::covers(n, k) || m <= 0 || group_m <= 0 ||
         (adapted && (adapter.rank <= 0 || adapter.rank * 2 % BLOCK_K != 0 ||
                      adapter.down_stride < adapter.rank || adapter.down_stride % 8 != 0))) {
         return static_cast<int>(cudaErrorInvalidValue);
@@ -871,6 +874,10 @@ struct Mmh3Int8Tiling {
 };
 
 extern "C" int mmh3_int8_gemm_config_count() { return 2; }
+
+extern "C" bool mmh3_int8_gemm_config_covers(int config, int n, int k) {
+    return (config == 0 && TallTile::covers(n, k)) || (config == 1 && WideTile::covers(n, k));
+}
 
 // Writes up to `capacity` of the band heights a new shape tries to `heights` and returns how many
 // there are.

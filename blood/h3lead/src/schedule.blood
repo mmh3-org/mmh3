@@ -1,0 +1,82 @@
+namespace h3lead
+
+@derive(Copy, Eq)
+pub enum AttentionPrecision { Fp32, Fp16, Int8Fp16, Bf16, Int8Fp8 }
+
+pub fn denoiser_precision(o: h3cli.Options) -> AttentionPrecision fails { h3graph.Problem } {
+    match o.attention_precision {
+        "" | "fp16" => .Fp16
+        "fp32" => .Fp32
+        "int8-fp16" => .Int8Fp16
+        "bf16" => .Bf16
+        "int8-fp8" => .Int8Fp8
+        _ => fail h3graph.Problem { message: "unsupported denoiser attention precision" }
+    }
+}
+
+@derive(Copy)
+pub struct Step {
+    sigma: f32, next: f32, video_shift: f32 = 1.0, audio_shift: f32 = 1.0
+    dwd: bool = false, sparse: Option<h3layout.SparseMethod> = .None
+    precision: AttentionPrecision = .Fp16, windows: u64 = 1
+    rank: Option<h3wire.ShardSpan> = .None
+    quantised_rank_adapter: bool = false
+    fused_qkv: bool = false
+}
+
+pub fn schedule(o: h3cli.Options, model: Model) -> h3sampler.Schedule fails { h3graph.Problem } {
+    if o.command == "image" {
+        if model.audio_cols > 0 || model.sigmas.is_empty() { fail h3graph.Problem { message: "an image checkpoint with output heads is required" } }
+        let grid = if o.steps == 0 {
+            h3sampler.step_schedule(model.sigmas)
+        } else {
+            let u = h3sampler.Schedule.uniform(o.steps, o.shift, 1.0)
+            h3sampler.step_schedule(u.video[0..o.steps])
+        }
+        if o.renoise_sigma != 0.0 {
+            grid = h3sampler.renoised_schedule(grid, o.draft_steps, o.renoise_sigma) ?? fail h3graph.Problem { message: "invalid image renoise schedule" }
+        }
+        return h3sampler.Schedule { video: move grid, audio: [] }
+    }
+    if model.audio_cols == 0 { fail h3graph.Problem { message: "a video checkpoint with audio is required" } }
+    match o.schedule {
+        "uniform" => h3sampler.Schedule.uniform(o.steps, o.shift_video, o.shift_audio)
+        "taomate" => h3sampler.Schedule.taomate(o.shift_video, o.shift_audio)
+        "pih3" => h3sampler.Schedule.pi_h3(o.steps, o.shift_video, o.shift_audio) ?? fail h3graph.Problem { message: "invalid pi-H3 step count" }
+        _ => fail h3graph.Problem { message: "unknown sampling schedule" }
+    }
+}
+
+pub fn setting(o: h3cli.Options, grid: h3sampler.Schedule, i: u64, tokens: u64, gated: bool) -> Step fails { h3graph.Problem } {
+    let cfg = Step { sigma: grid.video[i], next: grid.video[i+1], precision: denoiser_precision(o)? }
+    if o.command == "generate" {
+        cfg.video_shift = o.shift_video
+        cfg.audio_shift = o.shift_audio
+        cfg.dwd = !o.dwd.is_empty() && i + 1 == grid.steps()
+    }
+    if i.to_f32() >= o.sparse_start * grid.steps().to_f32() {
+        let method = h3cli.attention_method(o, gated)
+        match method {
+            "sol" => { if tokens >= 12288 || i < o.draft_steps { cfg.sparse = .Some(.Sol { tau: o.sparse_tau }) } }
+            "vsa" => { cfg.sparse = .Some(.Vsa { sparsity: o.vsa_sparsity }) }
+            "veda" => { cfg.sparse = .Some(.Veda { sparsity: o.veda_sparsity, reference_sparsity: o.veda_reference_sparsity }) }
+            "dense" => ()
+            _ => fail h3graph.Problem { message: "unsupported attention $method" }
+        }
+    }
+    cfg
+}
+
+pub fn dimensions(o: h3cli.Options) -> h3layout.GenerationShape fails { std.Malformed, h3graph.Problem } {
+    let shape = if o.command == "image" {
+        h3layout.GenerationShape.image(o.canvas_width, o.canvas_height)?
+    } else {
+        h3layout.GenerationShape.new(o.width, o.height, o.frames)?
+    }
+    if shape.height > 4294967295 / 3 / shape.width / shape.frames { fail h3graph.Problem { message: "canvas exceeds device index range" } }
+    shape
+}
+
+pub fn phase(shape: h3layout.GenerationShape, draft: bool) -> h3layout.GenerationShape {
+    if draft { h3layout.GenerationShape { height: shape.height / 2, width: shape.width / 2, ..shape } } else { shape }
+}

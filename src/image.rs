@@ -44,6 +44,8 @@ in the order of the options, up to 16. The size of the result is still --width a
 --attention-precision takes bf16 or int8-fp8 on CUDA and fp32, fp16 or int8-fp16 on Metal, and --linear-precision
 int8 or nvfp4 on CUDA and fp32, fp16, int8 or mps-fp16 on Metal.
 --attention sol runs Sol-Attn, a training-free block-sparse attention, as mmh3 generate does.
+On Metal, --seeds N,N,... runs one text prompt with several independent noise streams.
+Use {seed} in the --out filename. --batch-size N limits how many seeds run together (default 2).
 --draft-steps runs the first N steps on a canvas of half the width and height, which must then be multiples of 64,
 and enlarges the latent they predict with the latent upscaler of --latent-upscaler, or bilinearly without one.
 --renoise-sigma noises the enlarged draft to X rather than to the next sigma, and the steps at full size run on the
@@ -209,7 +211,7 @@ pub fn step_schedule(step_sigmas: &[f32]) -> Vec<f32> {
 #[cfg(any(feature = "cuda", feature = "metal"))]
 pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     use mmh3_core::dit::inputs::DitInputs;
-    use mmh3_core::dit::sampler::{Schedule, euler_step};
+    use mmh3_core::dit::sampler::{Sampler, Schedule};
     use mmh3_core::generation::VIDEO_LATENT_CHANNELS;
     use mmh3_core::random::NormalSampler;
     use mmh3_core::tokenizer::Tokenizer;
@@ -233,6 +235,10 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             "height",
             "min-generation-area",
             "seed",
+            #[cfg(feature = "metal")]
+            "seeds",
+            #[cfg(feature = "metal")]
+            "batch-size",
             "dit",
             "text-encoder",
             "vae",
@@ -271,15 +277,7 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     }
     // A wrong precision is refused before anything is read.
     #[cfg(feature = "metal")]
-    {
-        crate::metal::attention_precision(&options)?;
-        crate::metal::linear_precision(&options)?;
-        if let Some(mode) = options.get("lora-mode")
-            && *mode != "adapter"
-        {
-            return Err(format!("Metal runs --lora-mode adapter, not {mode}").into());
-        }
-    }
+    crate::metal::step_precision(&options)?;
 
     let out = Path::new(options.get("out").ok_or(USAGE)?);
     if !out
@@ -292,6 +290,8 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let height = option_number(&options, "height", DEFAULT_SIDE)?;
     let min_area = option_number(&options, "min-generation-area", DEFAULT_MIN_GENERATION_AREA)?;
     let seed = option_number(&options, "seed", 0)? as u64;
+    #[cfg(feature = "metal")]
+    let batch = crate::seeds::Batch::parse(&options)?;
     if width < CANVAS_MULTIPLE || height < CANVAS_MULTIPLE {
         return Err(format!("--width and --height must be at least {CANVAS_MULTIPLE}").into());
     }
@@ -363,73 +363,53 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             let path = option_path(&options, "text-encoder", TEXT_ENCODER_FILE)?;
             let mut ids = Tokenizer::h3().encode(&prompt);
             ids.truncate(MAX_PROMPT_TOKENS);
-            let key = crate::resident::ContextKey {
-                encoder: crate::worker::digest(&SafeTensors::open(Path::new(&path))?),
-                ids: ids.clone(),
-                references: references.iter().map(reference_digest).collect(),
+            let file = SafeTensors::open(Path::new(&path))?;
+            let key = crate::generation::keeps_models().then(|| crate::resident::ContextKey {
+                references: references
+                    .iter()
+                    .map(|reference| crate::resident::ContextPicture::Edit {
+                        encoded: crate::pictures::digest(&reference.encoded),
+                        vision: crate::pictures::digest(&reference.vision),
+                    })
+                    .collect(),
+                ..crate::resident::ContextKey::text(file.local_identity(), ids.clone())
+            });
+            #[cfg(feature = "metal")]
+            let vision_precision = match &held {
+                Held::Alone => crate::metal::attention_precision(&options)?,
+                Held::Kept(_) => crate::metal::default_attention_precision(),
             };
-            let (context, modalities) = match held.context(&key) {
-                Some(kept) => {
-                    println!(
-                        "found the {} prompt tokens with {} pictures encoded",
-                        kept.0.shape[0],
-                        references.len()
-                    );
-                    kept
+            use crate::resident::PromptInput;
+            let vision = (!references.is_empty()).then(|| {
+                let grids: Vec<VisionGrid> = references
+                    .iter()
+                    .map(|r| VisionGrid::for_picture(r.vision.height, r.vision.width))
+                    .collect();
+                picture_prompt(&Tokenizer::h3(), &prompt, &grids, MAX_PROMPT_TOKENS)
+            });
+            let input = vision
+                .as_ref()
+                .map_or(PromptInput::Text(&ids), PromptInput::Vision);
+            let states = crate::resident::encode_prompt(&file, key, &options, input, || {
+                if references.is_empty() {
+                    return Ok(Vec::new());
                 }
-                None => {
-                    // A server's states are kept under the encoder, the prompt and the
-                    // references, so its tower runs at the default precision, as its kept
-                    // encoder does, rather than at whatever the request asked.
-                    #[cfg(feature = "metal")]
-                    let vision_precision = match &held {
-                        Held::Alone => crate::metal::attention_precision(&options)?,
-                        Held::Kept(_) => crate::metal::default_attention_precision(),
-                    };
-                    let (context, modalities) = held.text_encoder(&path, &options, |encoder| {
-                        if references.is_empty() {
-                            return Ok((encoder.encode(&ids, &[])?.context, Vec::new()));
-                        }
-                        // The tower is gone before the prompt encodes.
-                        let embeddings = {
-                            #[allow(unused_mut)]
-                            let mut vision =
-                                VisionEncoder::load(&SafeTensors::open(Path::new(&path))?)?;
-                            #[cfg(feature = "metal")]
-                            vision.set_precision(
-                                crate::metal::default_linear_precision(),
-                                vision_precision,
-                            )?;
-                            references
-                                .iter()
-                                .map(|reference| vision.encode(&reference.vision.to_tensor()))
-                                .collect::<Result<Vec<_>, _>>()?
-                        };
-                        let grids: Vec<VisionGrid> = references
-                            .iter()
-                            .map(|reference| {
-                                VisionGrid::for_picture(
-                                    reference.vision.height,
-                                    reference.vision.width,
-                                )
-                            })
-                            .collect();
-                        let prompt =
-                            picture_prompt(&Tokenizer::h3(), &prompt, &grids, MAX_PROMPT_TOKENS);
-                        let context = encoder.encode_prompt(&prompt, &embeddings, &[])?.context;
-                        Ok((context, prompt.modalities))
-                    })?;
-                    println!(
-                        "encoded {} prompt tokens with {} pictures in {:.1} s",
-                        context.shape[0],
-                        references.len(),
-                        started.elapsed().as_secs_f64()
-                    );
-                    held.keep_context(key, &context, &modalities);
-                    (context, modalities)
-                }
-            };
-            (context, modalities)
+                #[allow(unused_mut)]
+                let mut vision = VisionEncoder::load(&file)?;
+                #[cfg(feature = "metal")]
+                vision.set_precision(crate::metal::default_linear_precision(), vision_precision)?;
+                Ok(references
+                    .iter()
+                    .map(|reference| vision.encode(&reference.vision.to_tensor()))
+                    .collect::<Result<Vec<_>, _>>()?)
+            })?;
+            println!(
+                "prepared {} prompt tokens with {} pictures in {:.1} s",
+                states.0.shape[0],
+                references.len(),
+                started.elapsed().as_secs_f64()
+            );
+            states
         }
         (None, Some(path)) => {
             let file = SafeTensors::open(Path::new(path))?;
@@ -461,6 +441,12 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             &[("context", &context.shape, &context.data)],
             &metadata,
         )?;
+        // Only the filesystem knows whether two new names differing in case or
+        // Unicode normalisation identify the same file.
+        #[cfg(feature = "metal")]
+        if let Some(batch) = &batch {
+            batch.check_destinations(options["out"], Some(path))?;
+        }
         println!("wrote the context {:?} to {path}", context.shape);
     }
     let references = encode_references(&options, seed, &references)?;
@@ -497,15 +483,41 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let steps = sigmas.len() - 1;
     let (latent_height, latent_width) =
         (canvas_height / SPATIAL_RATIO, canvas_width / SPATIAL_RATIO);
-    let latent_shape = match draft_steps {
-        0 => vec![VIDEO_LATENT_CHANNELS, 1, latent_height, latent_width],
-        _ => vec![
-            VIDEO_LATENT_CHANNELS,
-            1,
-            latent_height / 2,
-            latent_width / 2,
-        ],
-    };
+    let draft = crate::generation::DraftGrid::image(draft_steps);
+    let full = vec![VIDEO_LATENT_CHANNELS, 1, latent_height, latent_width];
+    #[cfg(feature = "metal")]
+    if let Some(batch) = batch {
+        use crate::seeds::{Batch, Sampling};
+        let path = option_path(&options, "vae", IMAGE_VAE_FILE)?;
+        let decoder = load_decoder(
+            &SafeTensors::open(Path::new(&path))?,
+            decoder_precision(&options)?,
+        )?;
+        let sampling = Sampling {
+            full,
+            draft,
+            audio: vec![0, 2, 0],
+            shift_video: 1.0,
+            shift_audio: 1.0,
+            schedule: &Schedule {
+                video: sigmas,
+                audio: Vec::new(),
+            },
+            sampler: Sampler::Euler,
+            options: &options,
+            draft_steps,
+            sparse,
+            dwd: false,
+        };
+        return batch.sample(&dit, &context, sampling, |seed, latent, _, _| {
+            let out = Batch::path(options["out"], seed);
+            let (pixels, _, _) = decode_timed(&decoder, &latent)?;
+            write_png(&pixels, width, height, &out)?;
+            println!("wrote {}", out.display());
+            Ok(())
+        });
+    }
+    let latent_shape = draft.initial(full);
     let mut noise = NormalSampler::new(seed);
     let mut latent = Tensor::new(
         latent_shape.clone(),
@@ -542,26 +554,15 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             #[cfg(feature = "metal")]
             return prepared.forward(&inputs, &[], step_sparse.as_ref());
         })?;
-        let (sigma, sigma_next) = (sigmas[step], sigmas[step + 1]);
-        // The enlargement after the last draft step says its own time, so the step leaves it out.
-        let mut enlarging = 0.0;
-        if step + 1 == draft_steps {
-            // The clean latent the draft predicts, enlarged to the full canvas and noised to the
-            // next sigma with fresh noise of the seed, starts the steps at full size.
-            for (value, &slope) in latent.data.iter_mut().zip(&outputs.video) {
-                *value -= sigma * slope;
-            }
-            let enlarged = Instant::now();
-            latent =
-                crate::generation::enlarge_draft(&options, &latent, latent_height, latent_width)?;
-            enlarging = enlarged.elapsed().as_secs_f64();
-            let fresh = noise.samples(latent.data.len());
-            for (value, fresh) in latent.data.iter_mut().zip(fresh) {
-                *value = (1.0 - sigma_next) * *value + sigma_next * fresh;
-            }
-        } else {
-            euler_step(&mut latent.data, &outputs.video, sigma, sigma_next);
-        }
+        let sigma = sigmas[step];
+        let update = crate::generation::SamplingStep {
+            step,
+            draft_steps,
+            sampler: Sampler::Euler,
+            sigmas: &sigmas,
+            draft,
+        };
+        let enlarging = update.video(&mut latent, &outputs.video, &mut noise, &options)?;
         let routing = outputs.routed_fraction.map_or(String::new(), |fraction| {
             format!(", Sol-Attn routed {:.1}%", 100.0 * fraction)
         });
@@ -622,63 +623,6 @@ enum Held {
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 impl Held {
-    /// Runs `work` with the text encoder of `path`.
-    fn text_encoder<T>(
-        &mut self,
-        path: &str,
-        #[allow(unused_variables)] options: &std::collections::HashMap<&str, &str>,
-        mut work: impl FnMut(&crate::resident::TextEncoder) -> Result<T, Box<dyn Error>>,
-    ) -> Result<T, Box<dyn Error>> {
-        let file = SafeTensors::open(Path::new(path))?;
-        match self {
-            Held::Alone => {
-                #[allow(unused_mut)]
-                let mut encoder = crate::resident::TextEncoder::load_fitting(&file)?;
-                // One prompt reads every layer once, so a Mac that streams the encoder keeps none
-                // of its layers back.
-                #[cfg(feature = "metal")]
-                {
-                    encoder.set_precision(
-                        crate::metal::default_linear_precision(),
-                        crate::metal::attention_precision(options)?,
-                    )?;
-                    encoder.read_once();
-                }
-                work(&encoder)
-            }
-            Held::Kept(table) => {
-                let key = crate::worker::digest(&file);
-                table.with_room(|models| work(models.text_encoder(Path::new(path), key)?))
-            }
-        }
-    }
-
-    /// The encoded prompt a server kept from an earlier picture of the same prompt and references
-    /// through the same encoder, which spares it the encoder's load and the encode.
-    fn context(
-        &mut self,
-        key: &crate::resident::ContextKey,
-    ) -> Option<(Tensor, Vec<mmh3_core::dit::timestep::Modality>)> {
-        match self {
-            Held::Alone => None,
-            Held::Kept(table) => table.borrow().context(key),
-        }
-    }
-
-    /// Keeps an encoded prompt for the pictures after this one, where the models are kept.
-    fn keep_context(
-        &mut self,
-        key: crate::resident::ContextKey,
-        context: &Tensor,
-        modalities: &[mmh3_core::dit::timestep::Modality],
-    ) {
-        if let Held::Kept(table) = self {
-            table
-                .borrow()
-                .keep_context(key, context.clone(), modalities.to_vec());
-        }
-    }
-
     /// Where the models are kept, lets go of the kept models the picture does not use, and then
     /// of the text encoder now that the prompt is encoded, until the device has room for the DiT,
     /// the adapters and the picture VAE it has yet to read and for the work of the steps on
@@ -695,7 +639,7 @@ impl Held {
         };
         let dit = SafeTensors::open(Path::new(&option_path(options, "dit", IMAGE_DIT_FILE)?))?;
         let vae = SafeTensors::open(Path::new(&option_path(options, "vae", IMAGE_VAE_FILE)?))?;
-        let (dit_key, adapters) = dit_key(&dit, options)?;
+        let (dit_key, adapters) = crate::resident::dit_key(&dit, options)?;
         let vae_key = decoder_key(&vae);
         let mut models = table.borrow();
         let mut bytes = STEP_ROOM_BASE + STEP_ROOM_PER_PIXEL * pixels;
@@ -706,8 +650,8 @@ impl Held {
                 0
             }
         };
-        for (path, _) in &adapters[applied..] {
-            bytes += file_bytes(&SafeTensors::open(Path::new(path))?);
+        for (adapter, _) in &adapters[applied..] {
+            bytes += file_bytes(adapter);
         }
         if !models.has_picture_decoder(vae_key) {
             bytes += file_bytes(&vae);
@@ -723,8 +667,6 @@ impl Held {
         &mut self,
         options: &std::collections::HashMap<&str, &str>,
     ) -> Result<(crate::resident::Dit, Option<crate::resident::DitKey>), Box<dyn Error>> {
-        use crate::resident::Dit;
-
         let table = match self {
             Held::Alone => {
                 let dit = crate::models::load_dit(options, "dit", IMAGE_DIT_FILE)?;
@@ -739,42 +681,7 @@ impl Held {
         {
             return Err("a server keeps the DiT with INT8 linear layers".into());
         }
-        let path = option_path(options, "dit", IMAGE_DIT_FILE)?;
-        let file = SafeTensors::open(Path::new(&path))?;
-        let (key, adapters) = dit_key(&file, options)?;
-        let mut models = table.borrow();
-        // Adapters only ever add, so a kept DiT whose adapters begin this run's takes the rest.
-        let (mut dit, applied) = match models.take_dit() {
-            Some((kept, dit)) if key.builds_on(&kept) => (dit, kept.adapters.len()),
-            other => {
-                drop(other);
-                let started = Instant::now();
-                let dit = models
-                    .read_fitting(|| Dit::load(&file, ""), || Dit::load_fitting(&file, ""))?;
-                println!("loaded {path} in {:.1} s", started.elapsed().as_secs_f64());
-                (dit, 0)
-            }
-        };
-        for (adapter_path, adapter) in &adapters[applied..] {
-            let started = Instant::now();
-            let layers = crate::worker::add_adapter(
-                &mut dit,
-                &SafeTensors::open(Path::new(adapter_path))?,
-                adapter,
-            )?;
-            println!(
-                "added {adapter_path} to {layers} layers at strength {} in {:.1} s",
-                adapter.strength,
-                started.elapsed().as_secs_f64()
-            );
-        }
-        #[cfg(feature = "cuda")]
-        dit.set_attention_precision(attention_precision(options)?);
-        #[cfg(feature = "metal")]
-        {
-            dit.set_linear_precision(crate::metal::linear_precision(options)?)?;
-            dit.set_attention_precision(crate::metal::attention_precision(options)?)?;
-        }
+        let (dit, key) = table.local_dit(options, IMAGE_DIT_FILE)?;
         Ok((dit, Some(key)))
     }
 
@@ -953,7 +860,7 @@ fn decoder_key(file: &SafeTensors) -> crate::resident::VideoDecoderKey {
     use mmh3_core::vae::{DEFAULT_TILE_SIZE, PICTURE_TILE_OVERLAP_MIN};
 
     (
-        crate::worker::digest(file),
+        file.local_identity(),
         DEFAULT_TILE_SIZE,
         PICTURE_TILE_OVERLAP_MIN,
     )
@@ -1017,92 +924,6 @@ fn decode_timed(
     }
 }
 
-/// What the DiT of `file` with the adapters `options` asks for is kept under, with those adapters
-/// and the files they come from.
-#[cfg(any(feature = "cuda", feature = "metal"))]
-fn dit_key(
-    file: &SafeTensors,
-    options: &std::collections::HashMap<&str, &str>,
-) -> Result<(crate::resident::DitKey, Adapters), Box<dyn Error>> {
-    let adapters = wanted_adapters(options)?;
-    let key = crate::resident::DitKey {
-        checkpoint: crate::worker::digest(file),
-        adapters: adapters
-            .iter()
-            .map(|(_, adapter)| (adapter.digest, adapter.strength.to_bits(), adapter.mode))
-            .collect(),
-    };
-    Ok((key, adapters))
-}
-
-/// Adapters with the files they come from, in the order they apply.
-#[cfg(any(feature = "cuda", feature = "metal"))]
-type Adapters = Vec<(String, mmh3_core::worker::Adapter)>;
-
-/// The patch of `--patch` and the LoRA of `--lora` with the files they come from, in the order they
-/// apply, since they do not commute. A patch applies as adapters at full strength.
-#[cfg(any(feature = "cuda", feature = "metal"))]
-fn wanted_adapters(
-    options: &std::collections::HashMap<&str, &str>,
-) -> Result<Adapters, Box<dyn Error>> {
-    use crate::models::model_file;
-    use mmh3_core::worker::Adapter;
-
-    let wanted = [
-        (
-            model_file(options, "patch", &["patches", "loras"])?,
-            1.0,
-            "adapter",
-        ),
-        (
-            model_file(options, "lora", &["loras"])?,
-            option_float(options, "lora-strength", 1.0)?,
-            options.get("lora-mode").copied().unwrap_or("adapter"),
-        ),
-    ];
-    let mut adapters = Vec::new();
-    for (path, strength, mode) in wanted {
-        let Some(path) = path else {
-            continue;
-        };
-        let mode = match mode {
-            "adapter" => Adapter::ADAPTER,
-            "merge" => Adapter::MERGE,
-            other => {
-                return Err(format!("--lora-mode must be adapter or merge, not {other}").into());
-            }
-        };
-        let digest = crate::worker::digest(&SafeTensors::open(Path::new(&path))?);
-        adapters.push((
-            path,
-            Adapter {
-                digest,
-                strength,
-                mode,
-            },
-        ));
-    }
-    Ok(adapters)
-}
-
-/// The attention precision of `--attention-precision`, BF16 by default.
-#[cfg(feature = "cuda")]
-fn attention_precision(
-    options: &std::collections::HashMap<&str, &str>,
-) -> Result<mmh3_cuda::attention::AttentionPrecision, Box<dyn Error>> {
-    use mmh3_cuda::attention::AttentionPrecision;
-
-    match options
-        .get("attention-precision")
-        .copied()
-        .unwrap_or("bf16")
-    {
-        "bf16" => Ok(AttentionPrecision::Bf16),
-        "int8-fp8" => Ok(AttentionPrecision::Int8Fp8),
-        other => Err(format!("--attention-precision must be bf16 or int8-fp8, not {other}").into()),
-    }
-}
-
 /// The references as the DiT sees them: a sample of each one's posterior from the picture VAE's
 /// encoder, rounded to FP16, cropped at the top left to whole patches and held just short of clean
 /// with noise mixed in at the conditions' timestep.
@@ -1115,29 +936,21 @@ fn encode_references(
     use mmh3_core::dit::inputs::Reference;
     use mmh3_core::dit::timestep::VIDEO_CONDITION_TIMESTEP;
     use mmh3_core::random::NormalSampler;
-    use mmh3_core::vae::{DEFAULT_TILE_SIZE, PICTURE_TILE_OVERLAP_MIN};
-    #[cfg(feature = "cuda")]
-    use mmh3_cuda::video_encoder::{CudaVideoEncoder as VideoEncoder, Temporal};
-    #[cfg(feature = "metal")]
-    use mmh3_metal::video_encoder::{MetalVideoEncoder as VideoEncoder, Temporal};
-
     if references.is_empty() {
         return Ok(Vec::new());
     }
     let started = Instant::now();
     let path = option_path(options, "vae", IMAGE_VAE_FILE)?;
-    let encoder = VideoEncoder::load(
-        &SafeTensors::open(Path::new(&path))?,
-        Temporal::Frame,
-        DEFAULT_TILE_SIZE,
-        PICTURE_TILE_OVERLAP_MIN,
-    )?;
+    let pictures: Vec<_> = references
+        .iter()
+        .map(|reference| &reference.encoded)
+        .collect();
+    let posteriors = crate::resident::picture_posteriors(Path::new(&path), &pictures)?;
     let mut posterior_noise = NormalSampler::new(seed ^ REFERENCE_POSTERIOR_STREAM);
     let mut noise = NormalSampler::new(seed ^ REFERENCE_NOISE_STREAM);
-    let latents = references
+    let latents: Vec<_> = posteriors
         .iter()
-        .map(|reference| {
-            let posterior = encoder.encode_picture(&reference.encoded.to_tensor())?;
+        .map(|posterior| {
             let count = posterior.mean.data.len();
             let mut latent =
                 whole_patches(&posterior.sampled_latent(&posterior_noise.samples(count)));
@@ -1146,28 +959,15 @@ fn encode_references(
                 *value =
                     VIDEO_CONDITION_TIMESTEP * *value + (1.0 - VIDEO_CONDITION_TIMESTEP) * noise;
             }
-            Ok(Reference::Picture(latent))
+            Reference::Picture(latent)
         })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        .collect();
     println!(
         "encoded {} references with {path} in {:.1} s",
         latents.len(),
         started.elapsed().as_secs_f64()
     );
     Ok(latents)
-}
-
-/// What tells one reference from another in a kept prompt: the pixels of both copies the
-/// encoders read.
-#[cfg(any(feature = "cuda", feature = "metal"))]
-fn reference_digest(reference: &EditReference) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-
-    let mut hasher = DefaultHasher::new();
-    for picture in [&reference.encoded, &reference.vision] {
-        (picture.width, picture.height, &picture.pixels).hash(&mut hasher);
-    }
-    hasher.finish()
 }
 
 /// The top left of a latent `[channels, 1, height, width]` in whole 2 × 2 patches.

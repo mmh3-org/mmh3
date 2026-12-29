@@ -1,0 +1,43 @@
+namespace h3codec
+
+test "invalid media never reaches a hardware session" {
+    provide { Media, std.sys.Host } {
+        for path in ["","a\0b","./no such path 🐦.mp4"] {
+            let failed = try { let _ = clip(path,5)?; false } catch { h3media.Error { message } => !message.is_empty(), _ => ? }
+            assert failed
+        }
+        let blocked = try { video(".",Vec.filled<f32>(12,0.0),[0.0,0.0],2,2,1)?; false } catch { h3media.Error { message } => !message.is_empty() }
+        assert blocked
+        let short = try { let _ = clip(".",4)?; false } catch { h3media.Error { .. } => true, _ => ? }
+        assert short
+        for samples in [0u64,1,3] {
+            let failed = try {
+                video("unused.mp4",Vec.filled<f32>(12,0.0),Vec.filled<f32>(samples,0.0),2,2,1)?
+                false
+            } catch { h3media.Error { .. } => true }
+            assert failed
+        }
+        let odd = try { video("unused.mp4",[0.0,0.0,0.0],[0.0,0.0],1,1,1)?; false } catch { h3media.Error { .. } => true }
+        assert odd
+        let wrong = try { video("unused.mp4",[],[0.0,0.0],2,2,1)?; false } catch { h3media.Error { .. } => true }
+        assert wrong
+    }
+}
+
+test "reject malformed planar frames before encoding" {
+    provide { Media } {
+        for (w,h,t,len) in [(2u64,2u64,1u64,0u64),(2,2,1,5),(2,2,1,7),(2,2,2,6),
+            (0,2,1,0),(2,2,0,0),(1,4,1,6),(4,1,1,6),(2,2,std.u64.MAX,6),
+            (2147483646,2147483646,4,0),(2,2,12583,75498),(16386,2,1,49158)] {
+            let failed = try {
+                video_yuv("unused.mp4",Vec.filled<u8>(len,0),[0.0,0.0],w,h,t)?
+                false
+            } catch { h3media.Error { .. } => true }
+            assert failed
+        }
+        let mono = try { video_yuv("unused.mp4",[0u8;6],[0.0],2,2,1)?; false } catch { h3media.Error { .. } => true }
+        assert mono
+        let blocked = try { video_yuv(".",[0u8;6],[0.0,0.0],2,2,1)?; false } catch { h3media.Error { message } => !message.is_empty() }
+        assert blocked
+    }
+}

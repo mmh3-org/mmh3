@@ -1,0 +1,26 @@
+Package {
+    name: "h3tools"
+    entry: "h3tools.main"
+    ffi: Ffi { symbols: ["exit"] }
+    deps: [
+        Dep { name: "h3lead" }
+        Dep { name: "h3net", allow_ffi: true }
+        Dep { name: "h3", allow_ffi: true }
+        Dep { name: "h3gpu", allow_ffi: true }
+        Dep { name: "h3file" }
+        Dep { name: "h3graph" }
+        Dep { name: "h3cli" }
+        Dep { name: "h3layout" }
+        Dep { name: "h3numeric", allow_ffi: true }
+        Dep { name: "h3media" }
+        Dep { name: "h3codec", allow_ffi: true }
+        Dep { name: "h3picture" }
+        Dep { name: "h3reference", allow_ffi: true }
+        Dep { name: "h3audio", allow_ffi: true }
+        Dep { name: "h3vae" }
+        Dep { name: "h3tokens" }
+        Dep { name: "h3qwen" }
+        Dep { name: "h3attn" }
+        Dep { name: "h3sampler" }
+    ]
+}

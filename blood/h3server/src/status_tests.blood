@@ -1,0 +1,47 @@
+namespace h3server
+
+fn job(id: str, state: str) -> Job {
+    Job { info: Description { id: id.clone(), state: state.clone(), queued: 7 }, output: "", image: false, args: [] }
+}
+
+test "a client sees unknown models as null and none as an empty list" {
+    let board = Board { jobs: [job("a", "done")] }
+    assert summary(board, Report {}) == "{\"generating\":null,\"generations\":1,\"memory\":null,\"models\":[],\"queued\":0}"
+    board.held = true
+    assert summary(board, Report {}).contains("\"models\":null")
+    let report = Report { models: .Some([.Dit, .ImageVae, .Dwd]), memory: .Some(Memory { free: 1, total: 2 }) }
+    assert summary(board, report).contains("\"memory\":{\"free\":1,\"total\":2},\"models\":[\"image_vae\",\"dwd\",\"dit\"]")
+    board.jobs.push(job("b", "running"))
+    board.jobs.push(job("c", "queued"))
+    assert summary(board, report) == "{\"generating\":\"b\",\"generations\":3,\"memory\":{\"free\":1,\"total\":2},\"models\":null,\"queued\":1}"
+}
+
+test "only the running job shows the step" {
+    let progress = Option<Progress>.Some(Progress { step: 3, steps: 4 })
+    for state in ["queued", "done", "failed"] {
+        assert describe(job("a", state).info, progress).ends_with("\"state\":\"$state\",\"step\":null,\"steps\":null}")
+    }
+    let shown = describe(job("a", "running").info, progress)
+    assert shown == "{\"error\":null,\"id\":\"a\",\"queued\":7,\"seconds\":null,\"state\":\"running\",\"step\":3,\"steps\":4}"
+    assert list([], progress) == "{\"generations\":[]}"
+}
+
+test "generation code can report without a server" {
+    provide { Status.Silent } {
+        Status.progress(.Some(Progress { step: 1, steps: 2 }))
+        Status.models(.Some([.Dit]))
+        Status.memory(.Some(Memory { free: 1, total: 2 }))
+        let report = Status.report()
+        assert report.progress.is_none() && report.models.is_none() && report.memory.is_none()
+    }
+}
+
+test "requests keep unique directories across repeated or reversed clock ticks" {
+    let board = Board { jobs: [] }
+    assert board.next_id(300) == "300"
+    assert board.next_id(300) == "301"
+    assert board.next_id(220) == "302"
+    assert board.next_id(400) == "400"
+    let latest = board.next_id(std.i64.MAX)
+    assert latest != board.next_id(std.i64.MAX)
+}

@@ -1,0 +1,117 @@
+namespace h3lead
+
+@inline(always)
+priv fn copy_two(input: [f32], mut dest: [f32], i: u64, w: u64, j: u64, width: u64) {
+    let a = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(input, i))
+    let b = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(input, i + w))
+    let left = std.simd.f32x4.from_array([a[0], a[1], b[0], b[1]])
+    let right = std.simd.f32x4.from_array([a[2], a[3], b[2], b[3]])
+    std.simd.f32x4.store_slice(left, mut dest, j)
+    std.simd.f32x4.store_slice(right, mut dest, j + width)
+}
+
+priv fn pack_vector(input: [f32], mut dest: [f32], stride: u64, w: u64, offset: u64) {
+    let channels = input.len() / stride
+    let width = channels * 4
+    let band = width * (w / 2)
+    for y in 0..(dest.len() / band) {
+        let base = (y + offset) * 2 * w
+        for group in 0..(channels / 4) {
+            let b = base + group * 4 * stride
+            let d = y * band + group * 16
+            for x in 0..(w / 4) {
+                let i = b + x * 4
+                let j = d + x * 2 * width
+                copy_two(input, mut dest, i, w, j, width)
+                copy_two(input, mut dest, i + stride, w, j + 4, width)
+                copy_two(input, mut dest, i + 2 * stride, w, j + 8, width)
+                copy_two(input, mut dest, i + 3 * stride, w, j + 12, width)
+            }
+        }
+    }
+}
+
+pub fn video_rows(values: [f32], w: u64, channels: u64) -> Vec<f32> fails { h3graph.Problem } {
+    if w == 0 || w % 2 != 0 || channels == 0 || values.len() % channels != 0 {
+        fail h3graph.Problem { message: "invalid video dimensions" }
+    }
+    let stride = values.len() / channels
+    if stride == 0 || stride % w != 0 || stride / w % 2 != 0 {
+        fail h3graph.Problem { message: "incomplete video row" }
+    }
+    let out = Vec.filled<f32>(values.len(), 0.0)
+    if w % 4 == 0 && channels % 4 == 0 {
+        pack_vector(values, mut out, stride, w, 0)
+    } else {
+        for y in 0..(stride / w / 2) {
+            for c in 0..channels {
+                for x in 0..(w/2) {
+                    let i = c * stride + y * 2 * w + x * 2
+                    let j = ((y * (w/2) + x) * channels + c) * 4
+                    out[j] = values[i]
+                    out[j+1] = values[i+1]
+                    out[j+2] = values[i+w]
+                    out[j+3] = values[i+w+1]
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn video_velocity(rows: [f32], w: u64, channels: u64) -> Vec<f32> fails { h3graph.Problem } {
+    if w == 0 || w % 2 != 0 || channels == 0 || rows.len() % channels != 0 {
+        fail h3graph.Problem { message: "invalid video velocity shape" }
+    }
+    let stride = rows.len() / channels
+    if stride == 0 || stride % w != 0 || stride / w % 2 != 0 {
+        fail h3graph.Problem { message: "incomplete video velocity" }
+    }
+    let dest = Vec.filled<f32>(rows.len(), 0.0)
+    for y in 0..(stride / w / 2) {
+        for c in 0..channels {
+            let plane = c * stride + y * 2 * w
+            for x in 0..(w/2) {
+                let i = plane + x * 2
+                let j = ((y * (w/2) + x) * channels + c) * 4
+                dest[i] = -rows[j]
+                dest[i+1] = -rows[j+1]
+                dest[i+w] = -rows[j+2]
+                dest[i+w+1] = -rows[j+3]
+            }
+        }
+    }
+    dest
+}
+
+pub fn audio_rows(values: [f32], channels: u64) -> Vec<f32> fails { h3graph.Problem } {
+    if channels == 0 || values.len() % channels != 0 { fail h3graph.Problem { message: "invalid audio samples" } }
+    let n = values.len() / channels
+    let rows = Vec.filled<f32>(values.len(), 0.0)
+    for i in 0..n {
+        for j in 0..channels { rows[i * channels + j] = values[j * n + i] }
+    }
+    rows
+}
+
+pub fn audio_velocity(rows: [f32], channels: u64) -> Vec<f32> fails { h3graph.Problem } {
+    if channels == 0 || rows.len() % channels != 0 { fail h3graph.Problem { message: "invalid audio velocity" } }
+    let n = rows.len() / channels
+    let dest = Vec.filled<f32>(rows.len(), 0.0)
+    for i in 0..n {
+        for j in 0..channels { dest[j * n + i] = -rows[i * channels + j] }
+    }
+    dest
+}
+
+test "the projection sign is applied once after packing" {
+    for c in [1u64, 8, 24] {
+        for w in [2u64,4,6,40] {
+            let data = Vec.new<f32>()
+            for i in 0..(c * 4 * w) { data.push(i.to_f32()) }
+            let rows = video_rows(data, w, c)?
+            let velocity = video_velocity(rows, w, c)?
+            for i in 0..data.len() { assert velocity[i].to_bits() == (-data[i]).to_bits() }
+        }
+    }
+}

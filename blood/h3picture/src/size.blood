@@ -1,0 +1,55 @@
+namespace h3picture
+
+priv fn nearest(x: f64) -> u64 {
+    let i = x.to_u64()
+    let d = x - i.to_f64()
+    if d > 0.5 || (d == 0.5 && i % 2 == 1) { i + 1 } else { i }
+}
+
+priv fn snap(x: f64, step: u64) -> u64 {
+    std.num.max(nearest(x / step.to_f64()), 1) * step
+}
+
+pub fn canvas_for(w: u64, h: u64) -> (u64, u64) {
+    let ratio = w.to_f64() / h.to_f64()
+    let x = 768.0 * ratio.max(1.0)
+    let y = 768.0 / ratio.min(1.0)
+    let scale = (1032192.0 / (x * y)).sqrt().min(1.0)
+    (snap(x * scale, 32), snap(y * scale, 32))
+}
+
+priv fn scaled(w: u64, h: u64, scale: f64, step: u64) -> (u64, u64) {
+    (snap(w.to_f64() * scale, step), snap(h.to_f64() * scale, step))
+}
+
+pub fn canvas_size(w: u64, h: u64, min_area: u64) -> (u64, u64) {
+    scaled(w, h, (min_area.to_f64() / (w*h).to_f64()).sqrt().max(1.0), 32)
+}
+
+pub fn reference_size(w: u64, h: u64, cw: u64, ch: u64) -> (u64, u64) {
+    scaled(w, h, ((cw*ch).to_f64() / (w*h).to_f64()).sqrt().min(1.0), 32)
+}
+
+pub fn bound_short_edge(w: u64, h: u64, low: u64, high: u64, step: u64) -> (u64, u64) {
+    let edge = std.num.min(w, h)
+    if edge >= low && edge <= high { return (w, h) }
+    let target = if edge < low { low } else { high }
+    scaled(w, h, target.to_f64() / edge.to_f64(), step)
+}
+
+pub fn vision_size(w: u64, h: u64, factor: u64, low: u64, high: u64) -> (u64, u64) {
+    let x = w.to_f64()
+    let y = h.to_f64()
+    let f = factor.to_f64()
+    let a = nearest(x / f) * factor
+    let b = nearest(y / f) * factor
+    if a*b > high {
+        let beta = (x*y/high.to_f64()).sqrt()
+        return ((x/beta/f).max(1.0).to_u64()*factor, (y/beta/f).max(1.0).to_u64()*factor)
+    }
+    if a*b < low {
+        let beta = (low.to_f64()/(x*y)).sqrt()
+        return ((x*beta/f).ceil().to_u64()*factor, (y*beta/f).ceil().to_u64()*factor)
+    }
+    (a, b)
+}

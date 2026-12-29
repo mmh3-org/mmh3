@@ -1,0 +1,63 @@
+namespace h3
+
+fn upscaler_projection(fd: std.os.Fd, header: h3file.Index, name: str, input: [f32]) -> Vec<f32>
+    needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    let weight = h3lead.tensor_values(fd, header, "$name.weight")?
+    let bias = h3lead.tensor_values(fd, header, "$name.bias")?
+    h3upscale.project(input, weight, bias)?
+}
+
+pub fn upscaler_inputs(path: str, header: h3file.Index, plan: h3upscale.Plan) -> Map<str, Vec<f32>>
+    needs { std.sys.Fs, h3numeric.HostMath } fails { std.sys.IoError, h3graph.Problem } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let embedding = Vec.filled<f32>(1, 1.0)
+    for name in ["embed.0", "embed.2"] {
+        embedding = upscaler_projection(fd, header, name, embedding)?
+        for i in 0..embedding.len() {
+            let x = embedding[i]
+            embedding[i] = x / (1.0 + h3numeric.HostMath.exponential(-x))
+        }
+    }
+    let inputs = Map.new<str, Vec<f32>>()
+    for name in plan.residuals {
+        let m = upscaler_projection(fd, header, "$name.emb_layers.1", embedding)?
+        let w = "$name.out_norm.weight"
+        let b = "$name.out_norm.bias"
+        let weight = h3lead.tensor_values(fd, header, w)?
+        let bias = h3lead.tensor_values(fd, header, b)?
+        h3upscale.fold(m, mut weight, mut bias)?
+        inputs.insert(move w, move weight)
+        inputs.insert(move b, move bias)
+    }
+    inputs
+}
+
+fn enlarge(d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, shape: h3layout.GenerationShape, move latent: Vec<f32>) -> Vec<f32>
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem } {
+    try { enlarge_using(d,mut weights,o,shape,move latent)? } catch {
+        std.sys.IoError { .. } => fail h3graph.Problem { message: "cannot read the latent upscaler" }
+        std.Malformed { at } => fail h3graph.Problem { message: "malformed latent upscaler at offset $at" }
+        _ => ?
+    }
+}
+
+fn enlarge_using(d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, shape: h3layout.GenerationShape, move latent: Vec<f32>) -> Vec<f32>
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let h = shape.height / 16
+    let w = shape.width / 16
+    let frames = shape.latent_frames
+    if o.latent_upscaler.is_empty() {
+        return h3lead.resize_draft(shape,move latent)?
+    }
+    let g = h3graph.Graph.new()
+    let files = h3gpu.Files.new()
+    defer h3gpu.Files.close(move files)
+    let header = h3lead.checkpoint(o.latent_upscaler)?
+    h3lead.index(mut g, header, files.add(o.latent_upscaler)?, "")?
+    let x = g.floats(24, frames * h * w, move latent)?
+    let plan = h3upscale.upscale(mut g, x, frames, h, w)?
+    let inputs = upscaler_inputs(o.latent_upscaler, header, plan)?
+    let result = weights.alongside(d,files,g,inputs,[plan.output])?
+    result.pop() ?? fail h3graph.Problem { message: "missing upscaled latent" }
+}

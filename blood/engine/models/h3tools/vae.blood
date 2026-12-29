@@ -1,0 +1,135 @@
+namespace h3tools
+
+fn video_decode(d: h3gpu.Device, path: str, latent: Tensor, size: u64, overlap: u64) -> Tensor
+    needs { std.sys.Fs, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+    fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let s = latent.shape
+    if s.len() != 4 || s[0] != 24 { fail problem("expected [24, frames, height, width]") }
+    let files = h3gpu.Files.new()
+    defer h3gpu.Files.close(move files)
+    let g = h3graph.Graph.new()
+    h3lead.index(mut g,h3lead.checkpoint(path)?,files.add(path)?,"")?
+    let x = g.floats(24,latent.data.len()/24,latent.data.clone())?
+    let y = h3vae.decode_using(mut g,x,s[1],s[2],s[3],size,overlap,h3.vae_precision(d, true, true))?
+    let data = h3.run_one(d,files,g,Map.new(),y)?
+    Tensor { shape: [3,y.cols/(256*s[2]*s[3]),16*s[2],16*s[3]], data: move data }
+}
+
+fn decode(root: str, r: Request)
+    needs { h3numeric.HostMath, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+    fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let f = golden("${r.dir}/dit.safetensors")?
+    let steps = f.number("steps")?
+    if steps == 0 { fail problem("no final step") }
+    let audio = r.mode == "audio-vae"
+    let kind = if audio { "audio" } else { "video" }
+    let latent = f.tensor("step${steps-1}.latent.$kind",true)?
+    let d = h3.device(root)?
+    defer h3gpu.Device.close(move d)
+    let size = r.number("tile-size",256)?
+    let overlap = r.number("tile-overlap",32)?
+    let start = std.perf.now_ns()
+    let actual = if audio {
+        if latent.shape.len() != 3 || latent.shape[0] != 32 || latent.shape[1] != 2 { fail problem("expected [32, 2, frames]") }
+        let data = h3.decode_audio(d,r.weights,latent.shape[2],latent.data)?
+        Tensor { shape: [2,data.len()/2], data: move data }
+    } else { video_decode(d,r.weights,latent,size,overlap)? }
+    line("decoded $kind ${format_shape(actual.shape)} in ${(std.perf.now_ns()-start)/1000000} ms")?
+    if r.values.lookup("reference") is .Some(path) {
+        let expected = video_decode(d,path,latent,r.number("reference-tile-size",size)?,r.number("reference-tile-overlap",overlap)?)?
+        compare("all",actual,expected,kind)?
+        return
+    }
+    let path = "${r.dir}/decode.safetensors"
+    if !(std.sys.Fs.exists(path) ?? false) {
+        line("no decode.safetensors in the golden directory, nothing to compare")?
+        return
+    }
+    let reference = golden(path)?
+    if !audio { compare("all",actual,reference.tensor("video",true)?,kind)?; return }
+    variants(actual,reference,"audio",kind)?
+}
+
+fn variants(actual: Tensor, f: Golden, key: str, kind: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let found = false
+    for name in [key.clone(),"${key}_float32"] {
+        if f.index.lookup(name).is_none() { continue }
+        compare(name,actual,f.tensor(name,kind == "audio")?,kind)?
+        found = true
+    }
+    if !found { fail problem("golden data lacks $key and ${key}_float32") }
+}
+
+fn posterior(mut g: h3graph.Graph, move pixels: Tensor, clip: bool) -> h3reference.Posterior fails { h3graph.Problem } {
+    let s = pixels.shape
+    let i: u64 = if clip { 1 } else { 0 }
+    if s.len() != 3+i || s[i+2] != 3 { fail problem("expected channels-last RGB pixels") }
+    let x = g.floats(pixels.data.len()/3,3,move pixels.data)?
+    if clip { h3reference.encode_clip(mut g,x,s[0],s[1],s[2])? }
+    else { h3reference.encode_picture(mut g,x,s[0],s[1])? }
+}
+
+fn check_file(d: h3gpu.Device, mut weights: h3gpu.Weights, base: h3graph.Graph, r: Request, name: str, path: str)
+    needs { h3codec.Media, h3numeric.HostMath, std.sys.Process, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+    fails { h3media.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let f = golden(path)?
+    let reference = golden(r.values.get("reference") ?? path.clone())?
+    let count = match name {
+        "keyframe" => f.indices()?.len()
+        "reference" => f.number("reference_pictures")?
+        "clip" => f.number("reference_clips")?
+        _ => f.number("reference_sounds")?
+    }
+    if count == 0 { fail problem("no $name tensors") }
+    if r.values.lookup("file") is .Some(file) {
+        let clip = h3codec.clip(file,std.u64.MAX)?
+        let data = Vec.new<f32>()
+        for frame in clip.frames { data.append_copy(h3picture.to_tensor(frame)) }
+        let input = Tensor { shape: [clip.frames.len(),clip.frames[0].height,clip.frames[0].width,3], data: move data }
+        compare("frames",input,f.tensor("clip.0.pixels",false)?,"")?
+    }
+    for i in 0..count {
+        let g = base.clone()
+        let start = std.perf.now_ns()
+        if r.mode == "sounds" {
+            let wave = f.tensor("sound.$i.waveform",false)?
+            if wave.shape.len() != 2 || wave.shape[0] != 2 { fail problem("expected stereo waveform") }
+            let x = g.floats(2,wave.shape[1],move wave.data)?
+            let y = h3audio.encode(mut g,x)?
+            let result = weights.execute(d,g,Map.new(),[y])?
+            let actual = Tensor { shape: [32,2,h3audio.latent_frames(wave.shape[1])], data: result.pop() ?? fail problem("missing sound result") }
+            variants(actual,f,"sound.$i.latent","")?
+        } else {
+            let p = posterior(mut g,f.tensor("$name.$i.pixels",false)?,name == "clip")?
+            let result = weights.execute(d,g,Map.new(),p.outputs())?
+            let actual = Tensor { shape: [24,p.frames,p.height,p.width], data: p.latent(result,[])? }
+            compare("$name $i",actual,reference.tensor("$name.$i.latent",false)?,"")?
+        }
+        line("$name $i in ${(std.perf.now_ns()-start)/1000000} ms")?
+    }
+}
+
+fn references(root: str, r: Request)
+    needs { h3codec.Media, h3numeric.HostMath, std.sys.Process, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+    fails { h3media.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let d = h3.device(root)?
+    defer h3gpu.Device.close(move d)
+    let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
+    defer h3gpu.Weights.close(move weights)
+    let base = h3graph.Graph.new()
+    h3lead.index(mut base,h3lead.checkpoint(r.weights)?,weights.files.add(r.weights)?,"")?
+    let names: Vec<str> = match r.mode {
+        "clips" => ["clip"]
+        "sounds" => ["sound","soundtrack"]
+        _ => if std.sys.Fs.exists("${r.dir}/keyframes.safetensors") ?? false { ["keyframe"] } else { ["reference"] }
+    }
+    let found = false
+    for name in names {
+        let path = "${r.dir}/${name}s.safetensors"
+        if r.mode == "sounds" && !(std.sys.Fs.exists(path) ?? false) { continue }
+        check_file(d,mut weights,base,r,name,path)?
+        found = true
+    }
+    if !found { fail problem("the golden directory holds no sounds") }
+}

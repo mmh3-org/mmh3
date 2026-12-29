@@ -1,0 +1,224 @@
+namespace h3wire
+
+pub const MAGIC: u32 = 0x5733484d
+pub const VERSION: u16 = 2
+pub const PROTOCOL: u32 = 5
+pub const HEADER_BYTES: u64 = 32
+pub const FRAMES_BYTES: u64 = 12
+pub const STEP_SHARD_BYTES: u64 = 8
+pub const SHARD_WRITE_BYTES: u64 = 29
+pub const VELOCITY_PART_BYTES: u64 = 24
+pub const TEXT_STATES_BYTES: u64 = 16
+pub const RDMA_ADDRESS_BYTES: u64 = 26
+pub const RDMA_PATHS: u64 = 4
+pub const CAPABILITY_ENCODE_TEXT: u32 = 1
+pub const CAPABILITY_DECODE_VIDEO: u32 = 2
+pub const CAPABILITY_DECODE_AUDIO: u32 = 4
+pub const CAPABILITY_DIT_SHARD: u32 = 8
+pub const PEER_LISTENER_LOOPBACK: u32 = 16
+pub const CAPABILITY_EXPLICIT_BF16: u32 = 32
+pub const CAPABILITY_INT8_FP8: u32 = 64
+pub const ATTENTION_DEFAULT: u8 = 0
+pub const ATTENTION_INT8_FP8: u8 = 1
+pub const ATTENTION_BF16: u8 = 2
+pub const TRANSPORT_TCP: u32 = 1
+pub const TRANSPORT_RDMA: u32 = 2
+pub const BACKEND_CUDA: u8 = 1
+pub const BACKEND_METAL: u8 = 2
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Hello,
+    Welcome,
+    Ping,
+    Pong,
+    Bandwidth,
+    BandwidthDone,
+    EncodeText,
+    TextStates,
+    Error,
+    DecodeVideo,
+    Canvas,
+    Release,
+    OpenSession,
+    SessionReady,
+    StepShard,
+    VelocityPart,
+    Ready,
+    CloseSession,
+    SessionLinks,
+    PrepareCheckpoint,
+    DecodeAudio,
+    Samples,
+    ShardWrite,
+    JoinShard,
+    DecodeWhole,
+    Frames,
+}
+
+pub fn kind_code(kind: Kind) -> u16 {
+    match kind {
+        Kind.Hello => 1,
+        Kind.Welcome => 2,
+        Kind.Ping => 3,
+        Kind.Pong => 4,
+        Kind.Bandwidth => 5,
+        Kind.BandwidthDone => 6,
+        Kind.EncodeText => 7,
+        Kind.TextStates => 8,
+        Kind.Error => 9,
+        Kind.DecodeVideo => 10,
+        Kind.Canvas => 11,
+        Kind.Release => 12,
+        Kind.OpenSession => 13,
+        Kind.SessionReady => 14,
+        Kind.StepShard => 15,
+        Kind.VelocityPart => 16,
+        Kind.Ready => 17,
+        Kind.CloseSession => 18,
+        Kind.SessionLinks => 19,
+        Kind.PrepareCheckpoint => 20,
+        Kind.DecodeAudio => 21,
+        Kind.Samples => 22,
+        Kind.ShardWrite => 23,
+        Kind.JoinShard => 24,
+        Kind.DecodeWhole => 25,
+        Kind.Frames => 26,
+    }
+}
+
+pub fn decode_kind(code: u16) -> Kind fails { std.Malformed } {
+    match code {
+        1 => Kind.Hello,
+        2 => Kind.Welcome,
+        3 => Kind.Ping,
+        4 => Kind.Pong,
+        5 => Kind.Bandwidth,
+        6 => Kind.BandwidthDone,
+        7 => Kind.EncodeText,
+        8 => Kind.TextStates,
+        9 => Kind.Error,
+        10 => Kind.DecodeVideo,
+        11 => Kind.Canvas,
+        12 => Kind.Release,
+        13 => Kind.OpenSession,
+        14 => Kind.SessionReady,
+        15 => Kind.StepShard,
+        16 => Kind.VelocityPart,
+        17 => Kind.Ready,
+        18 => Kind.CloseSession,
+        19 => Kind.SessionLinks,
+        20 => Kind.PrepareCheckpoint,
+        21 => Kind.DecodeAudio,
+        22 => Kind.Samples,
+        23 => Kind.ShardWrite,
+        24 => Kind.JoinShard,
+        25 => Kind.DecodeWhole,
+        26 => Kind.Frames,
+        _ => fail std.Malformed { at: 6 },
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Header { kind: Kind, request: u64, length: u64 }
+
+@derive(Copy)
+pub struct Decoded<T> { value: T, position: u64 }
+
+pub fn encode_header(value: Header) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(HEADER_BYTES)
+    b.push_u32_le(MAGIC)
+    b.push_u16_le(VERSION)
+    b.push_u16_le(kind_code(value.kind))
+    b.push_u64_le(value.request)
+    b.push_u64_le(value.length)
+    b.push_u64_le(0)
+    b.into_vec()
+}
+
+pub fn decode_header(data: [u8], limit: u64) -> Header fails { std.Malformed } {
+    if data.len() != HEADER_BYTES { fail std.Malformed { at: data.len() } }
+    let r = std.bytes.Reader.new(data)
+    if read32(mut r)? != MAGIC { fail std.Malformed { at: 0 } }
+    if read16(mut r)? != VERSION { fail std.Malformed { at: 4 } }
+    let kind = decode_kind(read16(mut r)?)?
+    let request = read64(mut r)?
+    let length = read64(mut r)?
+    if length > limit { fail std.Malformed { at: 16 } }
+    Header { kind, request, length }
+}
+
+priv fn read8(mut r: std.bytes.Reader) -> u8 fails { std.Malformed } {
+    let .Some(n) = r.u8() else { fail std.Malformed { at: r.pos() } }
+    n
+}
+
+priv fn read16(mut r: std.bytes.Reader) -> u16 fails { std.Malformed } {
+    let .Some(n) = r.u16_le() else { fail std.Malformed { at: r.pos() } }
+    n
+}
+
+priv fn read32(mut r: std.bytes.Reader) -> u32 fails { std.Malformed } {
+    let .Some(n) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+    n
+}
+
+priv fn read64(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } {
+    let .Some(n) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    n
+}
+
+priv fn put_count(mut b: std.bytes.Bytes, n: u64) fails { std.Malformed } {
+    if n > 0xffffffff { fail std.Malformed { at: b.len() } }
+    b.push_u32_le(n.to_u32())
+}
+
+priv fn count(mut r: std.bytes.Reader, minimum: u64) -> u64 fails { std.Malformed } {
+    let n = read32(mut r)?.to_u64()
+    if n > r.remaining() / minimum { fail std.Malformed { at: r.pos() } }
+    n
+}
+
+priv fn put_string(mut b: std.bytes.Bytes, s: str) fails { std.Malformed } {
+    put_count(mut b, s.len())?
+    b.push_str(s)
+}
+
+priv fn read_string(mut r: std.bytes.Reader) -> str fails { std.Malformed } {
+    let n = read32(mut r)?.to_u64()
+    let .Some(data) = r.take(n) else { fail std.Malformed { at: r.pos() } }
+    std.text.from_utf8_slice(data)?
+}
+
+priv fn paths(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } {
+    let n = read8(mut r)?.to_u64()
+    if n > RDMA_PATHS { fail std.Malformed { at: r.pos() - 1 } }
+    n
+}
+
+priv fn read_addresses(mut r: std.bytes.Reader) -> Vec<[u8; 26]> fails { std.Malformed } {
+    let result: Vec<[u8; 26]> = []
+    let n = paths(mut r)?
+    for _ in 0..n {
+        let address: [u8; 26] = [0; 26]
+        for i in 0..RDMA_ADDRESS_BYTES { address[i] = read8(mut r)? }
+        result.push(address)
+    }
+    result
+}
+
+priv fn put_addresses(mut b: std.bytes.Bytes, addresses: Vec<[u8; 26]>) fails { std.Malformed } {
+    if addresses.len() > RDMA_PATHS { fail std.Malformed { at: b.len() } }
+    b.push_byte(addresses.len().to_u8())
+    for address in addresses { b.push_bytes(address) }
+}
+
+pub const DENSE: u8 = 0
+pub const SOL: u8 = 1
+pub const VSA: u8 = 2
+pub const KEYFRAME: u8 = 0
+pub const REFERENCE_PICTURE: u8 = 1
+pub const REFERENCE_VIDEO: u8 = 2
+pub const REFERENCE_AUDIO: u8 = 3
+pub const ADAPTER: u8 = 0
+pub const MERGE: u8 = 1

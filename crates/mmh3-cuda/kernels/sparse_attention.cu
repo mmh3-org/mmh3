@@ -302,11 +302,9 @@ int launch_route(const Mmh3SparseWorkspace &workspace, int tokens, int blocks, i
         }
     }
     static Mmh3SharedMemoryLimit limit;
-    if (shared > 48 * 1024) {
-        const cudaError_t status = mmh3_raise_shared_memory(limit, route_kernel<QUERIES>, shared);
-        if (status != cudaSuccess) {
-            return static_cast<int>(status);
-        }
+    const cudaError_t status = mmh3_raise_shared_memory(limit, route_kernel<QUERIES>, shared);
+    if (status != cudaSuccess) {
+        return static_cast<int>(status);
     }
     route_kernel<QUERIES>
         <<<dim3((blocks + QUERIES - 1) / QUERIES, heads), THREADS, shared, stream>>>(

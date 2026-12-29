@@ -1,0 +1,128 @@
+namespace h3vae
+
+struct Grid {
+    rows: Vec<Axis>, cols: Vec<Axis>, frames: u64, height: u64, width: u64
+}
+
+fn indices(grid: Grid, d: Decoder, chunk: u64, start: u64, batch: u64) -> Vec<u32> {
+    let values = Vec.with_capacity<u32>(d.frames * d.height * d.width * batch)
+    for t in 0..d.frames {
+        let frame = chunk * 5 + t
+        if frame >= grid.frames { frame = grid.frames - 1 }
+        for y in 0..d.height {
+            for x in 0..d.width {
+                for i in start..(start + batch) {
+                    let top = grid.rows[i / grid.cols.len()].start
+                    let left = grid.cols[i % grid.cols.len()].start
+                    values.push(((frame * grid.height + top + y) * grid.width + left + x).to_u32())
+                }
+            }
+        }
+    }
+    values
+}
+
+fn canvas(mut g: h3graph.Graph, grid: Grid, d: Decoder, latent: h3graph.Buffer, chunk: u64, limit: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let frames = d.frames * d.patch
+    let out = g.empty(3, frames * grid.height * grid.width * 256)?
+    let previous = Vec.with_capacity<h3graph.Buffer>(grid.cols.len())
+    let left = out
+    let count = grid.rows.len() * grid.cols.len()
+    let first: u64 = 0
+    while first < count {
+        let batch = if limit < count - first { limit } else { count - first }
+        let map = g.words(indices(grid, d, chunk, first, batch))?
+        let rows = g.empty(map.len(), latent.cols)?
+        g.run("gather_indexed_rows", [latent, map, rows],
+            [rows.rows.to_u32(), (rows.cols / 4).to_u32()], rows.len() / 4, false)?
+        let decoded = tiles(mut g, d, rows, batch)?
+        for i in 0..batch {
+            let row = (first + i) / grid.cols.len()
+            let col = (first + i) % grid.cols.len()
+            let tile = if batch == 1 { decoded } else { g.slice(decoded, i * 3, 3, 0, decoded.cols)? }
+            if col == 0 { left = tile }
+            if row == 0 { previous.push(tile) }
+            let y = grid.rows[row]
+            let x = grid.cols[col]
+            let n = 3 * frames * y.kept * x.kept * 256
+            g.run("video_blend_tile", [tile, previous[col], left, out], [
+                n.to_u32(), (grid.width * 16).to_u32(), (grid.height * 16).to_u32(),
+                (d.height * 16).to_u32(), (d.width * 16).to_u32(),
+                (y.start * 16).to_u32(), (x.start * 16).to_u32(),
+                (y.kept * 16).to_u32(), (x.kept * 16).to_u32(),
+                (y.overlap * 16).to_u32(), (x.overlap * 16).to_u32()
+            ], n, false)?
+            previous[col] = tile
+            left = tile
+        }
+        first += batch
+    }
+    out
+}
+
+fn write(mut g: h3graph.Graph, source: h3graph.Buffer, tail: h3graph.Buffer, out: h3graph.Buffer,
+    plane: u64, position: u64, first: u64, length: u64, blend: bool) fails { h3graph.Problem } {
+    let total = out.cols / plane
+    if position >= total { return }
+    let count = if length < total - position { length } else { total - position }
+    let n = count * plane * 3
+    let flag: u32 = if blend { 1 } else { 0 }
+    g.run("video_write_frames", [source, tail, out], [
+        n.to_u32(), plane.to_u32(), (source.cols / plane).to_u32(), total.to_u32(),
+        first.to_u32(), count.to_u32(), flag, position.to_u32()
+    ], n, false)?
+}
+
+@derive(Copy)
+struct Geometry { time: Time, plane: u64, patch: u64 }
+
+fn geometry(frames: u64, height: u64, width: u64, patch: u64) -> Geometry fails { h3graph.Problem } {
+    if frames == 0 || frames > 4294967295 || height == 0 || width == 0 ||
+        (patch != 4 && (patch != 1 || frames != 1)) {
+        fail h3graph.Problem { message: "invalid VAE dimensions or patch" }
+    }
+    let time = temporal(frames)
+    if height > 4294967295 / 3 / 256 / width / time.tokens / patch {
+        fail h3graph.Problem { message: "VAE canvas exceeds device limits" }
+    }
+    Geometry { time, plane: height * width * 256, patch }
+}
+
+/// Supply FP32 canvases in chunk order, latent dimensions and patch length
+/// (4 for video, 1 for pictures). No checkpoint is needed.
+pub fn blend_canvases(mut g: h3graph.Graph, canvases: [h3graph.Buffer], frames: u64,
+    height: u64, width: u64, patch: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let layout = geometry(frames, height, width, patch)?
+    let cols = layout.time.tokens * patch * layout.plane
+    if canvases.len() != layout.time.chunks {
+        fail h3graph.Problem { message: "invalid VAE canvas count" }
+    }
+    for source in canvases {
+        if source.rows != 3 || source.cols != cols || source.bytes != 12 * cols {
+            fail h3graph.Problem { message: "invalid FP32 VAE canvas" }
+        }
+    }
+    let out = g.empty(3, layout.time.frames * layout.plane)?
+    let tail = out
+    for chunk in 0..layout.time.chunks {
+        tail = append_canvas(mut g, layout, canvases[chunk], tail, out, chunk)?
+    }
+    out
+}
+
+fn append_canvas(mut g: h3graph.Graph, layout: Geometry, source: h3graph.Buffer, tail: h3graph.Buffer,
+    out: h3graph.Buffer, chunk: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let plane = layout.plane
+    if layout.time.tokens == 1 {
+        write(mut g, source, source, out, plane, 0, layout.patch - 1, 1, false)?
+        return source
+    }
+    let position = chunk * 17
+    let previous = if chunk == 0 { source } else { tail }
+    write(mut g, source, previous, out, plane, position, 3, 17, chunk > 0)?
+    if chunk + 1 == layout.time.chunks {
+        write(mut g, source, source, out, plane, position + 17, 23, 5, false)?
+        return source
+    }
+    g.slice(source, 0, 3, 23 * plane, 5 * plane)?
+}

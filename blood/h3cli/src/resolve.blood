@@ -1,0 +1,176 @@
+namespace h3cli
+
+pub const IMAGE_DIT_FILE: str = "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors"
+pub const DIT_FILE: str = "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+pub const REFERENCE_DIT_FILE: str = "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+pub const IMAGE_VAE_FILE: str = "vae/minimax_h3_image_vae_fp16.safetensors"
+pub const VIDEO_VAE_FILE: str = "vae/minimax_h3_video_vae_fp16.safetensors"
+pub const VIDEO_VAE_INT8_FILE: str = "vae/minimax_h3_video_vae_int8_convrot.safetensors"
+pub const AUDIO_VAE_FILE: str = "vae/minimax_h3_audio_vae_fp32.safetensors"
+pub const TEXT_ENCODER_FILE: str = "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+pub const VEDA_PREDICTOR_FILE: str = "veda/minimax_h3_t2va_veda_8nfe_600step_preview_fp8.safetensors"
+
+pub fn dit_file(o: Options) -> str {
+    if o.command == "image" { return IMAGE_DIT_FILE }
+    if !o.references.is_empty() || !o.reference_audio.is_empty() || !o.reference_video.is_empty() { return REFERENCE_DIT_FILE }
+    DIT_FILE
+}
+
+pub fn attention_method(o: Options, vsa_gates: bool) -> str {
+    if !o.attention.is_empty() { return o.attention.clone() }
+    if vsa_gates { "vsa" } else { "dense" }
+}
+
+pub fn repository_root() -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("MMH3_ROOT") ?? "."
+    if root.is_empty() { "." } else { root }
+}
+
+pub fn models_directory(o: Options) -> Option<str> needs { std.sys.Env } {
+    if o.raw.contains("models") { return .Some(o.models.clone()) }
+    std.sys.Env.var("MMH3_MODELS")
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn adapter(root: Option<str>, name: str, value: str) -> str needs { std.sys.Fs } fails { Error } {
+    if exists(value) { return value.clone() }
+    if root is .Some(dir) && !value.starts_with("/") {
+        let dirs: Vec<str> = match name {
+            "latent-upscaler" => ["latent_upscale_models"],
+            "lora" => ["loras"],
+            _ => ["patches", "loras"],
+        }
+        for folder in dirs {
+            let path = std.path.join(std.path.join(dir, folder), value)
+            if exists(path) { return path }
+        }
+    }
+    fail bad("cannot find --$name $value")
+}
+
+pub fn model_path_in(o: Options, name: str, root: Option<str>) -> str needs { std.sys.Fs } fails { Error } {
+    if name == "patch" || name == "lora" || name == "dwd" || name == "latent-upscaler" {
+        let v = o.raw.get(name) ?? return ""
+        return adapter(root, name, v)?
+    }
+    let file = match name {
+        "dit" => dit_file(o),
+        "text-encoder" => TEXT_ENCODER_FILE,
+        "vae" => IMAGE_VAE_FILE,
+        "video-vae" => VIDEO_VAE_FILE,
+        "audio-vae" => AUDIO_VAE_FILE,
+        "veda-predictor" => VEDA_PREDICTOR_FILE,
+        _ => fail bad("unknown model $name"),
+    }
+    if o.raw.lookup(name) is .Some(path) { return path.clone() }
+    let .Some(dir) = root else { fail bad("give --$name, --models or MMH3_MODELS") }
+    if name == "video-vae" {
+        let int8 = std.path.join(dir, VIDEO_VAE_INT8_FILE)
+        if exists(int8) { return int8 }
+    }
+    std.path.join(dir, file)
+}
+
+pub fn model_path(o: Options, name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    model_path_in(o, name, models_directory(o))?
+}
+
+pub fn resolve_models(move o: Options) -> Options needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let root = models_directory(o)
+    o.models = root.clone() ?? ""
+    o.dit = model_path_in(o, "dit", root)?
+    if !o.raw.contains("context") { o.text_encoder = model_path_in(o, "text-encoder", root)? }
+    if o.command == "image" { o.vae = model_path_in(o, "vae", root)? }
+    else {
+        o.video_vae = model_path_in(o, "video-vae", root)?
+        o.audio_vae = model_path_in(o, "audio-vae", root)?
+    }
+    if o.attention == "veda" { o.veda_predictor = model_path_in(o, "veda-predictor", root)? }
+    o.lora = model_path_in(o, "lora", root)?
+    o.dwd = model_path_in(o, "dwd", root)?
+    o.patch = if o.raw.contains("dwd") { o.dwd.clone() } else { model_path_in(o, "patch", root)? }
+    o.latent_upscaler = model_path_in(o, "latent-upscaler", root)?
+    o
+}
+
+pub fn read_prompt(o: Options) -> str needs { std.sys.Fs } fails { Error } {
+    if !o.raw.contains("prompt-file") { return o.prompt.clone() }
+    std.sys.Fs.read_text(o.prompt_file) ?? fail bad("cannot read UTF-8 --prompt-file")
+}
+
+pub fn read_token(o: Options) -> str needs { std.sys.Fs } fails { Error } {
+    if !o.raw.contains("token") { return "" }
+    let token = std.sys.Fs.read_text(o.token_file) ?? fail bad("cannot read UTF-8 --token")
+    token.trim().clone()
+}
+
+priv fn check_file(path: str) needs { std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.stat(path) ?? fail bad("cannot access $path")
+    if stat.kind != .File { fail bad("expected a file at $path") }
+}
+
+pub fn check_media(o: Options) needs { std.sys.Fs } fails { Error } {
+    for key in ["context", "first-frame", "last-frame"] {
+        if o.raw.lookup(key) is .Some(path) { check_file(path)? }
+    }
+    for path in o.references { check_file(path)? }
+    for path in o.reference_video { check_file(path)? }
+    for path in o.reference_audio { check_file(path)? }
+}
+
+pub struct Precision {
+    pub attention: str,
+    pub linear: str,
+}
+
+pub fn local_precision(o: Options, backend: str, tensor_ops: bool) -> Precision fails { Error } {
+    if backend == "metal" {
+        if o.lora_mode != "adapter" { fail bad("Metal requires --lora-mode adapter") }
+        return Precision {
+            attention: choice(o.raw, "attention-precision", if tensor_ops { "fp16" } else { "fp32" }, ["fp16","fp32","int8-fp16"])?,
+            linear: choice(o.raw, "linear-precision", if tensor_ops { "int8" } else { "mps-fp16" }, ["fp32","fp16","int8","mps-fp16"])?,
+        }
+    }
+    if backend != "cuda" { fail bad("expected metal or cuda") }
+    if !o.seeds.is_empty() { fail bad("--seeds requires Metal") }
+    let attention = choice(o.raw, "attention-precision", "bf16", ["bf16","int8-fp8"])?
+    if o.attention == "veda" && attention != "bf16" { fail bad("CUDA Veda requires bf16") }
+    Precision { attention, linear: choice(o.raw, "linear-precision", "int8", ["int8","nvfp4"])? }
+}
+
+pub fn selected_cards(requested: [u64], count: u64) -> Vec<u64> fails { Error } {
+    let cards = requested.to_vec()
+    if cards.is_empty() { for i in 0..count { cards.push(i) } }
+    for card in cards { if card >= count { fail bad("device $card is unavailable") } }
+    cards
+}
+
+pub fn device_ids(o: Options, count: u64) -> Vec<u64> fails { Error } {
+    let cards = selected_cards(o.devices,count)?
+    if o.raw.contains("dwd") && cards.len() != 1 { fail bad("--dwd needs one local device") }
+    if cards.is_empty() && (o.command == "image" || o.raw.contains("local-worker") || o.workers.is_empty()) { fail bad("no local device available") }
+    cards
+}
+
+pub fn Options.half_attention(o: Options) -> bool { o.attention_precision != "fp32" }
+
+pub fn graph_precision(o: Options, backend: str, tensor_ops: bool) -> Precision fails { Error } {
+    if !tensor_ops { fail bad("the graph requires INT8 tensor operations") }
+    if backend != "cuda" && backend != "metal" { fail bad("unknown graph backend $backend") }
+    if o.lora_mode != "adapter" { fail bad("the graph requires --lora-mode adapter") }
+    let attention = if o.attention_precision.is_empty() { "fp16" } else { o.attention_precision.clone() }
+    match attention {
+        "fp16" | "fp32" | "int8-fp16" => ()
+        "bf16" | "int8-fp8" => {
+            if (backend != "cuda" && !o.remote_cuda_steps()) ||
+                !(o.attention.is_empty() || o.attention == "dense" || o.attention == "sol" || o.attention == "vsa") {
+                fail bad("$attention requires CUDA denoising with dense, Sol or VSA attention")
+            }
+        }
+        _ => fail bad("unsupported graph attention precision $attention")
+    }
+    Precision { attention, linear: choice(o.raw, "linear-precision", "int8", ["int8"])? }
+}

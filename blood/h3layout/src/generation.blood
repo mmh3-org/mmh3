@@ -1,0 +1,43 @@
+namespace h3layout
+
+pub const FPS: u64 = 24
+pub const AUDIO_LATENTS_PER_SECOND: u64 = 40
+pub const VIDEO_LATENT_CHANNELS: u64 = 24
+pub const AUDIO_LATENT_CHANNELS: u64 = 32
+pub const AUDIO_CHANNELS: u64 = 2
+pub const CANVAS_MULTIPLE: u64 = 32
+
+@derive(Copy)
+pub struct GenerationShape {
+    width: u64, height: u64, frames: u64, latent_frames: u64, audio_frames: u64
+}
+
+pub fn GenerationShape.image(width: u64, height: u64) -> GenerationShape fails { std.Malformed } {
+    if width == 0 || width % CANVAS_MULTIPLE != 0 { fail std.Malformed { at: 0 } }
+    if height == 0 || height % CANVAS_MULTIPLE != 0 { fail std.Malformed { at: 1 } }
+    GenerationShape { width, height, frames: 1, latent_frames: 1, audio_frames: 0 }
+}
+
+pub fn GenerationShape.new(width: u64, height: u64, frames: u64) -> GenerationShape fails { std.Malformed } {
+    let shape = GenerationShape.image(width, height)?
+    let chunks = if frames <= 5 { 0 } else { (frames - 6) / 17 + 1 }
+    if chunks > (std.u64.MAX - 5) / 17 { fail std.Malformed { at: 2 } }
+    shape.frames = chunks * 17 + 5
+    shape.latent_frames = chunks * 5 + 2
+    let audio = shape.frames.to_f64() / FPS.to_f64() * AUDIO_LATENTS_PER_SECOND.to_f64()
+    if audio >= std.u64.MAX.to_f64() { fail std.Malformed { at: 2 } }
+    shape.audio_frames = audio.round_ties_even().to_u64()
+    shape
+}
+
+pub fn GenerationShape.video_latent_shape(s: GenerationShape) -> Vec<u64> {
+    [VIDEO_LATENT_CHANNELS, s.latent_frames, s.height / 16, s.width / 16]
+}
+
+pub fn GenerationShape.audio_latent_shape(s: GenerationShape) -> Vec<u64> {
+    [if s.frames == 1 { 0 } else { AUDIO_LATENT_CHANNELS }, AUDIO_CHANNELS, s.audio_frames]
+}
+
+pub fn GenerationShape.layout(s: GenerationShape, text_tokens: u64) -> PackedLayout {
+    PackedLayout.text_to_video(text_tokens, s.latent_frames, s.height / 16, s.width / 16, s.audio_frames)
+}

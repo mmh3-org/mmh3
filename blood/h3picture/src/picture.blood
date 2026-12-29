@@ -1,0 +1,77 @@
+namespace h3picture
+
+priv fn validate(p: h3media.Picture) {
+    assert p.width > 0 && p.height > 0 && p.pixels.len() == 3*p.width*p.height
+}
+
+priv fn byte(x: f32) -> u8 {
+    if x >= 255.0 { return 255 }
+    if x > 0.0 { return x.to_u64().to_u8() }
+    0
+}
+
+pub fn rgb8(p: h3media.Picture) -> Vec<u8> {
+    validate(p)
+    let n = p.width*p.height
+    let data = Vec.with_capacity<u8>(3*n)
+    for i in 0..n {
+        for c in 0..3 { data.push(byte(p.pixels[c*n+i]*255.0)) }
+    }
+    data
+}
+
+pub fn from_rgb8(data: [u8], w: u64, h: u64) -> h3media.Picture {
+    assert w > 0 && h > 0 && data.len() == w*h*3
+    let pixels = Vec.with_capacity<f32>(data.len())
+    for c in 0..3 {
+        for i in 0..(w*h) { pixels.push(data[3*i+c].to_f32()/255.0) }
+    }
+    h3media.Picture { width: w, height: h, pixels }
+}
+
+pub fn to_tensor(p: h3media.Picture) -> Vec<f32> {
+    validate(p)
+    let n = p.width*p.height
+    let data = Vec.with_capacity<f32>(3*n)
+    for i in 0..n {
+        for c in 0..3 { data.push(p.pixels[c*n+i]) }
+    }
+    data
+}
+
+priv fn crop_at(p: h3media.Picture, w: u64, h: u64, left: u64, top: u64) -> h3media.Picture {
+    validate(p)
+    assert left+w <= p.width && top+h <= p.height
+    let pixels = Vec.with_capacity<f32>(3*w*h)
+    for c in 0..3 {
+        for y in top..(top+h) {
+            let start = (c*p.height+y)*p.width+left
+            for x in 0..w { pixels.push(p.pixels[start+x]) }
+        }
+    }
+    h3media.Picture { width: w, height: h, pixels }
+}
+
+pub fn crop(p: h3media.Picture, w: u64, h: u64) -> h3media.Picture {
+    crop_at(p, w, h, 0, 0)
+}
+
+pub fn fit(p: h3media.Picture, w: u64, h: u64, stretch: bool) -> h3media.Picture {
+    if stretch { return resize(p, w, h) }
+    let scale = (w.to_f64()/p.width.to_f64()).max(h.to_f64()/p.height.to_f64())
+    let cw = std.num.max(w, nearest(p.width.to_f64()*scale))
+    let ch = std.num.max(h, nearest(p.height.to_f64()*scale))
+    let covered = resize(p, cw, ch)
+    crop_at(covered, w, h, (cw-w)/2, (ch-h)/2)
+}
+
+pub struct EditReference { pub encoded: h3media.Picture, pub vision: h3media.Picture }
+
+pub fn edit_reference(p: h3media.Picture) -> Option<EditReference> {
+    if p.width < 32 || p.height < 32 { return .None }
+    let (w,h) = bound_short_edge(p.width,p.height,1024,2048,32)
+    let encoded = crop(resize(p,w,h),w/16*16,h/16*16)
+    let (x,y) = bound_short_edge(p.width,p.height,1024,1024,32)
+    let (vw,vh) = vision_size(x,y,32,65536,16777216)
+    .Some(EditReference { encoded, vision: resize(p,vw,vh) })
+}

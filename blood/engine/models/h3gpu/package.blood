@@ -1,0 +1,17 @@
+Package {
+    name: "h3gpu"
+    entry: "h3gpu.probe.main"
+    deps: [Dep { name: "h3graph" }]
+    ffi: Ffi {
+        symbols: ["mmh3_gpu_*", "mmh3_bench_mma_peak", "mmh3_bench_memory_copy", "open", "pread", "close"]
+        macos: Link {
+            libs: ["mmh3gpu"]
+            lib_dirs: ["lib"]
+            ld_flags: ["-L/usr/lib/swift", "-Wl,-rpath,/usr/lib/swift"]
+        }
+        linux: Link {
+            libs: ["mmh3gpu", "cudart", "cublas", "stdc++"]
+            lib_dirs: ["lib"]
+        }
+    }
+}

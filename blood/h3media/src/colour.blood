@@ -1,0 +1,93 @@
+namespace h3media
+
+@derive(Copy)
+struct Matrix { red: f32, blue: f32, full: bool }
+
+fn colour(name: str, full: bool, height: u64) -> Matrix {
+    let (red, blue) = match name {
+        "bt709" => (0.2126f32, 0.0722f32)
+        "bt470bg" | "smpte170m" => (0.299f32, 0.114f32)
+        "smpte240m" => (0.212f32, 0.087f32)
+        "bt2020nc" | "bt2020c" => (0.2627f32, 0.0593f32)
+        _ => if height > 576 { (0.2126f32, 0.0722f32) } else { (0.299f32, 0.114f32) }
+    }
+    Matrix { red, blue, full }
+}
+
+fn code(value: f32) -> f32 { (value.max(0.0).min(1.0) * 255.0).round() / 255.0 }
+
+// The model shares chroma across a 2 by 2 block. Converting through a decoder's
+// RGB output can interpolate chroma and move a reference across a token boundary.
+fn frame420(data: [u8], width: u64, height: u64, m: Matrix) -> Picture fails { Error } {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 ||
+        width > data.len() / height || data.len() != width * height / 2 * 3 {
+        fail bad("invalid 4:2:0 frame")
+    }
+    let plane = width * height
+    let green = 1.0 - m.red - m.blue
+    let to_red = 2.0 * (1.0 - m.red)
+    let to_blue = 2.0 * (1.0 - m.blue)
+    let from_red = to_red * m.red / green
+    let from_blue = to_blue * m.blue / green
+    let offset: f32 = if m.full { 0.0 } else { 16.0 }
+    let scale: f32 = if m.full { 255.0 } else { 219.0 }
+    let chroma: f32 = if m.full { 255.0 } else { 224.0 }
+    let pixels = Vec.filled<f32>(plane * 3, 0.0)
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x
+            let j = plane + (y / 2) * (width / 2) + x / 2
+            let luma = (data[i].to_f32() - offset) / scale
+            let u = (data[j].to_f32() - 128.0) / chroma
+            let v = (data[j + plane / 4].to_f32() - 128.0) / chroma
+            pixels[i] = code(luma + to_red * v)
+            pixels[plane+i] = code(luma - from_blue * u - from_red * v)
+            pixels[2*plane+i] = code(luma + to_blue * u)
+        }
+    }
+    Picture { width, height, pixels: move pixels }
+}
+
+fn video_frames(file: str, count: u64) -> Vec<Picture> needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let info = probe(file, "v:0", "width,height,pix_fmt,color_range,color_space")?
+    let fields = info.split("\n")
+    if fields.len() < 3 { fail bad("missing video dimensions") }
+    let w = std.num.parse_u64(fields[0]) ?? 0
+    let h = std.num.parse_u64(fields[1]) ?? 0
+    if w == 0 || h == 0 || w > 89478485 / h { fail bad("invalid clip dimensions") }
+    let frames = Vec.new<Picture>()
+    if w % 2 == 0 && h % 2 == 0 && (fields[2] == "yuv420p" || fields[2] == "yuvj420p") {
+        let full = fields[2] == "yuvj420p" || (fields.len() >= 4 && fields[3] == "pc")
+        let m = colour(if fields.len() >= 5 { fields[4] } else { "" }, full, h)
+        let size = w * h / 2 * 3
+        let data = decode(["-nostdin","-v","error","-protocol_whitelist","file","-noautorotate","-i",file.clone(),
+            "-map","0:v:0","-frames:v","$count","-fps_mode","passthrough","-pix_fmt",fields[2].clone(),
+            "-threads","1","-c:v","rawvideo","-f","rawvideo","-"], 268435456)?
+        if data.len() % size != 0 || data.len() / size > count { fail bad("invalid raw video length") }
+        for i in 0..(data.len() / size) {
+            frames.push(frame420(data[i*size..(i+1)*size], w, h, m)?)
+        }
+    } else {
+        let data = pictures(file, count)?
+        let i: u64 = 0
+        while i < data.len() {
+            if frames.len() >= count { fail bad("too many frames") }
+            let pic = picture(data, mut i)?
+            if pic.width != w || pic.height != h { fail bad("clip dimensions changed") }
+            frames.push(move pic)
+        }
+    }
+    frames
+}
+
+test "clip conversion uses the stream matrix and honours full and limited ranges" {
+    let grey = frame420([16, 235, 126, 16, 128, 128], 2, 2, colour("unknown", false, 480))?
+    assert grey.pixels[0] == 0.0 && grey.pixels[1] == 1.0 && grey.pixels[4] == 0.0
+    let full = frame420([16, 235, 126, 16, 128, 128], 2, 2, colour("bt709", true, 1080))?
+    assert full.pixels[0] == 16.0 / 255.0 && full.pixels[1] == 235.0 / 255.0
+    let red = frame420([81, 81, 81, 81, 90, 240], 2, 2, colour("bt470bg", false, 1080))?
+    assert red.pixels[0] == 254.0 / 255.0 && red.pixels[4] == 0.0 && red.pixels[8] == 0.0
+    assert colour("", false, 720).red == colour("bt709", false, 128).red
+    let short = try { let _ = frame420([0, 0], 2, 2, colour("", true, 2))?; false } catch { Error { .. } => true }
+    assert short
+}

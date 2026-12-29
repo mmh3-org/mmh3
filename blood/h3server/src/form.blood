@@ -1,0 +1,115 @@
+namespace h3server
+
+fn among(key: str, options: [str]) -> bool {
+    for name in options { if key == name { return true } }
+    false
+}
+
+fn allowed(key: str, image: bool) -> bool {
+    if among(key, ["prompt","prompt-file","reference","width","height","seed","attention-precision","attention","sparse-tau","sparse-start","draft-steps","latent-upscaler","steps","patch","lora","lora-strength","lora-mode"]) { return true }
+    if image { return among(key, ["min-generation-area","renoise-sigma","shift"]) }
+    among(key, ["context","frames","first-frame","last-frame","reference-audio","reference-video","schedule","sampler","shift-video","shift-audio","dwd","linear-precision","vsa-sparsity","veda-predictor","veda-sparsity","veda-reference-sparsity"])
+}
+
+fn safe(name: str) -> bool {
+    !name.is_empty() && !name.starts_with(".") && !name.contains("/") && !name.contains("\\") && !name.contains("\0")
+}
+
+fn model(models: str, key: str, value: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !safe(value) || models.is_empty() { fail bad("invalid model name or missing models directory for $key") }
+    let dirs: Vec<str> = match key {
+        "latent-upscaler" => ["latent_upscale_models"],
+        "lora" => ["loras"],
+        "veda-predictor" => ["."],
+        _ => ["patches","loras"]
+    }
+    for d in dirs {
+        let path = "$models/$d/$value"
+        let stat = std.sys.Fs.stat(path) ?? continue
+        if stat.kind == .File { return path }
+    }
+    fail bad("model not found for $key")
+}
+
+fn headers(lines: [str]) -> Map<str,str> fails { Error } {
+    let fields = Map.new<str,str>()
+    for line in lines {
+        let at = line.find(":") ?? fail bad("invalid header")
+        let key = std.text.ascii_lower_str(line[0..at].clone())
+        if key.is_empty() || key.trim() != key || fields.contains(key) { fail bad("invalid or duplicate header") }
+        fields.insert(key.clone(), line[at+1..].trim().clone())
+    }
+    fields
+}
+
+fn parameter(parts: [str], key: str) -> Option<str> {
+    let prefix = "$key="
+    for part in parts {
+        let p = part.trim()
+        if p.starts_with(prefix) {
+            let v = p[prefix.len()..]
+            if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { return .Some(v[1..v.len()-1].clone()) }
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+fn form(c: Config, image: bool, dir: str, content: str, body: [u8]) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let parts = content.split(";")
+    if !content.starts_with("multipart/form-data;") { fail bad("expected multipart/form-data") }
+    let boundary = parameter(parts, "boundary") ?? fail bad("missing boundary")
+    if boundary.is_empty() || boundary.len() > 70 || boundary.contains("\r") || boundary.contains("\n") { fail bad("invalid boundary") }
+    let marker = "\r\n--$boundary"
+    let args = if image { c.image.clone() } else { c.video.clone() }
+    if std.bytes.find(body, 0, body.len(), "--$boundary") != 0 || body.is_empty() { fail bad("missing first boundary") }
+    let pos = boundary.len()+2
+    let has_source = false
+    while pos+2 <= body.len() {
+        if body[pos] == 45 && body[pos+1] == 45 {
+            if !has_source { fail bad("missing prompt source") }
+            return args
+        }
+        if body[pos] != 13 || body[pos+1] != 10 || args.len() > 512 { fail bad("invalid form") }
+        pos += 2
+        let end = std.bytes.find(body, pos, body.len(), "\r\n\r\n")
+        if end == body.len() || end-pos > 8192 { fail bad("invalid part headers") }
+        let head = std.text.from_utf8_slice(body[pos..end]) ?? fail bad("invalid part encoding")
+        let fields = headers(head.split("\r\n"))?
+        let disposition = fields.get("content-disposition") ?? fail bad("missing disposition")
+        if !disposition.starts_with("form-data;") { fail bad("invalid disposition") }
+        let params = disposition.split(";")
+        let key = parameter(params, "name") ?? fail bad("missing name")
+        if !allowed(key, image) { fail bad("unsupported option $key") }
+        if among(key, ["prompt","prompt-file","context"]) {
+            if has_source { fail bad("give only one prompt source") }
+            has_source = true
+        }
+        let upload = among(key, ["prompt-file","context","first-frame","last-frame","reference","reference-video","reference-audio"])
+        let file = parameter(params, "filename")
+        if file.is_some() != upload { fail bad("incorrect field type for $key") }
+        pos = end+4
+        let stop = std.bytes.find(body, pos, body.len(), marker)
+        if stop == body.len() { fail bad("unterminated field") }
+        let data = body[pos..stop]
+        let value = ""
+        if file is .Some(name) {
+            if !safe(name) || name.len() > 200 { fail bad("invalid upload name") }
+            value = "$dir/input-${args.len()}-$name"
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_bytes(data)
+            std.sys.Fs.write(value, std.bytes.Bytes.into_vec(move bytes))?
+        } else {
+            if data.len() > 1048576 { fail bad("field too long") }
+            value = std.text.from_utf8_slice(data) ?? fail bad("invalid text")
+            if value.contains("\0") || value.starts_with("--") { fail bad("invalid value for $key") }
+            if among(key, ["patch","dwd","lora","latent-upscaler","veda-predictor"]) {
+                value = model(c.models,key,value)?
+            }
+        }
+        args.push("--$key")
+        args.push(move value)
+        pos = stop + marker.len()
+    }
+    fail bad("incomplete multipart body")
+}

@@ -1,0 +1,68 @@
+namespace h3gpu
+
+pub fn Device.available(d: Device) -> u64 needs { Gpu } fails { h3graph.Problem } {
+    let data = d.memory()?
+    h3graph.working_set(data[0], data[1], 0, d.budget)
+}
+
+/// Times a self-contained graph on the device after one warm-up. Every binding stays
+/// alive across trials, keeping model I/O, input uploads and allocation out of the timing.
+pub fn Device.median_ns(d: Device, g: h3graph.Graph, trials: u64, workspace: u64) -> u64 needs { Gpu } fails { h3graph.Problem } {
+    if trials < 2 || trials > 1000 { fail h3graph.Problem { message: "expected 2 to 1000 trials" } }
+    let _ = g.schedule([])?
+    let available = d.available()?
+    if !trial_fits(g, available, workspace) {
+        fail h3graph.Problem { message: "timing buffers exceed the device working set" }
+    }
+    let handles = Vec.filled<u64>(g.last.len(),0)
+    defer clear(d,handles,Vec.filled<bool>(handles.len(),false))
+    for op in g.ops {
+        if op is .Bind { buf, source } {
+            handles[buf.index()] = grab(d,buf.bytes,.Host,source,Map.new(),{ => false })?
+        }
+    }
+    let times = Vec.new<u64>()
+    let ids = Vec.with_capacity<u64>(30)
+    d.sync()?
+    for trial in 0..trials {
+        let start = std.perf.now_ns()
+        for i in 0..g.ops.len() {
+            if g.ops[i] is .Bind { .. } { continue }
+            submit(d,g.ops[i],handles,mut ids,i)?
+        }
+        d.sync()?
+        if trial > 0 { times.push(std.perf.now_ns()-start) }
+    }
+    times.sort()
+    let ns = times[times.len()/2]
+    if ns == 0 { fail h3graph.Problem { message: "zero execution time" } }
+    ns
+}
+
+fn trial_fits(g: h3graph.Graph, available: u64, workspace: u64) -> bool {
+    let bytes = workspace
+    if bytes > available { return false }
+    for op in g.ops {
+        if op is .Bind { buf, .. } {
+            if buf.bytes > available - bytes { return false }
+            bytes += buf.bytes
+        }
+    }
+    true
+}
+
+test "a timed graph holds every binding plus temporary kernel storage" {
+    let g = h3graph.Graph.new()
+    let _ = g.empty(4, 8)?
+    let _ = g.empty(4, 8)?
+    assert !trial_fits(g, 128, 0)
+    assert !trial_fits(g, 256, 1)
+    assert trial_fits(g, 300, 44)
+    assert !trial_fits(g, 300, std.u64.MAX)
+}
+
+test "a failed memory query differs from a full device" {
+    assert (try checked_memory(-1, [0,0])).is_err()
+    let data = checked_memory(0, [1073741824,1073741824])?
+    assert h3graph.working_set(data[0], data[1], 0, 0) == 0
+}

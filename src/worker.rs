@@ -24,7 +24,7 @@ use std::error::Error;
 use std::io::{BufReader, BufWriter};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use std::net::TcpListener;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,6 +39,9 @@ pub const TEXT_ENCODER_ROLE: &str = "text_encoder.h3.int8_convrot";
 pub const AUDIO_VAE_ROLE: &str = "audio_vae.h3.fp32";
 /// Bodies larger than this are refused before they are read.
 const BODY_LIMIT: u64 = 4 << 30;
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+const HELLO_LIMIT: u64 = 1 << 20;
 
 /// Whether the runs this process leads compute consistently, which every worker it asks is told.
 static CONSISTENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -101,10 +104,12 @@ const ROLES: &[(&str, &str)] = &[
 
 /// `host`, `host:port` or an address, with the worker port when none is given.
 pub fn address(text: &str) -> String {
+    if let Ok(ip) = text.parse::<std::net::IpAddr>() {
+        return SocketAddr::new(ip, DEFAULT_PORT).to_string();
+    }
     if text
-        .rsplit(':')
-        .next()
-        .is_some_and(|port| port.parse::<u16>().is_ok())
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
     {
         text.to_owned()
     } else {
@@ -123,7 +128,7 @@ const DIGEST_SAMPLE_BYTES: usize = 64;
 /// two files of the same layout apart: the fl2va and ref2va DiTs have byte-identical headers, so a
 /// digest of the layout alone would name either of them.
 pub fn digest(file: &SafeTensors) -> u64 {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::FileExt;
 
     let layout = worker::digest(file.tensors().iter().map(|tensor| {
         (
@@ -135,9 +140,6 @@ pub fn digest(file: &SafeTensors) -> u64 {
         )
     }));
     let tensors = file.tensors();
-    let Ok(mut handle) = std::fs::File::open(file.path()) else {
-        return layout;
-    };
     let mut hash = layout;
     let mut sample = [0u8; DIGEST_SAMPLE_BYTES];
     for tensor in tensors
@@ -151,10 +153,10 @@ pub fn digest(file: &SafeTensors) -> u64 {
         // From the middle of the tensor, where a pruned or padded file is least likely to hold the
         // zeros that two different checkpoints would share.
         let middle = (bytes / 2 - DIGEST_SAMPLE_BYTES / 2) as u64;
-        if handle
-            .seek(SeekFrom::Start(file.file_offset(tensor) + middle))
+        if file
+            .reader()
+            .read_exact_at(&mut sample, file.file_offset(tensor) + middle)
             .is_err()
-            || handle.read_exact(&mut sample).is_err()
         {
             return layout;
         }
@@ -378,6 +380,33 @@ fn measure_now() -> Option<worker::Speed> {
     None
 }
 
+#[derive(Clone, Copy)]
+enum Transport {
+    Auto,
+    Socket,
+}
+
+impl std::str::FromStr for Transport {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "socket" => Ok(Self::Socket),
+            other => Err(format!("--transport must be auto or socket, not {other}")),
+        }
+    }
+}
+
+impl Transport {
+    fn rdma<T>(self, open: impl FnOnce() -> Option<T>) -> Option<T> {
+        match self {
+            Self::Auto => open(),
+            Self::Socket => None,
+        }
+    }
+}
+
 /// Opens this machine's side of a connection, with one path per RoCE port, or nothing when it has
 /// none.
 fn open_rdma() -> Option<(Rdma, Vec<[u8; worker::RDMA_ADDRESS_BYTES]>)> {
@@ -451,7 +480,7 @@ impl Worker {
     /// to do with a worker that cannot serve what it wants, since nothing here falls back on its
     /// own.
     pub fn connect(address: &str, token: &str) -> Result<Self, Box<dyn Error>> {
-        Self::connect_to(address, token, 0)
+        Self::connect_to(address, token, 0, Transport::Auto)
     }
 
     /// Connects to every slot a worker serves, a connection apiece, in the order of the slots. A
@@ -462,7 +491,7 @@ impl Worker {
         let slots = first.slots();
         let mut workers = vec![first];
         for slot in 1..slots {
-            match Self::connect_to(address, token, slot) {
+            match Self::connect_to(address, token, slot, Transport::Auto) {
                 Ok(worker) => workers.push(worker),
                 Err(error) => eprintln!("warning: worker {address} slot {slot}: {error}"),
             }
@@ -485,7 +514,12 @@ impl Worker {
         }
     }
 
-    fn connect_to(address: &str, token: &str, slot: usize) -> Result<Self, Box<dyn Error>> {
+    fn connect_to(
+        address: &str,
+        token: &str,
+        slot: usize,
+        transport: Transport,
+    ) -> Result<Self, Box<dyn Error>> {
         let address = self::address(address);
         let target = address
             .to_socket_addrs()?
@@ -516,7 +550,7 @@ impl Worker {
             staging: None,
             address,
         };
-        let offered = open_rdma();
+        let offered = transport.rdma(open_rdma);
         let hello = Hello {
             leader: hostname(),
             token: token.to_owned(),
@@ -525,15 +559,22 @@ impl Worker {
             consistent: CONSISTENT.load(std::sync::atomic::Ordering::Relaxed),
             device: slot as u32,
         };
-        let body = worker.call(Kind::Hello, &hello.encode(), &[])?;
-        worker.welcome = Welcome::decode(&body.1)?;
+        let (header, body) = worker.call(Kind::Hello, &hello.encode(), &[])?;
+        if header.kind != Kind::Welcome {
+            return Err("expected a worker welcome".into());
+        }
+        worker.welcome = Welcome::decode(&body)?;
         if worker.welcome.protocol != worker::PROTOCOL {
             return Err(describe_protocol(worker.welcome.protocol, &worker.address).into());
         }
-        worker.rdma = match (offered, worker.welcome.rdma.clone()) {
-            (Some((connection, _)), Some(peer)) => join_rdma(connection, &peer),
-            _ => None,
-        };
+        if let Some(peer) = &worker.welcome.rdma {
+            let (connection, _) = offered.ok_or("unexpected RDMA offer")?;
+            if worker.welcome.transports & worker::TRANSPORT_RDMA == 0 {
+                return Err("worker did not offer registered transfers".into());
+            }
+            worker.rdma =
+                Some(join_rdma(connection, peer).ok_or("cannot pair the worker's RDMA paths")?);
+        }
         Ok(worker)
     }
 
@@ -565,9 +606,11 @@ impl Worker {
         Ok(started.elapsed())
     }
 
-    /// Moves `bytes` and returns the rate in gigabytes a second: over the socket it goes there and
-    /// back, over a reliable connection it is read once, which is how the payloads travel.
+    /// The socket echoes the payload. A registered probe measures one write into the worker.
     pub fn bandwidth(&mut self, bytes: usize) -> Result<(f64, bool), Box<dyn Error>> {
+        if bytes == 0 || bytes as u64 > BODY_LIMIT {
+            return Err("invalid bandwidth measurement size".into());
+        }
         #[cfg(feature = "cuda")]
         if self.reads_remotely() {
             let request = worker::Canvas {
@@ -586,14 +629,25 @@ impl Worker {
                 )
                 .into());
             }
-            let (offer, _) = worker::Canvas::decode(&body)?;
+            let (offer, used) = Canvas::decode(&body)?;
+            if used != body.len()
+                || offer.chunk != 0
+                || offer.bytes != request.bytes
+                || offer.handed != 0
+                || offer.remote_keys.is_empty()
+            {
+                return Err("invalid registered bandwidth offer".into());
+            }
             self.write_from_staging(&offer)?;
             let seconds = started.elapsed().as_secs_f64();
             return Ok(((bytes as f64 / seconds) / 1e9, true));
         }
         let payload = vec![0u8; bytes];
         let started = Instant::now();
-        self.call(Kind::Bandwidth, &[], &payload)?;
+        let (header, echo) = self.call(Kind::Bandwidth, &[], &payload)?;
+        if header.kind != Kind::BandwidthDone || echo.len() != bytes {
+            return Err("invalid bandwidth echo".into());
+        }
         let seconds = started.elapsed().as_secs_f64();
         Ok(((2.0 * bytes as f64 / seconds) / 1e9, false))
     }
@@ -609,12 +663,15 @@ impl Worker {
         payload: &[u8],
     ) -> Result<Peer<'a>, Box<dyn Error>> {
         let (backend, host) = (self.welcome.backend, host_of(&self.address));
+        let ip = self.reader.get_ref().peer_addr()?.ip().to_canonical();
         let Worker { reader, writer, .. } = self;
         worker::send(writer, Kind::OpenSession, 0, &open.encode(), payload)?;
         Ok(Peer {
             rank,
             backend,
             host,
+            ip,
+            loopback_only: self.welcome.capabilities & worker::PEER_LISTENER_LOOPBACK != 0,
             reader,
             writer,
         })
@@ -786,6 +843,17 @@ impl Worker {
             return Err(format!("{} answered a chunk with {:?}", self.address, header.kind).into());
         }
         let (canvas, descriptor_bytes) = Canvas::decode(&body)?;
+        if canvas.chunk != request.chunk {
+            return Err("worker returned a different video chunk".into());
+        }
+        if canvas.handed != 0
+            && (!request.hand_over
+                || canvas.remote_address != 0
+                || !canvas.remote_keys.is_empty()
+                || descriptor_bytes != body.len())
+        {
+            return Err("unexpected device canvas".into());
+        }
         #[cfg(feature = "cuda")]
         if canvas.handed != 0 {
             return Ok(ChunkCanvas::Device(take_handed(canvas.handed).ok_or_else(
@@ -797,14 +865,16 @@ impl Worker {
                 },
             )?));
         }
-        if !canvas.remote_keys.is_empty() {
-            return Ok(chunk_canvas(self.read_canvas(&canvas)?));
-        }
-        let payload = &body[descriptor_bytes..];
-        if payload.len() as u64 != canvas.bytes {
-            return Err(format!("{} sent {} bytes of canvas", self.address, payload.len()).into());
-        }
-        Ok(chunk_canvas(payload.to_vec()))
+        let data = if canvas.remote_keys.is_empty() {
+            canvas_payload(&canvas, &body[descriptor_bytes..])
+                .ok_or("invalid inline canvas length")?
+        } else {
+            if descriptor_bytes != body.len() {
+                return Err("a registered canvas cannot have an inline payload".into());
+            }
+            self.read_into_staging(&canvas)?
+        };
+        Ok(chunk_canvas(data.to_vec()))
     }
 
     /// Whether this worker is the one in this process, which a leader reaches by its cards.
@@ -823,13 +893,8 @@ impl Worker {
             .rdma
             .as_ref()
             .ok_or_else(|| format!("{} pointed at memory with no connection", self.address))?;
-        let device = rdma_device().ok_or("this machine has no RoCE port")?;
-        let bytes = canvas.bytes as usize;
-        if self.staging.as_ref().map(Region::bytes).unwrap_or(0) < bytes {
-            self.staging = None;
-            self.staging = Some(device.register(vec![0u8; bytes])?);
-        }
-        let region = self.staging.as_ref().expect("just registered");
+        let bytes = remote_bytes(canvas, link.paths())?;
+        let region = staging_region(&mut self.staging, bytes)?;
         region.write_out(
             link,
             0,
@@ -843,24 +908,15 @@ impl Worker {
         Ok(())
     }
 
-    /// Reads the worker's memory into this side's, and tells it the memory is free. The bytes stay
-    /// in the registered buffer, which the caller copies out of if it needs them.
+    /// Only the advertised prefix is fresh. The rest can hold a previous, larger transfer.
     #[cfg(feature = "cuda")]
-    fn read_into_staging(&mut self, canvas: &Canvas) -> Result<(), Box<dyn Error>> {
+    fn read_into_staging(&mut self, canvas: &Canvas) -> Result<&[u8], Box<dyn Error>> {
         let link = self
             .rdma
             .as_ref()
             .ok_or_else(|| format!("{} pointed at memory with no connection", self.address))?;
-        let device = rdma_device().ok_or("this machine has no RoCE port")?;
-        let bytes = canvas.bytes as usize;
-        // One registered buffer serves every transfer of a run, since registering it costs tens of
-        // milliseconds for every hundred megabytes. It only ever grows: a smaller payload reads
-        // into the front of it.
-        if self.staging.as_ref().map(Region::bytes).unwrap_or(0) < bytes {
-            self.staging = None;
-            self.staging = Some(device.register(vec![0u8; bytes])?);
-        }
-        let region = self.staging.as_mut().expect("just registered");
+        let bytes = remote_bytes(canvas, link.paths())?;
+        let region = staging_region(&mut self.staging, bytes)?;
         region.read_from(
             link,
             canvas.remote_address,
@@ -870,23 +926,12 @@ impl Worker {
         )?;
         self.request += 1;
         worker::send(&mut self.writer, Kind::Release, self.request, &[], &[])?;
-        Ok(())
-    }
-
-    /// A canvas read out of the worker's memory.
-    #[cfg(feature = "cuda")]
-    fn read_canvas(&mut self, canvas: &Canvas) -> Result<Vec<u8>, Box<dyn Error>> {
-        self.read_into_staging(canvas)?;
-        Ok(self
-            .staging
-            .as_ref()
-            .expect("read into it")
-            .as_slice()
-            .to_vec())
+        canvas_payload(canvas, region.as_slice())
+            .ok_or_else(|| "invalid registered canvas length".into())
     }
 
     #[cfg(not(feature = "cuda"))]
-    fn read_canvas(&mut self, _canvas: &Canvas) -> Result<Vec<u8>, Box<dyn Error>> {
+    fn read_into_staging(&mut self, _canvas: &Canvas) -> Result<&[u8], Box<dyn Error>> {
         Err("this build reads canvases over the socket only".into())
     }
 
@@ -954,8 +999,8 @@ pub fn connect_all(addresses: &[&str], token: &str) -> Vec<Worker> {
 
 /// Asks a worker what it is and how fast the link to it runs, the operator's first question.
 #[cfg(any(feature = "cuda", feature = "metal"))]
-fn probe(address: &str, token: &str) -> Result<(), Box<dyn Error>> {
-    let mut worker = Worker::connect(address, token)?;
+fn probe(address: &str, token: &str, transport: Transport) -> Result<(), Box<dyn Error>> {
+    let mut worker = Worker::connect_to(address, token, 0, transport)?;
     let backend = match worker.welcome.backend {
         worker::BACKEND_CUDA => "cuda",
         worker::BACKEND_METAL => "metal",
@@ -974,7 +1019,7 @@ fn probe(address: &str, token: &str) -> Result<(), Box<dyn Error>> {
     if worker.slots() > 1 {
         println!("  serves {} slots, a rank apiece", worker.slots());
         for slot in 1..worker.slots() {
-            match Worker::connect_to(address, token, slot) {
+            match Worker::connect_to(address, token, slot, transport) {
                 Ok(other) => println!(
                     "  slot {slot} is card {}, {}",
                     other.welcome.card, other.welcome.device
@@ -1047,6 +1092,145 @@ pub struct RemoteCanvases {
 pub type ChunkCanvas = mmh3_cuda::vae::ChunkCanvas;
 #[cfg(not(feature = "cuda"))]
 pub type ChunkCanvas = Vec<u8>;
+
+#[cfg(any(feature = "cuda", test))]
+fn remote_bytes(canvas: &Canvas, paths: usize) -> Result<usize, Box<dyn Error>> {
+    if canvas.remote_keys.is_empty()
+        || canvas.remote_keys.len() != paths
+        || canvas.remote_address == 0
+        || canvas.remote_address.checked_add(canvas.bytes).is_none()
+        || canvas.bytes == 0
+        || canvas.bytes > BODY_LIMIT
+    {
+        return Err("invalid registered transfer".into());
+    }
+    Ok(usize::try_from(canvas.bytes)?)
+}
+
+#[cfg(feature = "cuda")]
+fn staging_region(slot: &mut Option<Region>, bytes: usize) -> Result<&mut Region, Box<dyn Error>> {
+    if bytes == 0 || bytes as u64 > BODY_LIMIT {
+        return Err("invalid registered transfer length".into());
+    }
+    if slot.as_ref().is_none_or(|region| region.bytes() < bytes) {
+        let device = rdma_device().ok_or("this machine has no RoCE port")?;
+        // A registration can cost seconds. Reuse it, but never pin two large buffers while growing.
+        drop(slot.take());
+        *slot = Some(device.register(vec![0u8; bytes])?);
+    }
+    Ok(slot.as_mut().expect("registered above"))
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn registered_probe(body: &[u8]) -> Option<usize> {
+    // Socket probes contain arbitrary bytes, including zero-filled blocks as big as a descriptor.
+    let (request, used) = Canvas::decode(body).ok()?;
+    if used != body.len()
+        || request.chunk != 0
+        || request.remote_address != 0
+        || !request.remote_keys.is_empty()
+        || request.handed != 0
+        || request.bytes == 0
+        || request.bytes > BODY_LIMIT
+    {
+        return None;
+    }
+    usize::try_from(request.bytes).ok()
+}
+
+#[cfg(any(feature = "cuda", test))]
+struct RegisteredTransfer<'a> {
+    reader: &'a mut BufReader<TcpStream>,
+    writer: &'a TcpStream,
+    deadline: Instant,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl RegisteredTransfer<'_> {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| std::io::ErrorKind::TimedOut.into())
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl std::io::Read for RegisteredTransfer<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(self.remaining()?))?;
+        self.reader.read(bytes)
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl std::io::Write for RegisteredTransfer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.writer.set_write_timeout(Some(self.remaining()?))?;
+        self.writer.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn publish_registered(
+    reader: &mut BufReader<TcpStream>,
+    writer: &mut BufWriter<TcpStream>,
+    request: u64,
+    descriptor: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+
+    // Every reply is flushed. Keep the original reader because it can already
+    // hold part of the release, and time each socket operation against one deadline.
+    writer.flush()?;
+    let read = reader.get_ref().read_timeout()?;
+    let write = writer.get_ref().write_timeout()?;
+    let deadline = Instant::now() + timeout;
+    let mut transfer = RegisteredTransfer {
+        reader,
+        writer: writer.get_ref(),
+        deadline,
+    };
+    let result = worker::send(&mut transfer, Kind::Canvas, request, descriptor, &[])
+        .and_then(|()| wait_for_release(&mut transfer, deadline));
+    reader.get_ref().set_read_timeout(read)?;
+    writer.get_ref().set_write_timeout(write)?;
+    match result {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => Err(ErrorKind::TimedOut.into()),
+        other => other,
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn wait_for_release(reader: &mut impl std::io::Read, deadline: Instant) -> std::io::Result<()> {
+    let (header, _) = worker::receive(reader, 0)?;
+    // The last socket read may return just after its rounded timeout.
+    if Instant::now() >= deadline {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    if header.kind != Kind::Release {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("a leader sent {:?} while memory waited", header.kind),
+        ));
+    }
+    Ok(())
+}
+
+fn canvas_payload<'a>(canvas: &Canvas, storage: &'a [u8]) -> Option<&'a [u8]> {
+    let bytes = usize::try_from(canvas.bytes).ok()?;
+    if canvas.remote_keys.is_empty() && (canvas.remote_address != 0 || storage.len() != bytes) {
+        return None;
+    }
+    storage.get(..bytes)
+}
 
 fn chunk_canvas(bytes: Vec<u8>) -> ChunkCanvas {
     #[cfg(feature = "cuda")]
@@ -1282,7 +1466,7 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     use crate::cli::{option_number, parse_options};
     use crate::models::models_directory;
 
-    const USAGE: &str = "usage: mmh3 worker [--listen ADDR] [--models DIR] [--token FILE] [--devices CARD,CARD...] [--transport auto|socket] [--vram-budget GB] [--idle-unload SECONDS] | mmh3 worker --probe HOST[:PORT]";
+    const USAGE: &str = "usage: mmh3 worker [--listen ADDR] [--models DIR] [--token FILE] [--devices CARD,CARD...] [--transport auto|socket] [--vram-budget GB] [--idle-unload SECONDS] | mmh3 worker --probe HOST[:PORT] [--transport auto|socket]";
     let options = parse_options(
         arguments,
         &[
@@ -1306,17 +1490,17 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     // `--transport socket` keeps this machine's port to itself, so that a leader with one
     // exchanges over the socket as it would with a machine that has none. It is how the socket
     // path is tried between two machines that both have ports.
-    let bare = match options.get("transport").copied().unwrap_or("auto") {
-        "auto" => false,
-        "socket" => true,
-        other => return Err(format!("--transport must be auto or socket, not {other}").into()),
-    };
+    let transport = options
+        .get("transport")
+        .copied()
+        .unwrap_or("auto")
+        .parse()?;
     let token = match options.get("token") {
         Some(path) => std::fs::read_to_string(path)?.trim().to_owned(),
         None => String::new(),
     };
     if let Some(address) = options.get("probe") {
-        return probe(address, &token);
+        return probe(address, &token, transport);
     }
     let listen = options
         .get("listen")
@@ -1333,7 +1517,13 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 
     let listener = TcpListener::bind(&listen)?;
     println!("serving {} on {listen}", models.display());
-    serve_on(listener, models, token, bare, true, cards)
+    serve_on(
+        listener,
+        models,
+        token,
+        WorkerMode::Standalone(transport),
+        cards,
+    )
 }
 
 /// The threads of this process that talk to workers, so that the process can wait for them before
@@ -1406,13 +1596,28 @@ pub fn worker_here(models: &Path, token: &str, cards: &[usize]) -> Option<String
     std::thread::Builder::new()
         .name("worker".to_owned())
         .spawn(move || {
-            if let Err(error) = serve_on(listener, models, token, false, false, cards) {
+            if let Err(error) = serve_on(listener, models, token, WorkerMode::Lent, cards) {
                 eprintln!("warning: the worker on this machine ended: {error}");
             }
         })
         .ok()?;
     started.push((wanted, address.clone()));
     Some(address)
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+#[derive(Clone)]
+struct Offer {
+    checkpoint: Checkpoint,
+    path: PathBuf,
+    local: u64,
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+#[derive(Clone, Copy)]
+enum WorkerMode {
+    Standalone(Transport),
+    Lent,
 }
 
 /// The serving itself, on a socket somebody else bound. `serve` binds the one `--listen` names,
@@ -1427,24 +1632,30 @@ fn serve_on(
     listener: TcpListener,
     models: PathBuf,
     token: String,
-    bare: bool,
-    announce: bool,
+    mode: WorkerMode,
     cards: Vec<usize>,
 ) -> Result<(), Box<dyn Error>> {
+    let (peer_bind, transport, announce) = match mode {
+        WorkerMode::Standalone(transport) => (listener.local_addr()?, transport, true),
+        // Only this process dials the control socket of a lent worker. Other
+        // machines in the run still need to dial its peer listener.
+        WorkerMode::Lent => (SocketAddr::from(([0; 4], 0)), Transport::Auto, false),
+    };
     #[cfg(feature = "cuda")]
     mmh3_cuda::check_device()?;
-    let checkpoints: Vec<(Checkpoint, PathBuf)> = ROLES
+    let checkpoints: Vec<Offer> = ROLES
         .iter()
         .filter_map(|(role, _)| {
             let path = resolve(&models, role)?;
             let file = SafeTensors::open(&path).ok()?;
-            Some((
-                Checkpoint {
+            Some(Offer {
+                checkpoint: Checkpoint {
                     role: (*role).to_owned(),
                     digest: digest(&file),
                 },
                 path,
-            ))
+                local: file.local_identity(),
+            })
         })
         .collect();
     // A worker lent to a run on this machine says none of this: the run it belongs to has loaded
@@ -1483,7 +1694,10 @@ fn serve_on(
             }
         }
         crate::resident::bind_device(here)?;
-        for (checkpoint, path) in &checkpoints {
+        for Offer {
+            checkpoint, path, ..
+        } in &checkpoints
+        {
             println!(
                 "  {} {:016x} {}",
                 checkpoint.role,
@@ -1509,7 +1723,8 @@ fn serve_on(
             let peer = stream
                 .peer_addr()
                 .map_or_else(|_| "?".to_owned(), |address| address.to_string());
-            if let Err(error) = session(stream, &models, &checkpoints, &token, bare, &slots) {
+            let transport = WorkerTransport::new(&token, transport, peer_bind);
+            if let Err(error) = session(stream, &models, &checkpoints, transport, &slots) {
                 eprintln!("worker session with {peer} ended: {error}");
             }
             #[cfg(feature = "cuda")]
@@ -1530,12 +1745,39 @@ struct Slot {
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
+#[derive(Clone, Copy)]
+struct WorkerTransport<'a> {
+    token: &'a str,
+    mode: Transport,
+    peer_bind: SocketAddr,
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+impl<'a> WorkerTransport<'a> {
+    fn new(token: &'a str, mode: Transport, mut peer_bind: SocketAddr) -> Self {
+        peer_bind.set_port(0);
+        Self {
+            token,
+            mode,
+            peer_bind,
+        }
+    }
+
+    fn listener_flags(self) -> u32 {
+        if self.peer_bind.ip().to_canonical().is_loopback() {
+            worker::PEER_LISTENER_LOOPBACK
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn session(
     stream: TcpStream,
     models: &Path,
-    checkpoints: &[(Checkpoint, PathBuf)],
-    token: &str,
-    bare: bool,
+    checkpoints: &[Offer],
+    transport: WorkerTransport<'_>,
     slots: &[Slot],
 ) -> Result<(), Box<dyn Error>> {
     stream.set_nodelay(true)?;
@@ -1544,16 +1786,20 @@ fn session(
     // Where this session takes its models from. They outlive it, so a leader that comes back
     // finds what the one before it read still loaded. Each request borrows them into a binding of
     // its own and lets go of them before it answers, since answering is a write down a socket and
-    // the machine has other sessions that could be computing meanwhile. The table is device 0's
-    // until the handshake names the card this connection is for.
-    let mut table = crate::resident::Table::new(0);
+    // the machine has other sessions that could be computing meanwhile.
+    let mut bound = None;
     #[cfg(feature = "cuda")]
     let mut rdma: Option<Rdma> = None;
     #[cfg(feature = "cuda")]
     let mut staging: Option<Region> = None;
 
     loop {
-        let (header, body) = match worker::receive(&mut reader, BODY_LIMIT) {
+        let limit = if bound.is_some() {
+            BODY_LIMIT
+        } else {
+            HELLO_LIMIT
+        };
+        let (header, body) = match worker::receive(&mut reader, limit) {
             Ok(message) => message,
             // A leader that closed the connection is the normal end of a session.
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -1562,121 +1808,121 @@ fn session(
         let reply = |writer: &mut BufWriter<TcpStream>, kind, descriptor: &[u8], payload: &[u8]| {
             worker::send(writer, kind, header.request, descriptor, payload)
         };
-        match header.kind {
-            Kind::Hello => {
-                let hello = Hello::decode(&body)?;
-                if hello.token != token {
-                    let message = b"the token does not match";
-                    reply(&mut writer, Kind::Error, message, &[])?;
-                    return Err("a leader offered the wrong token".into());
-                }
-                // Said here as well as by the leader, so that an older leader, which would take
-                // this side's answer for one of its own and wait at the first exchange, is told.
-                if hello.protocol != worker::PROTOCOL {
-                    let message = describe_protocol(hello.protocol, &hello.leader);
-                    reply(&mut writer, Kind::Error, message.as_bytes(), &[])?;
-                    return Err(message.into());
-                }
-                // Everything this connection computes follows the leader, which is a thread of
-                // its own, so a leader that runs consistently gets the same rows from here as it
-                // would from itself.
-                #[cfg(feature = "cuda")]
-                mmh3_cuda::algorithms::set_consistent_on_this_thread(hello.consistent);
-                // Everything this connection computes from here on goes to the card of the slot it
-                // asked for.
-                let Some(slot) = slots.get(hello.device as usize) else {
-                    let message = format!(
-                        "this worker serves {} slots and has no slot {}",
-                        slots.len(),
-                        hello.device
-                    );
-                    reply(&mut writer, Kind::Error, message.as_bytes(), &[])?;
-                    return Err(message.into());
-                };
-                crate::resident::bind_device(slot.card)?;
-                table = crate::resident::Table::new(slot.card);
-                // A leader that offers a reliable connection gets this side's, and the bulk of
-                // every later reply goes that way instead of down the socket.
-                let offered = hello
-                    .rdma
-                    .as_ref()
-                    .filter(|_| !bare)
-                    .and_then(|_| open_rdma());
-                let welcome = Welcome {
-                    protocol: worker::PROTOCOL,
-                    backend: BACKEND,
-                    device: device_name(),
-                    memory_bytes: memory_bytes(),
-                    speed: slot.speed,
-                    devices: slots.len() as u32,
-                    card: slot.card as u32,
-                    process: process_id(),
-                    capabilities: CAPABILITY_ENCODE_TEXT
+        if header.kind == Kind::Hello {
+            if bound.is_some() {
+                reply(&mut writer, Kind::Error, b"already connected", &[])?;
+                return Err("second handshake on a worker connection".into());
+            }
+            let hello = Hello::decode(&body)?;
+            if hello.token != transport.token {
+                let message = b"the token does not match";
+                reply(&mut writer, Kind::Error, message, &[])?;
+                return Err("a leader offered the wrong token".into());
+            }
+            // Said here as well as by the leader, so that an older leader, which would take
+            // this side's answer for one of its own and wait at the first exchange, is told.
+            if hello.protocol != worker::PROTOCOL {
+                let message = describe_protocol(hello.protocol, &hello.leader);
+                reply(&mut writer, Kind::Error, message.as_bytes(), &[])?;
+                return Err(message.into());
+            }
+            // Everything this connection computes follows the leader, which is a thread of
+            // its own, so a leader that runs consistently gets the same rows from here as it
+            // would from itself.
+            #[cfg(feature = "cuda")]
+            mmh3_cuda::algorithms::set_consistent_on_this_thread(hello.consistent);
+            // Everything this connection computes from here on goes to the card of the slot it
+            // asked for.
+            let Some(slot) = slots.get(hello.device as usize) else {
+                let message = format!(
+                    "this worker serves {} slots and has no slot {}",
+                    slots.len(),
+                    hello.device
+                );
+                reply(&mut writer, Kind::Error, message.as_bytes(), &[])?;
+                return Err(message.into());
+            };
+            crate::resident::bind_device(slot.card)?;
+            bound = Some(crate::resident::Table::new(slot.card));
+            // After we advertise paths the leader expects a registration and waits for a
+            // descriptor. Only commit to that protocol after the paths have paired.
+            let offered = hello.rdma.as_ref().and_then(|peer| {
+                let (connection, addresses) = transport.mode.rdma(open_rdma)?;
+                Some((join_rdma(connection, peer)?, addresses))
+            });
+            let welcome = Welcome {
+                protocol: worker::PROTOCOL,
+                backend: BACKEND,
+                device: device_name(),
+                memory_bytes: memory_bytes(),
+                speed: slot.speed,
+                devices: slots.len() as u32,
+                card: slot.card as u32,
+                process: process_id(),
+                capabilities: transport.listener_flags()
+                        | CAPABILITY_ENCODE_TEXT
                         | CAPABILITY_DECODE_AUDIO
                         | CAPABILITY_DECODE_VIDEO
                         // A share of a step goes over the connection where the path has one and
                         // down the socket where it has not, so what it asks for is the weights.
                         | if models.join("diffusion_models").is_dir() {
-                            CAPABILITY_DIT_SHARD
+                            step_capabilities()
                         } else {
                             0
                         },
-                    transports: TRANSPORT_TCP
-                        | if offered.is_some() {
-                            worker::TRANSPORT_RDMA
-                        } else {
-                            0
-                        },
-                    checkpoints: checkpoints
-                        .iter()
-                        .map(|(checkpoint, _)| checkpoint.clone())
-                        .collect(),
-                    rdma: offered.as_ref().map(|(_, addresses)| addresses.clone()),
-                };
-                reply(&mut writer, Kind::Welcome, &welcome.encode(), &[])?;
-                #[cfg(feature = "cuda")]
-                {
-                    rdma = match (offered, hello.rdma) {
-                        (Some((connection, _)), Some(peer)) => join_rdma(connection, &peer),
-                        _ => None,
-                    };
-                }
+                transports: TRANSPORT_TCP
+                    | if offered.is_some() {
+                        worker::TRANSPORT_RDMA
+                    } else {
+                        0
+                    },
+                checkpoints: checkpoints
+                    .iter()
+                    .map(|offer| offer.checkpoint.clone())
+                    .collect(),
+                rdma: offered.as_ref().map(|(_, addresses)| addresses.clone()),
+            };
+            reply(&mut writer, Kind::Welcome, &welcome.encode(), &[])?;
+            #[cfg(feature = "cuda")]
+            {
+                rdma = offered.map(|(link, _)| link);
             }
+            continue;
+        }
+        let Some(table) = bound.as_mut() else {
+            reply(&mut writer, Kind::Error, b"expected hello", &[])?;
+            return Err("missing worker handshake".into());
+        };
+        match header.kind {
             Kind::Ping => reply(&mut writer, Kind::Pong, &[], &[])?,
-            // A measurement moves the same way a payload would: read out of this side's memory
-            // when there is a reliable connection, echoed down the socket when there is not.
             #[cfg(not(feature = "cuda"))]
             Kind::Bandwidth => reply(&mut writer, Kind::BandwidthDone, &[], &body)?,
             #[cfg(feature = "cuda")]
-            Kind::Bandwidth => match (rdma.as_ref(), worker::Canvas::decode(&body)) {
-                (Some(_), Ok((request, _))) if !body.is_empty() => {
-                    let device = rdma_device().ok_or("this machine has no RoCE port")?;
-                    let bytes = request.bytes as usize;
-                    if staging.as_ref().map(Region::bytes).unwrap_or(0) < bytes {
-                        // NOTE: the old region unregisters before the new one registers, so the
-                        // two never hold the same memory at once.
-                        drop(staging.take());
-                        staging = Some(device.register(vec![0u8; bytes])?);
-                    }
-                    let region = staging.as_ref().expect("just registered");
-                    let offer = worker::Canvas {
+            Kind::Bandwidth => match rdma.as_ref().and_then(|_| registered_probe(&body)) {
+                Some(bytes) => {
+                    let region = match staging_region(&mut staging, bytes) {
+                        Ok(region) => region,
+                        Err(error) => {
+                            reply(&mut writer, Kind::Error, error.to_string().as_bytes(), &[])?;
+                            continue;
+                        }
+                    };
+                    let offer = Canvas {
                         chunk: 0,
-                        bytes: request.bytes,
+                        bytes: bytes as u64,
                         remote_address: region.address(),
                         remote_keys: region.remote_keys().to_vec(),
                         handed: 0,
                     };
-                    reply(&mut writer, Kind::Canvas, &offer.encode(), &[])?;
-                    let (release, _) = worker::receive(&mut reader, BODY_LIMIT)?;
-                    if release.kind != Kind::Release {
-                        return Err(format!(
-                            "a leader sent {:?} while memory waited",
-                            release.kind
-                        )
-                        .into());
-                    }
+                    publish_registered(
+                        &mut reader,
+                        &mut writer,
+                        header.request,
+                        &offer.encode(),
+                        Duration::from_millis(EXCHANGE_TIMEOUT as u64),
+                    )?;
                 }
-                _ => reply(&mut writer, Kind::BandwidthDone, &[], &body)?,
+                None => reply(&mut writer, Kind::BandwidthDone, &[], &body)?,
             },
             Kind::EncodeText => {
                 let request = EncodeText::decode(&body)?;
@@ -1727,16 +1973,16 @@ fn session(
                     // What else this card holds goes first when a step runs short of memory, since
                     // the DiT is lent and a step that has reached its peers cannot run again.
                     let served = serve_shard(
-                        &mut reader,
-                        &mut writer,
+                        (&mut reader, &mut writer),
+                        #[cfg(feature = "metal")]
+                        slots.len(),
                         &dit,
                         &open,
                         &body[payload..],
-                        token,
+                        transport,
                         &mut || table.let_go_of_one(),
                     );
-                    table.borrow().return_dit(key, dit);
-                    served
+                    table.borrow().return_dit((key, dit), served)
                 });
                 table.let_go_if_out_of_memory(&served);
                 if let Err(error) = served {
@@ -1809,33 +2055,17 @@ fn session(
                 match decoded {
                     Ok((chunk, payload)) => {
                         let megabytes = payload.len() >> 20;
-                        // A reliable connection has the leader read the canvas out of this side's
-                        // memory. Only the CUDA build opens one.
+                        // Until the descriptor is sent both peers can still use the socket
+                        // for this chunk if pinning a larger region fails.
                         #[cfg(feature = "cuda")]
-                        if rdma.is_some() {
-                            // One registered canvas serves the session. Registering hundreds of
-                            // megabytes costs seconds, so every chunk copies into the same memory,
-                            // which only ever grows.
-                            let device = match rdma_device() {
-                                Some(device) => device,
-                                None => {
-                                    let message = b"this machine has no RoCE port";
-                                    reply(&mut writer, Kind::Error, message, &[])?;
-                                    continue;
-                                }
-                            };
-                            if staging.as_ref().map(Region::bytes).unwrap_or(0) < payload.len() {
-                                staging = None;
-                                match device.register(vec![0u8; payload.len()]) {
-                                    Ok(region) => staging = Some(region),
-                                    Err(error) => {
-                                        let message = format!("registering a canvas: {error}");
-                                        reply(&mut writer, Kind::Error, message.as_bytes(), &[])?;
-                                        continue;
-                                    }
-                                }
-                            }
-                            let region = staging.as_mut().expect("just registered");
+                        if let Some(region) = rdma
+                            .as_ref()
+                            .and_then(|_| {
+                                staging_region(&mut staging, payload.len())
+                                    .inspect_err(|error| eprintln!("chunk {chunk}: using TCP after registration failed: {error}"))
+                                    .ok()
+                            })
+                        {
                             region.as_mut_slice()[..payload.len()].copy_from_slice(&payload);
                             let canvas = Canvas {
                                 chunk,
@@ -1848,16 +2078,7 @@ fn session(
                                 "decoded chunk {chunk} in {:.1} s, {megabytes} MiB to read",
                                 started.elapsed().as_secs_f64()
                             );
-                            reply(&mut writer, Kind::Canvas, &canvas.encode(), &[])?;
-                            // The memory holds this canvas until the leader says it has read it.
-                            let (release, _) = worker::receive(&mut reader, BODY_LIMIT)?;
-                            if release.kind != Kind::Release {
-                                return Err(format!(
-                                    "a leader sent {:?} while a canvas waited",
-                                    release.kind
-                                )
-                                .into());
-                            }
+                            publish_registered(&mut reader, &mut writer, header.request, &canvas.encode(), Duration::from_millis(EXCHANGE_TIMEOUT as u64))?;
                             continue;
                         }
                         // Without one the canvas goes down the socket.
@@ -1868,11 +2089,21 @@ fn session(
                             remote_keys: Vec::new(),
                             handed: 0,
                         };
+                        let descriptor = canvas.encode();
+                        if payload.len() as u64 > BODY_LIMIT - descriptor.len() as u64 {
+                            reply(
+                                &mut writer,
+                                Kind::Error,
+                                b"canvas exceeds socket limit",
+                                &[],
+                            )?;
+                            continue;
+                        }
                         println!(
                             "decoded chunk {chunk} in {:.1} s, {megabytes} MiB back",
                             started.elapsed().as_secs_f64()
                         );
-                        reply(&mut writer, Kind::Canvas, &canvas.encode(), &payload)?;
+                        reply(&mut writer, Kind::Canvas, &descriptor, &payload)?;
                     }
                     Err(error) => {
                         reply(&mut writer, Kind::Error, error.to_string().as_bytes(), &[])?
@@ -1910,12 +2141,12 @@ fn session(
 /// the request gives one.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn offered_checkpoint<'a>(
-    checkpoints: &'a [(Checkpoint, PathBuf)],
+    checkpoints: &'a [Offer],
     wanted: &Checkpoint,
-) -> Result<&'a (Checkpoint, PathBuf), Box<dyn Error>> {
+) -> Result<&'a Offer, Box<dyn Error>> {
     checkpoints
         .iter()
-        .find(|(checkpoint, _)| {
+        .find(|Offer { checkpoint, .. }| {
             checkpoint.role == wanted.role
                 && (wanted.digest == 0 || wanted.digest == checkpoint.digest)
         })
@@ -1944,34 +2175,27 @@ fn latent_of(shape: &[u32], values: &[u8]) -> Result<Tensor, Box<dyn Error>> {
 /// Encodes a leader's prompt with the text encoder it names.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn encode_text(
-    checkpoints: &[(Checkpoint, PathBuf)],
+    checkpoints: &[Offer],
     request: &EncodeText,
     models: &mut Models,
 ) -> Result<Tensor, Box<dyn Error>> {
-    let (checkpoint, path) = offered_checkpoint(checkpoints, &request.checkpoint)?;
-    let encoder = models.text_encoder(path, checkpoint.digest)?;
-    let started = Instant::now();
-    let context = encoder.encode(&request.ids, &[])?.context;
-    println!(
-        "encoded {} tokens in {:.1} s",
-        context.shape[0],
-        started.elapsed().as_secs_f64()
-    );
-    Ok(context)
+    let offer = offered_checkpoint(checkpoints, &request.checkpoint)?;
+    let key = crate::resident::ContextKey::text(offer.local, request.ids.clone());
+    models.encode_text(&offer.path, &key)
 }
 
 /// Decodes a run's audio latent. The latent and the waveform are a megabyte or so, so they go
 /// down the socket rather than over the wire.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn decode_audio(
-    checkpoints: &[(Checkpoint, PathBuf)],
+    checkpoints: &[Offer],
     body: &[u8],
     models: &mut Models,
 ) -> Result<Tensor, Box<dyn Error>> {
     let (request, descriptor_bytes) = DecodeAudio::decode(body)?;
-    let (checkpoint, path) = offered_checkpoint(checkpoints, &request.checkpoint)?;
+    let offer = offered_checkpoint(checkpoints, &request.checkpoint)?;
     let latent = latent_of(&request.shape, &body[descriptor_bytes..])?;
-    let decoder = models.audio_decoder(path, checkpoint.digest)?;
+    let decoder = models.audio_decoder(&offer.path, offer.local)?;
     Ok(decoder.decode(&latent)?)
 }
 
@@ -1980,11 +2204,11 @@ fn decode_audio(
 /// keeps.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn decode_request<'a>(
-    checkpoints: &'a [(Checkpoint, PathBuf)],
+    checkpoints: &'a [Offer],
     body: &[u8],
 ) -> Result<(DecodeVideo, Tensor, &'a Path, VideoDecoderKey), Box<dyn Error>> {
     let (request, descriptor_bytes) = DecodeVideo::decode(body)?;
-    let (checkpoint, path) = offered_checkpoint(checkpoints, &request.checkpoint)?;
+    let offer = offered_checkpoint(checkpoints, &request.checkpoint)?;
     // A leader with no decoder of its own has no basis for these, and says so by asking for
     // nothing. The machine that will run the decode is the one that knows what its tiles want.
     let tile_size = match request.tile_size {
@@ -1999,15 +2223,15 @@ fn decode_request<'a>(
     Ok((
         request,
         latent,
-        path.as_path(),
-        (checkpoint.digest, tile_size, tile_overlap),
+        offer.path.as_path(),
+        (offer.local, tile_size, tile_overlap),
     ))
 }
 
 /// One chunk's canvas, for a machine that blends the chunks itself.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn decode_video(
-    checkpoints: &[(Checkpoint, PathBuf)],
+    checkpoints: &[Offer],
     body: &[u8],
     models: &mut Models,
 ) -> Result<(u32, Vec<u8>), Box<dyn Error>> {
@@ -2022,7 +2246,7 @@ fn decode_video(
 /// `decode_video`'s canvas left on this session's card for the leader in this process.
 #[cfg(feature = "cuda")]
 fn decode_video_on_device(
-    checkpoints: &[(Checkpoint, PathBuf)],
+    checkpoints: &[Offer],
     body: &[u8],
     models: &mut Models,
 ) -> Result<(u32, mmh3_cuda::DeviceBuffer), Box<dyn Error>> {
@@ -2038,7 +2262,7 @@ fn decode_video_on_device(
 /// blend asks for this instead of the chunks: the blending happens where the chunks already are.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn decode_whole(
-    checkpoints: &[(Checkpoint, PathBuf)],
+    checkpoints: &[Offer],
     body: &[u8],
     models: &mut Models,
 ) -> Result<(worker::Frames, Vec<u8>), Box<dyn Error>> {
@@ -2075,6 +2299,15 @@ fn host_of(address: &str) -> String {
         Some((host, _)) => host.to_owned(),
         None => address.to_owned(),
     }
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn step_capabilities() -> u32 {
+    #[cfg(feature = "cuda")]
+    let int8_fp8 = mmh3_cuda::attention::supports_int8_fp8();
+    #[cfg(feature = "metal")]
+    let int8_fp8 = false;
+    worker::step_capabilities(BACKEND, int8_fp8)
 }
 
 /// The card this thread computes on, which is also what the speeds measured on it are kept under.
@@ -2170,6 +2403,8 @@ pub struct Peer<'a> {
     pub backend: u8,
     /// The host this rank reached the peer at, which is the one it tells the other ranks to use.
     pub host: String,
+    ip: std::net::IpAddr,
+    loopback_only: bool,
     reader: &'a mut BufReader<TcpStream>,
     writer: &'a mut BufWriter<TcpStream>,
 }
@@ -2585,9 +2820,43 @@ impl<'a> Exchanger<'a> {
         run: (u64, &[u64]),
         room: &mut dyn FnMut() -> bool,
     ) -> Result<Self, Box<dyn Error>> {
+        let mut bind = leader_reader.get_ref().local_addr()?;
+        if bind.ip().to_canonical().is_ipv4() {
+            bind = SocketAddr::from(([0; 4], 0));
+        }
+        Self::open_with_transport(
+            shard,
+            tokens,
+            hidden,
+            gated,
+            leader_reader,
+            leader_writer,
+            WorkerTransport::new(token, Transport::Auto, bind),
+            run,
+            room,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_transport(
+        shard: &Shard,
+        tokens: usize,
+        hidden: usize,
+        gated: bool,
+        leader_reader: &'a mut BufReader<TcpStream>,
+        leader_writer: &'a mut BufWriter<TcpStream>,
+        transport: WorkerTransport<'_>,
+        run: (u64, &[u64]),
+        room: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, Box<dyn Error>> {
         let (rank, ranks) = (shard.rank, shard.ranks());
         #[cfg(not(feature = "cuda"))]
         let _ = run;
+        let listener = if ranks > 1 {
+            Some(TcpListener::bind(transport.peer_bind)?)
+        } else {
+            None
+        };
         let mut exchanger = Exchanger {
             rank,
             ranks,
@@ -2601,11 +2870,9 @@ impl<'a> Exchanger<'a> {
             #[cfg(feature = "cuda")]
             links: HashMap::new(),
             regions: HashMap::new(),
-            // A rank the leader reaches is a rank its peers may have to dial, so every one of
-            // them waits on a port of its own for the length of the session.
-            listener: TcpListener::bind("0.0.0.0:0").ok(),
+            listener,
             listens: Vec::new(),
-            token: token.to_owned(),
+            token: transport.token.to_owned(),
             pending: HashMap::new(),
             computed: Computed::default(),
             peers: HashMap::new(),
@@ -2618,7 +2885,7 @@ impl<'a> Exchanger<'a> {
         if !exchanger.local.peers.is_empty() {
             exchanger.copies = Some(mmh3_cuda::CopyStream::new()?);
         }
-        exchanger.link_peers()?;
+        exchanger.link_peers(transport)?;
         exchanger.register(shard, tokens, hidden, gated, room)?;
         #[cfg(feature = "cuda")]
         exchanger.meet_locally(run.0)?;
@@ -2648,8 +2915,11 @@ impl<'a> Exchanger<'a> {
     /// worker. A machine with no port offers none: its exchanges go down the socket, and a peer
     /// that has a port cannot use one it has nothing to pair with.
     #[cfg(feature = "cuda")]
-    fn open_links(&mut self) -> Result<Vec<(usize, Rdma)>, Box<dyn Error>> {
-        let Some(device) = rdma_device() else {
+    fn open_links(
+        &self,
+        transport: WorkerTransport<'_>,
+    ) -> Result<Vec<(usize, Rdma)>, Box<dyn Error>> {
+        let Some(device) = transport.mode.rdma(rdma_device) else {
             return Ok(Vec::new());
         };
         let mut opened = Vec::new();
@@ -2676,9 +2946,11 @@ impl<'a> Exchanger<'a> {
     /// its answer, and a rank that stayed silent here because it has no port, or because its
     /// backend has no transport of its own, would leave the leader reading the next message of
     /// the session as this one.
-    fn link_peers(&mut self) -> Result<(), Box<dyn Error>> {
+    fn link_peers(&mut self, transport: WorkerTransport<'_>) -> Result<(), Box<dyn Error>> {
+        #[cfg(not(feature = "cuda"))]
+        let _ = transport;
         #[cfg(feature = "cuda")]
-        let opened = self.open_links()?;
+        let opened = self.open_links(transport)?;
         #[cfg(feature = "cuda")]
         let mine: Vec<worker::PeerLink> = opened
             .iter()
@@ -2742,15 +3014,21 @@ impl<'a> Exchanger<'a> {
     ) -> Result<(), Box<dyn Error>> {
         #[cfg(not(feature = "cuda"))]
         let _ = room;
-        // A machine with a port registers its memory, so a peer writes into it from its own
-        // machine. One without gets plain buffers and its peers write down the socket: the table
-        // carries no address for them, which is how a peer knows which way to send.
-        // A run whose ranks all share this process registers nothing, since nothing reaches its
-        // memory over a wire.
+        // Only a paired link can use registered memory. A TCP-only worker
+        // must not probe the device even if its peers have ports.
         #[cfg(feature = "cuda")]
-        let device = rdma_device().filter(|_| self.local.peers.len() + 1 < self.ranks);
+        let device = if self.links.is_empty() {
+            None
+        } else {
+            rdma_device()
+        };
         let mut table = Vec::new();
-        for (region, bytes) in shard::regions(shard, tokens, hidden, gated) {
+        let regions = if cfg!(feature = "metal") && self.ranks == 1 {
+            Vec::new()
+        } else {
+            shard::regions(shard, tokens, hidden, gated)
+        };
+        for (region, bytes) in regions {
             // A region a block computes in gets a device buffer beside it, and the two are kept in
             // step by `publish` on the way out and by the copy that follows a read on the way in.
             #[cfg(feature = "cuda")]
@@ -2791,7 +3069,8 @@ impl<'a> Exchanger<'a> {
         let listen_port = self
             .listener
             .as_ref()
-            .and_then(|listener| listener.local_addr().ok())
+            .map(TcpListener::local_addr)
+            .transpose()?
             .map_or(0, |address| address.port() as u32);
         self.send_leader(
             Kind::SessionReady,
@@ -3069,52 +3348,57 @@ impl Exchanger<'_> {
 
     /// What `peer` wrote, put where its region says, until the one that says it is the last.
     fn take_pending(&mut self, peer: usize) -> Result<(), shard::ExchangeError> {
-        loop {
-            let Exchanger {
-                sockets, regions, ..
-            } = self;
-            let socket = sockets
-                .get_mut(&peer)
-                .ok_or_else(|| exchange_error(format!("no socket to rank {peer}")))?;
-            let (header, body) = worker::receive(socket.reader(), BODY_LIMIT)
-                .map_err(|error| exchange_error(format!("reading from rank {peer}: {error}")))?;
-            if header.kind != Kind::ShardWrite {
-                return Err(exchange_error(format!(
-                    "rank {peer} sent {:?} while its writes were due",
-                    header.kind
-                )));
-            }
-            let (write, payload_at) = worker::ShardWrite::decode(&body)
-                .map_err(|error| exchange_error(format!("a write of rank {peer}: {error}")))?;
-            // Every pair trades directly, so a write that names anybody else went astray rather
-            // than asking to be passed on.
-            if write.to as usize != self.rank {
-                return Err(exchange_error(format!(
-                    "rank {peer} sent a write meant for rank {}",
-                    write.to
-                )));
-            }
-            if write.bytes > 0 {
-                let region = shard::Region::from_code(write.kind, write.peer).ok_or_else(|| {
-                    exchange_error(format!("rank {peer} named region {}", write.kind))
-                })?;
-                let held = regions
-                    .get_mut(&region)
-                    .ok_or_else(|| exchange_error(format!("no {region:?} was made")))?;
-                let (offset, bytes) = (write.offset as usize, write.bytes as usize);
-                let payload = &body[payload_at..];
-                if offset + bytes > held.bytes() || payload.len() != bytes {
-                    return Err(exchange_error(format!(
-                        "rank {peer} wrote {} bytes at {offset} of a {} byte {region:?}",
-                        payload.len(),
+        let socket = self
+            .sockets
+            .get_mut(&peer)
+            .ok_or_else(|| exchange_error(format!("no socket to rank {peer}")))?;
+        read_peer_writes(socket.reader(), self.rank, peer, &mut self.regions)
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn read_peer_writes(
+    reader: &mut impl std::io::Read,
+    rank: usize,
+    peer: usize,
+    regions: &mut HashMap<shard::Region, Held>,
+) -> Result<(), shard::ExchangeError> {
+    loop {
+        let write = worker::ShardWrite::read(reader, BODY_LIMIT)
+            .map_err(|error| exchange_error(format!("a write of rank {peer}: {error}")))?;
+        if write.to as usize != rank {
+            return Err(exchange_error(format!(
+                "rank {peer} sent a write meant for rank {}",
+                write.to
+            )));
+        }
+        if write.bytes > 0 {
+            let region = shard::Region::from_code(write.kind, write.peer).ok_or_else(|| {
+                exchange_error(format!("rank {peer} named region {}", write.kind))
+            })?;
+            let held = regions
+                .get_mut(&region)
+                .ok_or_else(|| exchange_error(format!("no {region:?} was made")))?;
+            let end = write
+                .offset
+                .checked_add(write.bytes)
+                .filter(|&end| end <= held.bytes() as u64)
+                .ok_or_else(|| {
+                    exchange_error(format!(
+                        "rank {peer} wrote {} bytes at {} of a {} byte {region:?}",
+                        write.bytes,
+                        write.offset,
                         held.bytes()
-                    )));
-                }
-                held.as_mut_slice()[offset..offset + bytes].copy_from_slice(payload);
-            }
-            if write.last == 1 {
-                return Ok(());
-            }
+                    ))
+                })?;
+            reader
+                .read_exact(&mut held.as_mut_slice()[write.offset as usize..end as usize])
+                .map_err(|error| {
+                    exchange_error(format!("reading {region:?} from rank {peer}: {error}"))
+                })?;
+        }
+        if write.last == 1 {
+            return Ok(());
         }
     }
 }
@@ -3483,7 +3767,7 @@ impl Exchanger<'_> {
 /// own by path and a worker will have named it something else, so the digest of the safetensors
 /// header is what the two agree on.
 #[cfg(any(feature = "cuda", feature = "metal"))]
-fn find_checkpoint(models: &Path, digest_wanted: u64, directories: &[&str]) -> Option<PathBuf> {
+fn find_checkpoint(models: &Path, digest_wanted: u64, directories: &[&str]) -> Option<SafeTensors> {
     let mut files: Vec<PathBuf> = directories
         .iter()
         .filter_map(|directory| std::fs::read_dir(models.join(directory)).ok())
@@ -3494,7 +3778,8 @@ fn find_checkpoint(models: &Path, digest_wanted: u64, directories: &[&str]) -> O
     files.sort();
     files
         .into_iter()
-        .find(|path| SafeTensors::open(path).is_ok_and(|file| digest(&file) == digest_wanted))
+        .filter_map(|path| SafeTensors::open(&path).ok())
+        .find(|file| digest(file) == digest_wanted)
 }
 
 /// The keyframes and references of a session, read back from what `session_conditions` named and
@@ -3563,8 +3848,8 @@ fn session_conditions_of(
 
 /// How the attention of a shared step runs, which only one backend offers a choice about.
 #[cfg(feature = "cuda")]
-fn set_attention_precision(dit: &mut Dit, precision: u8) -> Result<(), Box<dyn Error>> {
-    dit.set_attention_precision(if precision == 1 {
+fn set_session_precision(dit: &mut Dit, precision: u8) -> Result<(), Box<dyn Error>> {
+    dit.set_attention_precision(if precision == worker::ATTENTION_INT8_FP8 {
         mmh3_cuda::attention::AttentionPrecision::Int8Fp8
     } else {
         mmh3_cuda::attention::AttentionPrecision::Bf16
@@ -3573,35 +3858,10 @@ fn set_attention_precision(dit: &mut Dit, precision: u8) -> Result<(), Box<dyn E
 }
 
 #[cfg(feature = "metal")]
-fn set_attention_precision(_dit: &mut Dit, precision: u8) -> Result<(), Box<dyn Error>> {
-    if precision == 1 {
-        return Err("this build attends in BF16 only".into());
-    }
-    Ok(())
-}
-
-/// The attention a shared run asks for, which one backend cannot always give it. A rank answers
-/// this when the session opens rather than when a step reaches it: a rank that refuses a session
-/// costs the leader a machine, and one that fails inside a step takes the whole run with it.
-#[cfg(feature = "cuda")]
-fn accept_sparse_attention(
-    _dit: &Dit,
-    _sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
-) -> Result<(), Box<dyn Error>> {
-    Ok(())
-}
-
-#[cfg(feature = "metal")]
-fn accept_sparse_attention(
-    _dit: &Dit,
-    sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
-) -> Result<(), Box<dyn Error>> {
-    if sparse.is_some() {
-        return Err(
-            "this build shares steps that attend densely, and this run asks for sparse attention"
-                .into(),
-        );
-    }
+fn set_session_precision(dit: &mut Dit, _precision: u8) -> Result<(), Box<dyn Error>> {
+    // A local request can leave this DiT set to its own precisions in the shared table.
+    dit.set_linear_precision(crate::metal::default_linear_precision())?;
+    dit.set_attention_precision(crate::metal::default_attention_precision())?;
     Ok(())
 }
 
@@ -3662,6 +3922,27 @@ pub fn share_a_step(
     shard: &Shard,
     exchange: &mut dyn shard::Exchange<Memory = BlockMemory>,
     elapsed: impl Fn() -> Duration,
+    room: &mut dyn FnMut() -> bool,
+) -> Result<(shard::VelocityRows, String), Box<dyn Error>> {
+    share_prepared_step(
+        &dit.prepare_text(&inputs.context)?,
+        inputs,
+        sparse,
+        shard,
+        exchange,
+        elapsed,
+        room,
+    )
+}
+
+#[cfg(feature = "metal")]
+fn share_prepared_step(
+    dit: &mmh3_metal::dit::PreparedText<'_>,
+    inputs: &DitInputs,
+    sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
+    shard: &Shard,
+    exchange: &mut dyn shard::Exchange<Memory = BlockMemory>,
+    elapsed: impl Fn() -> Duration,
     // A Metal share that runs out of memory is not run again, so it has no room to ask for.
     _room: &mut dyn FnMut() -> bool,
 ) -> Result<(shard::VelocityRows, String), Box<dyn Error>> {
@@ -3691,22 +3972,17 @@ fn dit_key(open: &OpenSession) -> DitKey {
 /// Reads a DiT into the table, letting go of the one it replaces first so that the memory that one
 /// held is memory this read may use.
 #[cfg(any(feature = "cuda", feature = "metal"))]
-fn read_dit(kept: &mut Models, path: &Path) -> Result<Dit, Box<dyn Error>> {
-    let file = SafeTensors::open(path)?;
+fn read_dit(kept: &mut Models, file: &SafeTensors) -> Result<Dit, Box<dyn Error>> {
     kept.take_dit();
-    #[allow(unused_mut)]
-    let mut dit = kept.read_fitting(|| Dit::load(&file, ""), || Dit::load_fitting(&file, ""))?;
+    #[cfg(feature = "cuda")]
+    let load = Dit::load;
     #[cfg(feature = "metal")]
-    {
-        dit.set_linear_precision(crate::metal::default_linear_precision())?;
-        dit.set_attention_precision(crate::metal::default_attention_precision())?;
-    }
-    Ok(dit)
+    let load = Dit::load_resident;
+    kept.read_fitting(|| load(file, ""), || Dit::load_fitting(file, ""))
 }
 
-/// Reads the DiT a run is about to share, so that it is here when the session opens rather than
-/// after it. The leader sends this while it still has its prompt to encode, and a machine that
-/// already holds that DiT has nothing to read.
+/// Prepares a shared DiT while the leader encodes the prompt. Metal defers block reads
+/// until the session has supplied its patches.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn prepare_dit(kept: &mut Models, models: &Path, checkpoint: &worker::Checkpoint) {
     if kept
@@ -3729,14 +4005,14 @@ fn prepare_dit(kept: &mut Models, models: &Path, checkpoint: &worker::Checkpoint
         kept.keep_dit(key, dit);
         return;
     }
-    let Some(path) = find_checkpoint(models, checkpoint.digest, &["diffusion_models"]) else {
+    let Some(file) = find_checkpoint(models, checkpoint.digest, &["diffusion_models"]) else {
         return;
     };
-    match read_dit(kept, &path) {
+    match read_dit(kept, &file) {
         Ok(dit) => {
             println!(
-                "read {} in {:.1} s before it was asked for",
-                path.display(),
+                "prepared {} in {:.1} s before it was asked for",
+                file.path().display(),
                 started.elapsed().as_secs_f64()
             );
             kept.keep_dit(
@@ -3747,7 +4023,7 @@ fn prepare_dit(kept: &mut Models, models: &Path, checkpoint: &worker::Checkpoint
                 dit,
             );
         }
-        Err(error) => eprintln!("warning: reading {} early: {error}", path.display()),
+        Err(error) => eprintln!("warning: reading {} early: {error}", file.path().display()),
     }
 }
 
@@ -3760,6 +4036,9 @@ fn session_dit<'a>(
     models: &Path,
     open: &OpenSession,
 ) -> Result<&'a mut Dit, Box<dyn Error>> {
+    if !worker::accepts_precision(BACKEND, step_capabilities(), open.precision) {
+        return Err(format!("unsupported worker attention precision {}", open.precision).into());
+    }
     let wanted = dit_key(open);
     let taken = kept.take_dit();
     let reusable = matches!(&taken, Some((key, _)) if wanted.builds_on(key));
@@ -3770,7 +4049,7 @@ fn session_dit<'a>(
             (dit, applied)
         }
         false => {
-            let path = find_checkpoint(models, open.checkpoint.digest, &["diffusion_models"])
+            let file = find_checkpoint(models, open.checkpoint.digest, &["diffusion_models"])
                 .ok_or_else(|| {
                     format!(
                         "no diffusion model here has the digest {:016x}",
@@ -3779,19 +4058,19 @@ fn session_dit<'a>(
                 })?;
             drop(taken);
             let started = Instant::now();
-            let dit = read_dit(kept, &path)?;
+            let dit = read_dit(kept, &file)?;
             println!(
                 "loaded {} in {:.1} s",
-                path.display(),
+                file.path().display(),
                 started.elapsed().as_secs_f64()
             );
             (dit, 0)
         }
     };
-    set_attention_precision(&mut dit, open.precision)?;
+    set_session_precision(&mut dit, open.precision)?;
     // The leader's LoRAs and patches, in the order it added them, since they do not commute.
     for adapter in &open.adapters[applied..] {
-        let path =
+        let file =
             find_checkpoint(models, adapter.digest, &["loras", "patches"]).ok_or_else(|| {
                 format!(
                     "no LoRA or patch here has the digest {:016x}",
@@ -3799,10 +4078,10 @@ fn session_dit<'a>(
                 )
             })?;
         let started = Instant::now();
-        let layers = add_adapter(&mut dit, &SafeTensors::open(&path)?, adapter)?;
+        let layers = add_adapter(&mut dit, &file, adapter)?;
         println!(
             "added {} to {layers} layers at strength {} in {:.1} s",
-            path.display(),
+            file.path().display(),
             adapter.strength,
             started.elapsed().as_secs_f64()
         );
@@ -3810,16 +4089,52 @@ fn session_dit<'a>(
     Ok(kept.keep_dit(wanted, dit))
 }
 
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn session_shard(
+    rank: usize,
+    ranks: usize,
+    spans: &[worker::ShardSpan],
+    tokens: usize,
+    heads: usize,
+    text: usize,
+) -> Result<Shard, Box<dyn Error>> {
+    if rank >= ranks || ranks > heads {
+        return Err(format!("invalid worker rank {rank} of {ranks}").into());
+    }
+    // Leaders without measurements send an empty table for an even split.
+    let shard = if spans.is_empty() {
+        Shard::even(rank, ranks, tokens, heads, 1)
+    } else {
+        let span = |pair: [u32; 2]| pair[0] as usize..pair[1] as usize;
+        Shard {
+            rank,
+            tokens: spans.iter().map(|part| span(part.tokens)).collect(),
+            heads: spans.iter().map(|part| span(part.heads)).collect(),
+        }
+    };
+    if shard.ranks() != ranks
+        || !shard.covers(tokens, heads)
+        || shard.tokens.iter().any(std::ops::Range::is_empty)
+        || shard.tokens[0].end < text
+    {
+        return Err(format!(
+            "invalid worker partition of {tokens} tokens and {heads} heads across {ranks} ranks"
+        )
+        .into());
+    }
+    Ok(shard)
+}
+
 /// A rank that is not the leader, running its share of every step until the leader closes the
 /// session. It holds the DiT and the registered regions for the whole run.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn serve_shard(
-    reader: &mut BufReader<TcpStream>,
-    writer: &mut BufWriter<TcpStream>,
+    (reader, writer): (&mut BufReader<TcpStream>, &mut BufWriter<TcpStream>),
+    #[cfg(feature = "metal")] slots: usize,
     dit: &Dit,
     open: &OpenSession,
     payload: &[u8],
-    token: &str,
+    transport: WorkerTransport<'_>,
     room: &mut dyn FnMut() -> bool,
 ) -> Result<(), Box<dyn Error>> {
     use mmh3_core::dit::layout::PackedLayout;
@@ -3872,50 +4187,39 @@ fn serve_shard(
     };
     let tokens = PackedLayout::for_inputs(&inputs).len();
     let sparse = sparse_attention(&open.sparse);
-    accept_sparse_attention(dit, sparse.as_ref())?;
-    // The cuts the leader worked out, since it is the only rank that knows what every machine can
-    // do. An empty table is an even share, which is what a leader that measured nothing sends.
-    let shard = if open.shard.is_empty() {
-        Shard::even(
-            open.rank as usize,
-            open.ranks as usize,
-            tokens,
-            dit.config().heads,
-            1,
-        )
-    } else {
-        let span = |pair: [u32; 2]| pair[0] as usize..pair[1] as usize;
-        let shard = Shard {
-            rank: open.rank as usize,
-            tokens: open.shard.iter().map(|part| span(part.tokens)).collect(),
-            heads: open.shard.iter().map(|part| span(part.heads)).collect(),
-        };
-        if shard.ranks() != open.ranks as usize
-            || shard.tokens.last().map(|part| part.end) != Some(tokens)
-            || shard.heads.last().map(|part| part.end) != Some(dit.config().heads)
-        {
-            return Err(format!(
-                "a leader cut {tokens} tokens and {} heads into {:?} and {:?}",
-                dit.config().heads,
-                shard.tokens,
-                shard.heads
-            )
-            .into());
+    #[cfg(feature = "metal")]
+    if open.ranks > 1 {
+        if open.sparse.method != worker::SparseSettings::DENSE && sparse.is_none() {
+            return Err("unknown sparse attention method".into());
         }
-        shard
-    };
+        dit.check_shared_session(sparse.as_ref(), open.steps as usize, tokens)?;
+    }
+    let shard = session_shard(
+        open.rank as usize,
+        open.ranks as usize,
+        &open.shard,
+        tokens,
+        dit.config().heads,
+        context_tokens,
+    )?;
     let gated = dit.has_vsa_gates();
+    // Once the worker sends SessionReady the leader depends on it for every step.
+    #[cfg(feature = "metal")]
+    let prepared = {
+        dit.prepare_shared_rank(tokens, shard.own_heads(), slots, room)?;
+        dit.prepare_text(&inputs.context)?
+    };
     // A rank's only socket when a session opens is the one the leader opened. The leader is not a
     // rank, so it is a channel of its own here, and the sockets to the other ranks come out of the
     // rendezvous it relays.
-    let mut exchanger = Exchanger::open(
+    let mut exchanger = Exchanger::open_with_transport(
         &shard,
         tokens,
         dit.config().hidden,
         gated,
         reader,
         writer,
-        token,
+        transport,
         (open.run, &open.processes),
         // What this card holds besides the DiT goes first, and then the DiT reads more of its
         // blocks on the way.
@@ -3936,6 +4240,10 @@ fn serve_shard(
         shard.own_heads()
     );
 
+    #[cfg(feature = "metal")]
+    let dit = &prepared;
+    #[cfg(feature = "metal")]
+    use share_prepared_step as share_a_step;
     loop {
         let (header, body) = exchanger.receive_leader()?;
         match header.kind {
@@ -3944,6 +4252,9 @@ fn serve_shard(
             other => return Err(format!("a leader sent {other:?} in a session").into()),
         }
         let step = worker::StepShard::decode(&body)?;
+        if step.step >= open.steps {
+            return Err("out of range sampler step".into());
+        }
         let values = &body[worker::StepShard::BYTES..];
         let video_values: usize = video_shape.iter().product();
         let audio_values: usize = audio_shape.iter().product();
@@ -4003,6 +4314,69 @@ pub struct Coordinator<'a> {
     peers: Vec<Peer<'a>>,
 }
 
+struct LocalListener {
+    rank: usize,
+    address: SocketAddr,
+    loopback_only: bool,
+}
+
+fn remote_route(
+    rank: usize,
+    mut source: SocketAddr,
+    local: &[LocalListener],
+) -> std::io::Result<SocketAddr> {
+    // Only lower ranks dial. Never substitute a public interface for a
+    // listener that the worker deliberately bound to loopback.
+    source.set_ip(source.ip().to_canonical());
+    for listener in local.iter().filter(|l| l.rank > rank) {
+        let peer = listener.rank;
+        if listener.loopback_only {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "rank {rank} cannot dial loopback-only rank {peer}, use a reachable worker interface"
+                ),
+            ));
+        }
+        if listener.address.is_ipv4() != source.is_ipv4() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("rank {rank} needs a matching address family for local rank {peer}"),
+            ));
+        }
+    }
+    Ok(source)
+}
+
+fn route_links(
+    inbox: &mut [Vec<worker::PeerLink>],
+    source: usize,
+    offers: Vec<worker::PeerLink>,
+) -> Result<(), Box<dyn Error>> {
+    if source >= inbox.len() || offers.len() >= inbox.len() {
+        return Err("invalid number of peer offers".into());
+    }
+    for offer in offers {
+        let peer = offer.peer as usize;
+        let Some(dest) = inbox.get_mut(peer) else {
+            return Err(format!("rank {source} named unknown peer {peer}").into());
+        };
+        // We receive one list per rank in ascending order. A second offer from
+        // the same source must follow the first in this destination's list.
+        if peer == source
+            || offer.addresses.is_empty()
+            || dest.last().is_some_and(|link| link.peer as usize >= source)
+        {
+            return Err(format!("invalid link from rank {source} to {peer}").into());
+        }
+        dest.push(worker::PeerLink {
+            peer: source as u32,
+            addresses: offer.addresses,
+        });
+    }
+    Ok(())
+}
+
 impl<'a> Coordinator<'a> {
     /// Opens a run on every worker and relays the rendezvous. The workers take ranks 0 upwards in
     /// the order they are given, which is the order `OpenSession` named them.
@@ -4031,30 +4405,17 @@ impl<'a> Coordinator<'a> {
     /// What rank k opened for rank l goes to rank l. This machine opens none of its own: no rank
     /// writes into it.
     fn relay_links(&mut self) -> Result<(), Box<dyn Error>> {
-        let mut offered: Vec<(usize, Vec<worker::PeerLink>)> = Vec::new();
+        let mut inbox = vec![Vec::new(); self.ranks()];
         for rank in 0..self.ranks() {
             let (header, body) = self.receive(rank)?;
             self.expect(header, Kind::SessionLinks, &body)?;
-            offered.push((rank, worker::PeerLink::decode_all(&body)?));
+            route_links(&mut inbox, rank, worker::PeerLink::decode_all(&body)?)?;
         }
-        for rank in 0..self.ranks() {
-            let theirs: Vec<worker::PeerLink> = offered
-                .iter()
-                .filter(|(owner, _)| *owner != rank)
-                .filter_map(|(owner, links)| {
-                    links
-                        .iter()
-                        .find(|entry| entry.peer as usize == rank)
-                        .map(|entry| worker::PeerLink {
-                            peer: *owner as u32,
-                            addresses: entry.addresses.clone(),
-                        })
-                })
-                .collect();
+        for (rank, links) in inbox.into_iter().enumerate() {
             self.send(
                 rank,
                 Kind::SessionLinks,
-                &worker::PeerLink::encode_all(&theirs),
+                &worker::PeerLink::encode_all(&links),
                 &[],
             )?;
         }
@@ -4067,58 +4428,73 @@ impl<'a> Coordinator<'a> {
     /// NOTE: an address is only an address from somewhere. The host here is the one this machine
     /// reached a rank at, which is the right answer for a rank on another machine and the wrong
     /// one for a rank on this one: "127.0.0.1" names the reader rather than the rank. So a rank
-    /// this machine reached over loopback is named to each recipient by the address this machine
-    /// wears on its own socket to that recipient, and the table goes out once per rank rather
-    /// than once for all of them.
+    /// this machine reached over loopback keeps its own address for neighbouring ranks. Only
+    /// a remote recipient needs the address on this machine's socket to that recipient.
     fn relay_regions(&mut self) -> Result<(), Box<dyn Error>> {
-        let mut here = Vec::with_capacity(self.ranks());
-        let mut ports = vec![0u32; self.ranks()];
-        for peer in &self.peers {
-            let socket = peer.reader.get_ref();
-            here.push(
-                socket
-                    .peer_addr()
-                    .map(|address| address.ip().is_loopback())
-                    .unwrap_or(false),
-            );
-        }
-        let mut whole = worker::SessionTable {
-            listens: Vec::new(),
-            regions: Vec::new(),
-        };
+        let mut local = Vec::new();
+        let mut listens = Vec::new();
+        let mut regions = Vec::new();
         for rank in 0..self.ranks() {
             let (header, body) = self.receive(rank)?;
             self.expect(header, Kind::SessionReady, &body)?;
             let ready = worker::SessionReady::decode(&body)?;
-            ports[rank] = ready.listen_port;
-            if ready.listen_port > 0 && !here[rank] {
-                whole.listens.push(worker::PeerListen {
+            if ready
+                .regions
+                .iter()
+                .any(|entry| entry.owner as usize != rank)
+            {
+                return Err(format!("rank {rank} registered another rank's region").into());
+            }
+            regions.extend(ready.regions);
+            let port = u16::try_from(ready.listen_port)?;
+            let peer = &self.peers[rank];
+            if port == 0 {
+                continue;
+            }
+            if peer.ip.is_loopback() {
+                local.push(LocalListener {
+                    rank,
+                    address: SocketAddr::new(peer.ip, port),
+                    loopback_only: peer.loopback_only,
+                });
+            } else {
+                listens.push(worker::PeerListen {
                     rank: rank as u32,
-                    address: format!("{}:{}", self.peers[rank].host, ready.listen_port),
+                    address: format!("{}:{port}", peer.host),
                 });
             }
-            whole.regions.extend(ready.regions);
         }
-        for rank in 0..self.ranks() {
-            // What this machine's own address is depends on who is asking, so the ranks it holds
-            // are named again for every recipient.
-            let mut theirs = whole.clone();
-            let mine = self.peers[rank]
-                .reader
-                .get_ref()
-                .local_addr()
-                .map(|address| address.ip().to_string());
-            if let Ok(mine) = mine {
-                for (peer, port) in ports.iter().enumerate() {
-                    if *port > 0 && here[peer] && peer != rank {
-                        theirs.listens.push(worker::PeerListen {
-                            rank: peer as u32,
-                            address: format!("{mine}:{port}"),
-                        });
-                    }
+        // Only the listener prefix can differ between ranks. Encoding the region
+        // table once also avoids cloning every rank's keys per recipient.
+        let payload = worker::RemoteRegion::encode_all(&regions);
+        drop(regions);
+        let routes = self
+            .peers
+            .iter()
+            .enumerate()
+            .map(|(rank, peer)| {
+                if peer.ip.is_loopback() || local.is_empty() {
+                    return Ok(None);
                 }
+                remote_route(rank, peer.reader.get_ref().local_addr()?, &local).map(Some)
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let common = listens.len();
+        for (rank, route) in routes.into_iter().enumerate() {
+            listens.truncate(common);
+            for listener in &local {
+                if listener.rank == rank || (route.is_some() && listener.rank < rank) {
+                    continue;
+                }
+                let mut address = route.unwrap_or(listener.address);
+                address.set_port(listener.address.port());
+                listens.push(worker::PeerListen {
+                    rank: listener.rank as u32,
+                    address: address.to_string(),
+                });
             }
-            self.send(rank, Kind::SessionReady, &theirs.encode(), &[])?;
+            let prefix = worker::PeerListen::encode_all(&listens);
+            self.send(rank, Kind::SessionReady, &prefix, &payload)?;
         }
         Ok(())
     }
@@ -4388,8 +4764,683 @@ pub fn describe_timing(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_complete_bandwidth_request_selects_registered_memory() {
+        let mut request = super::Canvas {
+            chunk: 0,
+            bytes: 2048,
+            remote_address: 0,
+            remote_keys: Vec::new(),
+            handed: 0,
+        };
+        let encoded = request.encode();
+        assert_eq!(super::registered_probe(&encoded), Some(2048));
+        assert_eq!(super::registered_probe(&vec![0; encoded.len()]), None);
+        assert_eq!(super::registered_probe(&[0; 512]), None);
+        assert_eq!(super::registered_probe(&encoded[1..]), None);
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(super::registered_probe(&trailing), None);
+        for pos in [0, 4, 16, encoded.len() - 1] {
+            let mut other = encoded.clone();
+            other[pos] = 1;
+            assert_eq!(super::registered_probe(&other), None);
+        }
+        request.remote_keys.push(3);
+        assert_eq!(super::registered_probe(&request.encode()), None);
+        request.remote_keys.clear();
+        request.bytes = super::BODY_LIMIT + 1;
+        assert_eq!(super::registered_probe(&request.encode()), None);
+    }
+
+    #[test]
+    fn registered_reply_keeps_buffered_releases_and_restores_timeouts() {
+        use super::{Duration, Kind, worker};
+        use std::io::{BufRead, BufReader, BufWriter};
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut leader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let previous = Some(Duration::from_secs(3));
+        stream.set_read_timeout(previous).unwrap();
+        stream.set_write_timeout(previous).unwrap();
+        leader.set_read_timeout(previous).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = BufWriter::new(stream);
+        worker::send(&mut leader, Kind::Release, 82, &[], &[]).unwrap();
+        worker::send(&mut leader, Kind::Ping, 83, &[], &[]).unwrap();
+        assert!(!reader.fill_buf().unwrap().is_empty());
+        let expired = super::publish_registered(&mut reader, &mut writer, 80, &[4], Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(expired.kind(), std::io::ErrorKind::TimedOut);
+        super::publish_registered(
+            &mut reader,
+            &mut writer,
+            81,
+            &[1, 2, 3],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let (response, data) = worker::receive(&mut leader, 3).unwrap();
+        assert_eq!((response.kind, response.request), (Kind::Canvas, 81));
+        assert_eq!(data, [1, 2, 3]);
+        let (next, _) = worker::receive(&mut reader, 0).unwrap();
+        assert_eq!((next.kind, next.request), (Kind::Ping, 83));
+        assert_eq!(reader.get_ref().read_timeout().unwrap(), previous);
+        assert_eq!(writer.get_ref().write_timeout().unwrap(), previous);
+    }
+
+    #[test]
+    fn a_missing_or_partial_release_expires() {
+        use super::{Duration, Kind, worker};
+        use std::io::{BufReader, BufWriter, Write};
+        use std::net::{TcpListener, TcpStream};
+        let mut release = Vec::new();
+        worker::send(&mut release, Kind::Release, 9, &[], &[]).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        for partial in [&[][..], &release[..release.len() - 1]] {
+            let mut leader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let guard = Duration::from_secs(3);
+            stream.set_read_timeout(Some(guard)).unwrap();
+            leader.set_read_timeout(Some(guard)).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = BufWriter::new(stream);
+            leader.write_all(partial).unwrap();
+            let start = std::time::Instant::now();
+            let error = super::publish_registered(
+                &mut reader,
+                &mut writer,
+                8,
+                &[1],
+                Duration::from_millis(50),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            assert!(start.elapsed() < guard);
+            assert_eq!(reader.get_ref().read_timeout().unwrap(), Some(guard));
+            assert_eq!(writer.get_ref().write_timeout().unwrap(), None);
+            let (response, data) = worker::receive(&mut leader, 1).unwrap();
+            assert_eq!((response.kind, data), (Kind::Canvas, vec![1]));
+        }
+    }
+
+    #[test]
+    fn only_a_timely_empty_release_returns_the_registration() {
+        use super::{Duration, Instant, Kind, worker};
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for (kind, payload, ok) in [
+            (Kind::Release, &[][..], true),
+            (Kind::Release, &[1][..], false),
+            (Kind::Ping, &[][..], false),
+        ] {
+            let mut wire = Vec::new();
+            worker::send(&mut wire, kind, 9, &[], payload).unwrap();
+            let mut reader = wire.as_slice();
+            assert_eq!(super::wait_for_release(&mut reader, deadline).is_ok(), ok);
+            assert_eq!(reader, payload);
+            if ok {
+                let error =
+                    super::wait_for_release(&mut wire.as_slice(), Instant::now()).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            }
+        }
+        assert!(super::wait_for_release(&mut &[][..], deadline).is_err());
+    }
+
+    #[test]
+    fn a_smaller_canvas_uses_only_the_bytes_just_read() {
+        let mut canvas = super::Canvas {
+            chunk: 1,
+            bytes: 8,
+            remote_address: 4096,
+            remote_keys: vec![17, 31],
+            handed: 0,
+        };
+        let first = [7; 8];
+        assert_eq!(super::remote_bytes(&canvas, 2).unwrap(), 8);
+        assert!(super::remote_bytes(&canvas, 1).is_err());
+        canvas.remote_address = u64::MAX - 4;
+        assert!(super::remote_bytes(&canvas, 2).is_err());
+        canvas.remote_address = 4096;
+        assert_eq!(
+            super::canvas_payload(&canvas, &first),
+            Some(first.as_slice())
+        );
+        let mut staging = first;
+        staging[..4].fill(9);
+        canvas.bytes = 4;
+        assert_eq!(
+            super::canvas_payload(&canvas, &staging),
+            Some([9; 4].as_slice())
+        );
+        assert!(super::canvas_payload(&canvas, &staging[..3]).is_none());
+
+        canvas.remote_keys.clear();
+        assert!(super::canvas_payload(&canvas, &staging[..4]).is_none());
+        canvas.remote_address = 0;
+        assert!(super::canvas_payload(&canvas, &staging).is_none());
+        assert!(super::canvas_payload(&canvas, &staging[..3]).is_none());
+        assert_eq!(
+            super::canvas_payload(&canvas, &staging[..4]),
+            Some([9; 4].as_slice())
+        );
+    }
+
     use super::{SPEED_HEADER, kept_speed, with_speed};
-    use mmh3_core::worker::Speed;
+    use mmh3_core::worker::{PeerLink, RDMA_ADDRESS_BYTES, Speed};
+
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[test]
+    fn a_session_checks_the_partition_before_reading_rank_weights() {
+        use mmh3_core::worker::ShardSpan;
+        let accept = |rank, ranks, spans: &[ShardSpan]| {
+            super::session_shard(rank, ranks, spans, 16, 8, 4).is_ok()
+        };
+        assert!(accept(0, 1, &[]));
+        assert!(accept(1, 2, &[]));
+        assert!(!accept(0, 0, &[]));
+        assert!(!accept(2, 2, &[]));
+        assert!(!accept(0, 9, &[]));
+        let cuts = [
+            ShardSpan {
+                tokens: [0, 6],
+                heads: [0, 5],
+            },
+            ShardSpan {
+                tokens: [6, 16],
+                heads: [5, 8],
+            },
+        ];
+        assert!(accept(1, 2, &cuts));
+        assert!(!accept(0, 1, &cuts));
+        assert!(!accept(0, 1, &cuts[1..]));
+        for end in [0, 2, 16] {
+            let mut invalid = cuts;
+            invalid[0].tokens[1] = end;
+            invalid[1].tokens[0] = end;
+            assert!(!accept(0, 2, &invalid));
+        }
+    }
+
+    #[test]
+    fn samples_the_checkpoint_that_supplied_the_header() {
+        use mmh3_core::safetensors::{SafeTensors, write_f32};
+        let tmp = std::env::temp_dir().join(format!("mmh3-sample-{}", std::process::id()));
+        let next = tmp.with_extension("next");
+        write_f32(&tmp, &[("x", &[32], &[1.0; 32])], &[]).unwrap();
+        let file = SafeTensors::open(&tmp).unwrap();
+        let digest = super::digest(&file);
+        write_f32(&next, &[("x", &[32], &[2.0; 32])], &[]).unwrap();
+        std::fs::rename(next, &tmp).unwrap();
+        let replacement = SafeTensors::open(&tmp).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        assert_eq!(super::digest(&file), digest);
+        assert_ne!(super::digest(&replacement), digest);
+    }
+
+    fn link(peer: u32, byte: u8) -> PeerLink {
+        PeerLink {
+            peer,
+            addresses: vec![[byte; RDMA_ADDRESS_BYTES], [byte + 1; RDMA_ADDRESS_BYTES]],
+        }
+    }
+
+    fn relay_table(
+        addresses: &[&str],
+        offers: &[mmh3_core::worker::SessionReady],
+    ) -> Result<Vec<mmh3_core::worker::SessionTable>, Box<dyn std::error::Error>> {
+        use super::{Coordinator, Peer};
+        use mmh3_core::worker::{Kind, SessionTable, receive, send};
+        use std::io::{BufReader, BufWriter};
+        use std::net::{TcpListener, TcpStream};
+
+        assert_eq!(addresses.len(), offers.len());
+        let mut ranks = Vec::new();
+        let mut sockets = Vec::new();
+        let addresses = addresses
+            .iter()
+            .map(|s| s.parse::<std::net::SocketAddr>())
+            .collect::<Result<Vec<_>, _>>()?;
+        for (source, (addr, offer)) in addresses.iter().zip(offers).enumerate() {
+            // Simulate remote control addresses without opening a non-local socket.
+            let bind = if addr.is_ipv4() {
+                "127.0.0.1:0"
+            } else {
+                "[::1]:0"
+            };
+            let listener = TcpListener::bind(bind)?;
+            let mut rank = TcpStream::connect(listener.local_addr()?)?;
+            let (socket, _) = listener.accept()?;
+            sockets.push((BufReader::new(socket.try_clone()?), BufWriter::new(socket)));
+            let links: Vec<_> = (0..offers.len())
+                .filter(|peer| *peer != source)
+                .map(|peer| link(peer as u32, (source * 10 + peer) as u8))
+                .collect();
+            send(
+                &mut rank,
+                Kind::SessionLinks,
+                0,
+                &PeerLink::encode_all(&links),
+                &[],
+            )?;
+            send(&mut rank, Kind::SessionReady, 0, &offer.encode(), &[])?;
+            ranks.push(rank);
+        }
+        let peers = sockets
+            .iter_mut()
+            .enumerate()
+            .map(|(rank, (reader, writer))| Peer {
+                rank,
+                backend: 0,
+                host: super::host_of(&addresses[rank].to_string()),
+                ip: addresses[rank].ip(),
+                loopback_only: addresses[rank].ip().is_loopback(),
+                reader,
+                writer,
+            })
+            .collect();
+        let mut coordinator = Coordinator { peers };
+        coordinator.relay_links()?;
+        let ready = coordinator.relay_regions();
+        drop(coordinator);
+        let mut tables = Vec::new();
+        for (rank, stream) in ranks.iter_mut().enumerate() {
+            let (head, body) = receive(stream, 4096)?;
+            assert_eq!(head.kind, Kind::SessionLinks);
+            let expected: Vec<_> = (0..offers.len())
+                .filter(|peer| *peer != rank)
+                .map(|peer| link(peer as u32, (peer * 10 + rank) as u8))
+                .collect();
+            assert_eq!(PeerLink::decode_all(&body)?, expected);
+            let (head, body) = receive(stream, 4096)?;
+            if ready.is_err() {
+                assert_eq!(head.kind, Kind::CloseSession);
+            } else {
+                assert_eq!(head.kind, Kind::SessionReady);
+                tables.push(SessionTable::decode(&body)?);
+            }
+        }
+        ready?;
+        Ok(tables)
+    }
+
+    #[test]
+    fn relay_preserves_ipv6_literals_with_and_without_ports() {
+        for (input, expected) in [
+            ("::1", "[::1]:7833"),
+            ("[::1]:7777", "[::1]:7777"),
+            ("[::1]", "[::1]:7833"),
+            ("2001:db8::9", "[2001:db8::9]:7833"),
+            ("127.0.0.1", "127.0.0.1:7833"),
+            ("host:9000", "host:9000"),
+        ] {
+            assert_eq!(super::address(input), expected);
+        }
+    }
+
+    #[test]
+    fn relay_checks_only_the_routes_a_remote_rank_dials() {
+        let v4 = "192.0.2.5:987".parse().unwrap();
+        let v6 = "[2001:db8::7]:123".parse().unwrap();
+        let local = [
+            super::LocalListener {
+                rank: 0,
+                address: "[::1]:987".parse().unwrap(),
+                loopback_only: true,
+            },
+            super::LocalListener {
+                rank: 2,
+                address: "127.0.0.1:123".parse().unwrap(),
+                loopback_only: false,
+            },
+        ];
+        let mapped = "[::ffff:192.0.2.5]:987".parse().unwrap();
+        assert_eq!(super::remote_route(1, mapped, &local).unwrap(), v4);
+        assert_eq!(super::remote_route(1, v4, &local).unwrap(), v4);
+        assert!(super::remote_route(1, v6, &local).is_err());
+        assert!(super::remote_route(3, v6, &local).is_ok());
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[test]
+    fn relay_opens_a_listener_in_the_workers_address_family() {
+        use std::net::{TcpListener, TcpStream};
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let worker = TcpListener::bind(address).unwrap();
+            let mut target = worker.local_addr().unwrap();
+            let _leader = TcpStream::connect(target).unwrap();
+            let (_session, _) = worker.accept().unwrap();
+            let transport = super::WorkerTransport::new("", super::Transport::Socket, target);
+            let peer = TcpListener::bind(transport.peer_bind).unwrap();
+            let flag = mmh3_core::worker::PEER_LISTENER_LOOPBACK;
+            assert_eq!(transport.listener_flags(), flag);
+            let local = super::LocalListener {
+                rank: 1,
+                address: peer.local_addr().unwrap(),
+                loopback_only: transport.listener_flags() & flag != 0,
+            };
+            assert_eq!(local.address.ip(), target.ip());
+            let source = if target.is_ipv4() {
+                "192.0.2.10:8"
+            } else {
+                "[2001:db8::7]:8"
+            };
+            let route = super::remote_route(0, source.parse().unwrap(), &[local]).unwrap_err();
+            assert!(route.to_string().contains("loopback-only rank 1"));
+            target.set_port(peer.local_addr().unwrap().port());
+            let _rank = TcpStream::connect(target).unwrap();
+            peer.accept().unwrap();
+        }
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[test]
+    fn relay_socket_mode_skips_rdma_even_when_a_device_exists() {
+        let auto = super::WorkerTransport::new(
+            "",
+            super::Transport::Auto,
+            "0.0.0.0:7833".parse().unwrap(),
+        );
+        assert_eq!(auto.listener_flags(), 0);
+        let socket = super::WorkerTransport {
+            mode: super::Transport::Socket,
+            ..auto
+        };
+        assert_eq!(auto.mode.rdma(|| Some(3)), Some(3));
+        assert_eq!(
+            socket.mode.rdma(|| panic!("socket worker probed RDMA")),
+            None::<i32>
+        );
+    }
+
+    #[test]
+    fn relay_refuses_a_remote_caller_before_sending_any_table() {
+        use mmh3_core::worker::SessionReady;
+        let offers = [1111, 2222, 3333].map(|listen_port| SessionReady {
+            listen_port,
+            regions: Vec::new(),
+        });
+        for (local, remote) in [
+            ("127.0.0.1:0", "192.0.2.5:0"),
+            ("[::1]:0", "[2001:db8::1]:0"),
+        ] {
+            let error = relay_table(&[local, remote, local], &offers).unwrap_err();
+            assert!(error.to_string().contains("loopback-only rank 2"));
+            let tables = relay_table(&[local, local, remote], &offers).unwrap();
+            assert!(tables[2].listens.iter().all(|entry| entry.rank == 2));
+        }
+    }
+
+    #[test]
+    fn relay_changes_only_the_listeners_for_each_rank() {
+        use mmh3_core::worker::{PeerListen, RemoteRegion, SessionReady};
+        let offers = [7777, 0, 65535]
+            .into_iter()
+            .enumerate()
+            .map(|(rank, port)| SessionReady {
+                listen_port: port,
+                regions: vec![RemoteRegion {
+                    owner: rank as u32,
+                    kind: 1,
+                    peer: 0,
+                    address: 8,
+                    bytes: 4,
+                    keys: vec![2, 3],
+                }],
+            })
+            .collect::<Vec<_>>();
+        let regions: Vec<_> = offers
+            .iter()
+            .flat_map(|offer| offer.regions.clone())
+            .collect();
+        for hosts in [
+            ["127.0.0.1"; 3],
+            ["[::1]"; 3],
+            ["127.0.0.1", "[::1]", "[::1]"],
+        ] {
+            let addresses = hosts.map(|ip| format!("{ip}:0"));
+            let tables = relay_table(&addresses.each_ref().map(String::as_str), &offers).unwrap();
+            for (rank, table) in tables.iter().enumerate() {
+                let listens: Vec<_> = offers
+                    .iter()
+                    .enumerate()
+                    .filter(|(peer, offer)| *peer != rank && offer.listen_port != 0)
+                    .map(|(peer, offer)| PeerListen {
+                        rank: peer as u32,
+                        address: format!("{}:{}", hosts[peer], offer.listen_port),
+                    })
+                    .collect();
+                assert_eq!(table.regions, regions);
+                assert_eq!(table.listens, listens);
+            }
+        }
+    }
+
+    #[test]
+    fn relay_rejects_an_invalid_port_or_region_owner() {
+        use mmh3_core::worker::{RemoteRegion, SessionReady};
+        for offer in [
+            SessionReady {
+                listen_port: 65536,
+                regions: vec![],
+            },
+            SessionReady {
+                listen_port: 0,
+                regions: vec![RemoteRegion {
+                    owner: 1,
+                    ..Default::default()
+                }],
+            },
+        ] {
+            assert!(relay_table(&["127.0.0.1:0"], &[offer]).is_err());
+        }
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[test]
+    fn peer_frames_fill_their_own_windows_and_stop_at_the_last_write() {
+        use super::{Held, read_peer_writes};
+        use mmh3_core::{
+            shard::Region,
+            worker::{Kind, ShardWrite, send},
+        };
+        use std::collections::HashMap;
+        let mut regions = HashMap::from([
+            (Region::Normalized, Held::Plain(vec![42; 10])),
+            (Region::Scales, Held::Plain(vec![13; 5])),
+        ]);
+        let mut wire = Vec::new();
+        for (region, offset, payload, last) in [
+            (Region::Normalized, 2, &[1, 2, 3][..], 0),
+            (Region::Scales, 3, &[4, 5][..], 1),
+        ] {
+            let (kind, peer) = region.code();
+            let w = ShardWrite {
+                to: 2,
+                kind,
+                peer,
+                offset,
+                bytes: payload.len() as u64,
+                last,
+            };
+            send(&mut wire, Kind::ShardWrite, 0, &w.encode(), payload).unwrap();
+        }
+        let next = wire.len();
+        let empty = ShardWrite {
+            to: 2,
+            last: 1,
+            ..ShardWrite::default()
+        };
+        send(&mut wire, Kind::ShardWrite, 0, &empty.encode(), &[]).unwrap();
+        let mut stream = wire.as_slice();
+        read_peer_writes(&mut stream, 2, 1, &mut regions).unwrap();
+        assert_eq!(stream, &wire[next..]);
+        assert_eq!(
+            regions[&Region::Normalized].as_slice(),
+            &[42, 42, 1, 2, 3, 42, 42, 42, 42, 42]
+        );
+        assert_eq!(regions[&Region::Scales].as_slice(), &[13, 13, 13, 4, 5]);
+        read_peer_writes(&mut stream, 2, 1, &mut regions).unwrap();
+        assert!(stream.is_empty());
+        assert!(read_peer_writes(&mut &wire[..next - 1], 2, 1, &mut regions).is_err());
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[test]
+    fn peer_destinations_are_checked_before_reading_the_payload() {
+        use super::{Held, read_peer_writes};
+        use mmh3_core::{
+            shard::Region,
+            worker::{Kind, ShardWrite, send},
+        };
+        use std::collections::HashMap;
+        let mut regions = HashMap::from([(Region::Normalized, Held::Plain(vec![10; 4]))]);
+        let (kind, peer) = Region::Normalized.code();
+        let w = ShardWrite {
+            to: 2,
+            kind,
+            peer,
+            offset: 2,
+            bytes: 2,
+            last: 1,
+        };
+        for bad in [
+            ShardWrite { to: 1, ..w },
+            ShardWrite {
+                kind: Region::Scales.code().0,
+                ..w
+            },
+            ShardWrite {
+                kind: u32::MAX,
+                ..w
+            },
+            ShardWrite { offset: 3, ..w },
+            ShardWrite {
+                offset: u64::MAX,
+                ..w
+            },
+        ] {
+            let mut wire = Vec::new();
+            send(&mut wire, Kind::ShardWrite, 0, &bad.encode(), &[1, 2]).unwrap();
+            let mut stream = wire.as_slice();
+            assert!(read_peer_writes(&mut stream, 2, 1, &mut regions).is_err());
+            assert_eq!(stream, &[1, 2]);
+            assert_eq!(regions[&Region::Normalized].as_slice(), &[10; 4]);
+        }
+    }
+
+    #[test]
+    fn relay_moves_only_the_paths_offered_to_each_rank() {
+        let mut inbox = vec![vec![]; 4];
+        super::route_links(&mut inbox, 0, vec![link(2, 5), link(1, 9)]).unwrap();
+        super::route_links(&mut inbox, 1, vec![]).unwrap();
+        super::route_links(&mut inbox, 2, vec![link(0, 2)]).unwrap();
+        super::route_links(&mut inbox, 3, vec![link(2, 6), link(0, 7)]).unwrap();
+        assert_eq!(
+            inbox,
+            [
+                vec![link(2, 2), link(3, 7)],
+                vec![link(0, 9)],
+                vec![link(0, 5), link(3, 6)],
+                vec![]
+            ]
+        );
+    }
+
+    #[test]
+    fn relay_rejects_inconsistent_destinations() {
+        for offers in [
+            vec![link(0, 1)],
+            vec![link(4, 1)],
+            vec![link(1, 2), link(2, 4), link(1, 7)],
+            vec![PeerLink {
+                peer: 1,
+                addresses: vec![],
+            }],
+        ] {
+            let mut inbox = vec![vec![]; 4];
+            assert!(super::route_links(&mut inbox, 0, offers).is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    fn a_session_requires_hello_before_dispatch() {
+        use mmh3_core::worker::{Kind, receive, send};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        send(&mut client, Kind::Ping, 8, &[], &[]).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let transport = super::WorkerTransport::new(
+            "",
+            super::Transport::Socket,
+            listener.local_addr().unwrap(),
+        );
+        assert!(super::session(server, std::path::Path::new("."), &[], transport, &[]).is_err());
+        let (header, reason) = receive(&mut client, super::HELLO_LIMIT).unwrap();
+        assert_eq!(header.request, 8);
+        assert_eq!(header.kind, Kind::Error);
+        assert_eq!(reason, b"expected hello");
+    }
+
+    #[test]
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    fn a_prompt_hit_uses_the_offered_encoder_and_exact_tokens_before_loading() {
+        use super::{Checkpoint, EncodeText, Models, Tensor, encode_text};
+        use crate::resident::ContextKey;
+
+        let checkpoint = Checkpoint {
+            role: super::TEXT_ENCODER_ROLE.into(),
+            digest: 23,
+        };
+        let mut request = EncodeText {
+            checkpoint: Checkpoint {
+                digest: 0,
+                ..checkpoint.clone()
+            },
+            ids: vec![9, 17],
+        };
+        let mut models = Models::new(0);
+        let key = ContextKey::text(99, request.ids.clone());
+        let context = Tensor::new(vec![2, 1], vec![0.25, -0.5]);
+        models.keep_context(key.clone(), context.clone(), Vec::new());
+        let mut offered = [super::Offer {
+            checkpoint,
+            path: std::path::PathBuf::new(),
+            local: key.encoder,
+        }];
+        assert_eq!(
+            encode_text(&offered, &request, &mut models).unwrap(),
+            context
+        );
+        request.ids.reverse();
+        assert!(encode_text(&offered, &request, &mut models).is_err());
+        request.ids.reverse();
+        request.checkpoint.digest = offered[0].checkpoint.digest;
+        offered[0].checkpoint.digest += 1;
+        assert!(encode_text(&offered, &request, &mut models).is_err());
+        offered[0].checkpoint.digest -= 1;
+        offered[0].local += 1;
+        assert!(encode_text(&offered, &request, &mut models).is_err());
+        offered[0].local -= 1;
+        assert_eq!(
+            encode_text(&offered, &request, &mut models).unwrap(),
+            context
+        );
+        models.keep_context(
+            ContextKey {
+                references: vec![crate::resident::ContextPicture::Video(42)],
+                ..key
+            },
+            context,
+            Vec::new(),
+        );
+        assert!(encode_text(&offered, &request, &mut models).is_err());
+    }
 
     fn speed(gemm_tops: f32) -> Speed {
         Speed {

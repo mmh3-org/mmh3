@@ -13,6 +13,7 @@
 //! The activations are FP16 like the CUDA encoder's, and the tiles of a picture go through the
 //! network several at a time: one tile's deepest levels are a few hundred pixels, which leave
 //! most of the GPU idle.
+use crate::convolution::{CHANNEL_CHUNK, Convolution, PRODUCT_TILE};
 use crate::{Buffer, Device, Error, Result};
 use mmh3_core::numeric::{f16_to_f32, f32_to_f16};
 use mmh3_core::safetensors::SafeTensors;
@@ -30,16 +31,11 @@ const GROUPS: usize = 32;
 /// Temporal stride of each downsampling level of the released encoder. Their product is the
 /// latent's frames per token.
 const TIME_STRIDES: [usize; 4] = [1, 2, 2, 1];
-/// Channels the products take at a time, which every convolution's inputs are padded to a
-/// multiple of: the first convolution's three become sixteen.
-const CHANNEL_CHUNK: usize = 16;
 /// The most channels a group norm sums, four for each of its threads.
 const NORM_MAX_CHANNELS: usize = 1024;
 /// Pixels one threadgroup of video_encoder_norm_partials sums, as ops.metal has it.
 const NORM_PIXELS: usize = 1024;
 const NORM_EPSILON: f32 = 1e-6;
-/// Outputs a threadgroup of mpp_video_convolution takes along each axis.
-const PRODUCT_TILE: usize = 128;
 /// Pixels of input the tiles of one pass hold together, all frames counted. One tile of 256 is
 /// 256 pixels of 1024 channels at the deepest levels, which leaves most of the GPU idle: four at a
 /// time take 1344 × 768 from 0.76 to 0.63 seconds on an M6 and keep the widest activation, 128
@@ -48,13 +44,6 @@ const PRODUCT_TILE: usize = 128;
 const BATCH_PIXELS: usize = 4 * 256 * 256;
 /// Latent channels. The encoder writes twice as many moments, the mean and the log variance.
 pub const LATENT_CHANNELS: usize = 24;
-
-fn half_bytes(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
-    values
-        .into_iter()
-        .flat_map(|value| f32_to_f16(value).to_le_bytes())
-        .collect()
-}
 
 fn float_bytes(values: &[f32]) -> Vec<u8> {
     values
@@ -97,67 +86,6 @@ impl Temporal {
             Temporal::Frame => 1,
             Temporal::Clip => 3,
         }
-    }
-}
-
-/// A convolution as a product: FP16 weights `[outputs, columns]` with the columns ordered (kt, ky,
-/// kx, input channel), the input channels padded with zeros to a multiple of `CHANNEL_CHUNK`, and
-/// an FP32 bias.
-struct Convolution {
-    weight: Buffer,
-    bias: Buffer,
-    /// Input channels, padded.
-    inputs: usize,
-    outputs: usize,
-    kernel: usize,
-    taps: usize,
-}
-
-impl Convolution {
-    /// Loads a Conv3d `[outputs, inputs, t, k, k]` and keeps its last `taps` temporal taps.
-    fn load(device: &Device, file: &SafeTensors, name: &str, taps: usize) -> Result<Self> {
-        let weight = load(file, &format!("{name}.weight"))?;
-        let bias = load(file, &format!("{name}.bias"))?;
-        let [outputs, inputs, kernel_taps, kernel, width] = weight.shape[..] else {
-            return Err(Error::new(format!("{name} is not a Conv3d")));
-        };
-        if kernel != width || (kernel != 1 && kernel != 3) || bias.data.len() != outputs {
-            return Err(Error::new(format!("{name}: unsupported kernel {kernel}")));
-        }
-        // A pointwise shortcut spans one frame however much the rest of the encoder keeps.
-        let taps = taps.min(kernel_taps);
-        let padded = inputs.next_multiple_of(CHANNEL_CHUNK);
-        let columns = taps * kernel * kernel * padded;
-        let mut reordered = vec![0.0f32; outputs * columns];
-        for output in 0..outputs {
-            for input in 0..inputs {
-                for tap in 0..taps {
-                    for y in 0..kernel {
-                        for x in 0..kernel {
-                            // The taps kept are the last ones, the earlier ones reading the zero
-                            // frames of the causal padding.
-                            let source_tap = kernel_taps - taps + tap;
-                            let source = (((output * inputs + input) * kernel_taps + source_tap)
-                                * kernel
-                                + y)
-                                * kernel
-                                + x;
-                            let column = ((tap * kernel + y) * kernel + x) * padded + input;
-                            reordered[output * columns + column] = weight.data[source];
-                        }
-                    }
-                }
-            }
-        }
-        let weight = half_bytes(reordered);
-        Ok(Convolution {
-            weight: device.alloc(weight.len(), Some(&weight))?,
-            bias: device.alloc(outputs * 4, Some(&float_bytes(&bias.data)))?,
-            inputs: padded,
-            outputs,
-            kernel,
-            taps,
-        })
     }
 }
 
@@ -332,7 +260,7 @@ impl MetalVideoEncoder {
             )));
         }
         let taps = temporal.taps();
-        let convolution = |name: &str| Convolution::load(&device, file, name, taps);
+        let convolution = |name: &str| Convolution::causal(&device, file, name, taps);
         let norm = |name: &str| GroupNorm::load(&device, file, name);
         let mut levels = Vec::new();
         for level in 0.. {

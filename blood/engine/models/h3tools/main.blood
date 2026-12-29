@@ -1,0 +1,74 @@
+namespace h3tools
+
+const USAGE: str = "usage:\n  mmh3-tools inspect <file.safetensors> [--all]\n  mmh3-tools device\n  mmh3-tools latent (--prompt TEXT | --prompt-file FILE | --context FILE) --out FILE [--models DIR] [generate options]\n  mmh3-tools check video-vae|audio-vae|keyframes|clips|sounds|text-encoder|sample|dit --golden PATH [--models DIR | --weights FILE]\n  mmh3-tools bench encoder [--models DIR | --weights FILE] [--width N --height N --frames N --iterations N]\n  mmh3-tools bench attention|vsa|memory|mma|gemm [options]"
+
+fn device(root: str) needs { std.sys.Fs, std.sys.Stdio, h3gpu.Gpu } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let d = h3.device(root)?
+    defer h3gpu.Device.close(move d)
+    let backend = if h3gpu.Gpu.backend() == 2 { "CUDA" } else { "Metal" }
+    let data = h3gpu.memory_info()?
+    line("device: $backend")?
+    line("  tensor operations       ${d.fast}")?
+    let free = data[0] - std.num.min(data[0], data[1])
+    line("memory    ${format_bytes(free)} free of the ${format_bytes(data[0])} one process may hold")?
+}
+
+fn dispatch(command: str, args: [str]) needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+    fails { h3media.Error, h3cli.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let root = h3cli.repository_root()
+    match command {
+        "inspect" => inspect(args)?
+        "latent" => latent(root, args)?
+        "device" => {
+            if !args.is_empty() { fail h3graph.Problem { message: "device takes no arguments" } }
+            device(root)?
+        }
+        "bench" | "check" => run_tool(root,command,args)?
+        _ => fail h3graph.Problem { message: USAGE }
+    }
+}
+
+
+fn run_command(args: [str]) -> Option<str> needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk } {
+    let problem = try {
+        dispatch(args[0], args[1..])?
+        return .None
+    } catch {
+        h3graph.Problem { message } => message
+        h3cli.Error { message } => message
+        h3media.Error { message } => message
+        std.Malformed { at } => "malformed input at offset $at"
+        std.sys.IoError { .. } => "I/O error during ${args[0]}"
+    }
+    .Some(problem)
+}
+
+pub fn main() {
+    provide { h3codec.Media, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), std.os.Libc, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" {
+            std.sys.Stdio.eprintln(USAGE)
+            if args.is_empty() { std.os.exit(2) }
+            return
+        }
+        let .Some(n) = h3gpu.reader_count() else { std.os.exit(1); return }
+        let result = if n == 1 {
+            provide { h3gpu.Serial } { run_command(args) }
+        } else {
+            let readers = h3gpu.ReadPool.new(n)
+            defer h3gpu.ReadPool.release(move readers)
+            let lanes = readers.lanes()
+            scope {
+                let pool = fork { lanes.serve() }
+                defer {
+                    lanes.close()
+                    std.tasks.Task.join(move pool)
+                }
+                provide { h3gpu.Pooled(lanes) } { run_command(args) }
+            }
+        }
+        let .Some(problem) = result else { return }
+        std.sys.Stdio.eprintln("mmh3-tools: $problem")
+        std.os.exit(if problem == USAGE { 2 } else { 1 })
+    }
+}

@@ -1,0 +1,15 @@
+namespace h3graph
+
+pub fn Graph.to_bf16(mut g: Graph, x: Buffer) -> Buffer fails { Problem } {
+    if x.bytes != 4*x.len() { fail Problem { message: "expected FP32 input" } }
+    let out = g.bind(x.rows,x.cols,2*x.len(),.Empty)?
+    g.run("to_bf16",[x,out],[x.len().to_u32(),0],x.len(),false)?
+    out
+}
+
+pub fn Graph.from_bf16(mut g: Graph, x: Buffer) -> Buffer fails { Problem } {
+    if x.bytes != 2*x.len() { fail Problem { message: "expected BF16 input" } }
+    let out = g.empty(x.rows,x.cols)?
+    g.run("from_bf16",[x,out],[x.len().to_u32(),0],x.len(),false)?
+    out
+}

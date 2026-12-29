@@ -1,0 +1,412 @@
+namespace h3linear
+
+fn tensor(mut g: h3graph.Graph, key: str, dtype: str, rows: u64, cols: u64) {
+    let size: u64 = match dtype { "I8" => 1, "F32" => 4, _ => 2 }
+    g.tensors.insert(key.clone(), h3graph.Tensor { shape: [rows, cols], dtype: dtype.clone(), offset: 0, bytes: rows * cols * size })
+}
+
+fn conv(mut g: h3graph.Graph, name: str, n: u64, k: u64) {
+    tensor(mut g, "${name}.weight", "I8", n, k)
+    tensor(mut g, "${name}.weight_scale", "F32", n, 1)
+}
+
+fn dispatch(g: h3graph.Graph, expected: str, words: [u32], threads: u64, grouped: bool) -> bool {
+    for op in g.ops {
+        if op is .Kernel { name, args, params, count, groups } {
+            if name == expected && count == threads && groups == grouped && params.len() == words.len() {
+                let same = args.len() > 0
+                for i in 0..words.len() {
+                    if words[i] != params[i] { same = false }
+                }
+                if same { return true }
+            }
+        }
+    }
+    false
+}
+
+test "DiT fc1 halves and row scales" {
+    let g = h3graph.Graph.new()
+    let name = "blocks.0.mlp.fc1"
+    conv(mut g, name, 28672, 5376)
+    let x = g.input("tokens", 129, 5376)?
+    let out = swiglu(mut g, x, name)?
+    assert out.rows == 129 && out.cols == 14336
+    assert dispatch(g, "rotate_pack_linear_input", [5376, 1, 0], 129, true)
+    assert dispatch(g, "mpp_int8_halves_inside", [129, 28672, 5376, 17, 0, 4], 448, true)
+}
+
+test "LoRA shares packed rows and fuses the up product" {
+    let g = h3graph.Graph.new()
+    conv(mut g, "q", 64, 256)
+    tensor(mut g, "q.bias", "BF16", 1, 64)
+    tensor(mut g, "lora.q.down", "BF16", 8, 256)
+    tensor(mut g, "lora.q.up", "BF16", 64, 8)
+    let x = g.input("tokens", 3, 256)?
+    let out = swiglu(mut g, x, "q")?
+    assert out.cols == 32
+    assert dispatch(g, "hadamard", [0], 8, true)
+    assert dispatch(g, "pack_linear_input", [256, 1, 0], 8, true)
+    assert dispatch(g, "mpp_int8", [3, 8, 256, 1, 0, 4], 1, true)
+    assert dispatch(g, "mpp_int8_halves_short", [3, 64, 256, 27, 8, 4], 1, true)
+}
+
+test "whole LoRA rows pack from checkpoint precision when they fit the register pass" {
+    for dtype in ["F32", "F16", "BF16", "I8"] {
+        for rank in [63u64, 64u64] {
+            for cols in [5376u64, 14336u64, 14592u64] {
+                let g = h3graph.Graph.new()
+                conv(mut g, "q", 128, cols)
+                tensor(mut g, "lora.q.down", dtype, rank, cols)
+                tensor(mut g, "lora.q.up", "F16", 128, rank)
+                let x = g.empty(7, cols)?
+                let _ = linear(mut g, x, "q")?
+                let code = g.value_code("lora.q.down")?
+                let direct = rank == 64 && cols <= 14336 && dtype != "I8"
+                let raw = g.weight("lora.q.down")?
+                let packed = false
+                for op in g.ops {
+                    if op is .Kernel { name, args, params, count, groups } {
+                        if name == "rotate_pack_int8" {
+                            assert !packed && groups && count == rank && params == [cols.to_u32(), code, 0u32]
+                            assert args.len() == 3 && args[0] == raw
+                            assert args[1].bytes == rank*cols && args[2].bytes == rank*4
+                            packed = true
+                        }
+                    }
+                }
+                assert packed == direct
+                assert dispatch(g, "hadamard", [0], rank*cols/256, true) == !direct
+                assert dispatch(g, "pack_linear_input", [cols.to_u32(), 1, 0], rank, true) == !direct
+                assert dispatch(g, "convert_float", [(rank*cols).to_u32(), code, 0], rank*cols, false) == (!direct && code != 0)
+            }
+        }
+    }
+}
+
+test "sharing an input keeps bias and LoRA local to their projection" {
+    let g = h3graph.Graph.new()
+    conv(mut g, "q", 64, 256)
+    tensor(mut g, "q.bias", "BF16", 1, 64)
+    tensor(mut g, "lora.q.down", "BF16", 8, 256)
+    tensor(mut g, "lora.q.up", "BF16", 64, 8)
+    conv(mut g, "v", 128, 256)
+    let x = g.input("tokens", 3, 256)?
+    let out = linear_many(mut g, x, ["q", "v"])?
+    assert out.len() == 2 && out[0].cols == 64 && out[1].cols == 128
+    assert dispatch(g, "mpp_int8_short", [3, 64, 256, 11, 8, 4], 1, true)
+    assert dispatch(g, "mpp_int8_short", [3, 128, 256, 1, 0, 4], 1, true)
+    let plan = g.schedule(out)?
+    assert !plan.scratch[out[0].index()] && !plan.scratch[out[1].index()]
+    conv(mut g, "bad", 128, 512)
+    assert (try linear_many(mut g, x, ["q", "bad"])).is_err()
+}
+
+test "short products use all eight groups across columns before a second row tile fits" {
+    let g = h3graph.Graph.new()
+    conv(mut g, "wide", 288, 256)
+    let x = g.input("short", 63, 256)?
+    let a = linear(mut g, x, "wide")?
+    let b = swiglu(mut g, x, "wide")?
+    assert a.cols == 288 && b.cols == 144
+    assert dispatch(g, "mpp_int8_short", [63, 288, 256, 1, 0, 4], 2, true)
+    assert dispatch(g, "mpp_int8_halves_short", [63, 288, 256, 17, 0, 4], 2, true)
+    let y = g.input("tall", 64, 256)?
+    let c = linear(mut g, y, "wide")?
+    let d = swiglu(mut g, y, "wide")?
+    assert c.cols == 288 && d.cols == 144
+    assert dispatch(g, "mpp_int8_inside", [64, 288, 256, 1, 0, 4], 3, true)
+    assert dispatch(g, "mpp_int8_halves_inside", [64, 288, 256, 17, 0, 4], 3, true)
+}
+
+test "narrow INT8 projections give each complete or partial 64 by 32 tile its own group" {
+    let g = h3graph.Graph.new()
+    let x = g.input("tokens", 129, 256)?
+    for width in [31u64, 32, 64, 73, 128, 129] {
+        let name = "projection_$width"
+        conv(mut g, name, width, 256)
+        let y = linear(mut g, x, name)?
+        assert y.cols == width && y.rows == 129
+    }
+    assert dispatch(g, "mpp_int8", [129, 31, 256, 1, 0, 4], 2, true)
+    assert dispatch(g, "mpp_int8_narrow", [129, 32, 256, 1, 0, 4], 3, true)
+    assert dispatch(g, "mpp_int8_narrow", [129, 64, 256, 1, 0, 4], 6, true)
+    assert dispatch(g, "mpp_int8_narrow", [129, 73, 256, 1, 0, 4], 9, true)
+    assert dispatch(g, "mpp_int8_narrow", [129, 128, 256, 1, 0, 4], 12, true)
+    assert dispatch(g, "mpp_int8_inside", [129, 129, 256, 1, 0, 4], 4, true)
+    let gated = swiglu(mut g, x, "projection_64")?
+    assert gated.cols == 32
+    assert dispatch(g, "mpp_int8_halves_inside", [129, 64, 256, 17, 0, 4], 2, true)
+}
+
+test "scale and convert directly from checkpoint storage" {
+    let g = h3graph.Graph.new()
+    g.tensors.insert("up", h3graph.Tensor { shape: [16,32], dtype: "BF16", offset: 0, bytes: 1024, scale: 0.5 })
+    let w = half_weight(mut g, "up")?
+    assert w.rows == 16 && w.cols == 32 && w.bytes == 1024
+    assert g.ops.len() == 3
+    assert dispatch(g, "scaled_half_weight", [512, 2, 1056964608], 512, false)
+    tensor(mut g, "unit", "F16", 16, 32)
+    let raw = g.weight("unit")?
+    let unit = half_weight(mut g, "unit")?
+    assert unit == raw && g.ops.len() == 4
+}
+
+test "shared packing and FP16 bands" {
+    let g = h3graph.Graph.new()
+    conv(mut g, "wide", 512, 256)
+    conv(mut g, "deep", 128, 256)
+    let x = g.input("tokens", 4097, 256)?
+    let p = pack(mut g, x, .Fp16)?
+    let wide = prepacked(mut g, p, "wide", false)?
+    let deep = prepacked(mut g, p, "deep", true)?
+    assert wide.cols == 512 && deep.cols == 64
+    assert dispatch(g, "rotate_pack_linear_input", [256, 0, 0], 4097, true)
+    assert dispatch(g, "mpp_fp16", [4097, 512, 256, 1, 0, 16], 264, true)
+    assert dispatch(g, "mpp_fp16", [4097, 128, 256, 1, 0, 2], 66, true)
+    assert dispatch(g, "swiglu", [262208, 64], 262208, false)
+}
+
+test "MPS FP16 and FP32 use different conversions and finish order" {
+    let g = h3graph.Graph.new()
+    conv(mut g, "q", 32, 256)
+    tensor(mut g, "q.bias", "F32", 1, 32)
+    tensor(mut g, "lora.q.down", "F32", 8, 256)
+    tensor(mut g, "lora.q.up", "F32", 32, 8)
+    let x = g.input("tokens", 2, 256)?
+    let a = project(mut g, x, "q", .MpsFp16, false)?
+    assert a.cols == 32
+    assert dispatch(g, "int8_to_half", [8192, 0], 8192, false)
+    assert dispatch(g, "finish_linear", [64, 32, 7], 64, false)
+    let b = project(mut g, x, "q", .Fp32, false)?
+    assert b.cols == 32
+    assert dispatch(g, "hadamard", [0], 2, true)
+    assert dispatch(g, "convert_float", [8192, 3, 0], 8192, false)
+    assert dispatch(g, "binary_op", [64, 32, 1], 64, false)
+    assert dispatch(g, "binary_op", [64, 32, 0], 64, false)
+    assert dispatch(g, "binary_op", [64, 64, 0], 64, false)
+}
+
+test "MPS slabs retain the full output stride and a partial tail" {
+    let g = h3graph.Graph.new()
+    tensor(mut g, "dense.weight", "BF16", 8193, 1024)
+    let x = g.input("tokens", 2, 1024)?
+    let y = linear(mut g, x, "dense")?
+    assert y.cols == 8193
+    assert dispatch(g, "convert_float", [8388608, 2, 0], 8388608, false)
+    assert dispatch(g, "convert_float", [1024, 2, 8388608], 1024, false)
+    let .Product { x: input, w, out, offset, half } = g.ops[g.ops.len() - 1] else {
+        assert false
+        return
+    }
+    assert input == x && out == y && offset == 8192 && w.rows == 1 && !half
+}
+
+test "plain half weights and dense adapters" {
+    let g = h3graph.Graph.new()
+    tensor(mut g, "fc.weight", "F16", 96, 8)
+    tensor(mut g, "fc.bias", "F16", 1, 96)
+    let x = g.input("tokens", 2, 8)?
+    let a = linear_fp16(mut g, x, "fc")?
+    assert a.cols == 96
+    assert dispatch(g, "pack_linear_input", [8, 0, 0], 2, true)
+    assert dispatch(g, "mpp_fp16_weights", [2, 96, 8, 2, 0, 4], 2, true)
+    tensor(mut g, "lora.fc.down", "F16", 4, 8)
+    tensor(mut g, "lora.fc.up", "F16", 96, 4)
+    let y = swiglu(mut g, x, "fc")?
+    assert y.cols == 48
+    assert dispatch(g, "mpp_lora", [2, 4, 8], 1, true)
+    assert dispatch(g, "mpp_lora", [2, 96, 4], 2, true)
+    assert dispatch(g, "convert_float", [768, 1, 0], 768, false)
+}
+
+test "reject malformed dimensions and incomplete adapters" {
+    let g = h3graph.Graph.new()
+    let x = g.input("tokens", 3, 256)?
+    conv(mut g, "q", 33, 256)
+    assert (try swiglu(mut g, x, "q")).is_err()
+    let short = g.input("bad", 3, 128)?
+    assert (try linear(mut g, short, "q")).is_err()
+    assert (try pack(mut g, short, .Int8)).is_err()
+    tensor(mut g, "lora.q.down", "F16", 8, 256)
+    assert (try linear(mut g, x, "q")).is_err()
+    tensor(mut g, "lora.q.up", "F16", 33, 9)
+    assert (try linear(mut g, x, "q")).is_err()
+    tensor(mut g, "q.bias", "F32", 1, 32)
+    assert (try linear(mut g, x, "q")).is_err()
+}
+
+test "video VAE attention binds scales and bias in native order" {
+    let g = h3graph.Graph.new()
+    let name = "decoder.transformer_blocks.0.attn.to_out"
+    conv(mut g, name, 2048, 2048)
+    tensor(mut g, "${name}.bias", "F32", 2048, 1)
+    let x = g.input("tokens", 64, 2048)?
+    let y = linear(mut g, x, name)?
+    let w = g.weight("${name}.weight")?
+    let scales = g.weight("${name}.weight_scale")?
+    let bias = g.weight("${name}.bias")?
+    let .Kernel { name: kernel, args, params, count, groups } = g.ops[g.ops.len() - 1] else {
+        assert false
+        return
+    }
+    assert kernel == "mpp_int8_inside" && count == 16 && groups
+    assert args.len() == 8 && args[0].bytes == x.len() && args[1] == w && args[2] == y
+    assert args[3].len() == 64 && args[4].index() == scales.index() && args[5].index() == bias.index()
+    assert args[6] == args[3] && args[7] == args[3]
+    assert params == [64, 2048, 2048, 3, 0, 4]
+}
+
+test "raw INT8 products reject an overflowing signed accumulator" {
+    let g = h3graph.Graph.new()
+    let x = g.input("rows", 1, 147456)?
+    let w = g.bind(1, 147456, 147456, .Empty)?
+    assert (try unscaled_int8(mut g, x, w)).is_err()
+    assert int8_fits(2147483647 / 16256) && !int8_fits(2147483647 / 16256 + 1)
+}
+
+test "signed accumulation overflow falls back to rotated FP32" {
+    let g = h3graph.Graph.new()
+    conv(mut g, "wide", 2, 132352)
+    let x = g.input("tokens", 1, 132352)?
+    let y = linear(mut g, x, "wide")?
+    assert y.cols == 2
+    assert dispatch(g, "hadamard", [0], 517, true)
+    assert dispatch(g, "convert_float", [264704, 3, 0], 264704, false)
+}
+
+test "audio projection flattens singleton kernel dimensions" {
+    let g = h3graph.Graph.new()
+    g.tensors.insert("dec_in_proj.weight", h3graph.Tensor { shape: [2048, 32, 1], dtype: "F32", offset: 0, bytes: 262144 })
+    let x = g.input("tokens", 2, 32)?
+    let y = linear(mut g, x, "dec_in_proj")?
+    assert y.rows == 2 && y.cols == 2048 && g.ops.len() == 4
+}
+
+test "gate before packing a ConvRot down projection" {
+    let g = h3graph.Graph.new()
+    conv(mut g, "down", 5120, 25600)
+    let x = g.input("tokens", 7, 51200)?
+    let out = linear_gated(mut g, x, "down")?
+    assert out.cols == 5120 && out.rows == 7
+    assert dispatch(g, "rotate_pack_linear_input", [25600, 1, 1], 7, true)
+    assert dispatch(g, "mpp_int8_short", [7, 5120, 25600, 1, 0, 4], 20, true)
+}
+
+test "vision patches use plain half products even for BF16 convolution weights" {
+    let g = h3graph.Graph.new()
+    let n: u64 = 96 * 3 * 2 * 16 * 16
+    g.tensors.insert("proj.weight", h3graph.Tensor { shape: [96,3,2,16,16], dtype: "BF16", offset: 0, bytes: n*2 })
+    tensor(mut g, "proj.bias", "BF16", 1, 96)
+    let patches = g.input("patches", 2, 1536)?
+    let result = linear_fp16(mut g,patches,"proj")?
+    assert result.cols == 96
+    assert dispatch(g, "scaled_half_weight", [n.to_u32(), 2, 1065353216], n, false)
+    assert dispatch(g,"mpp_fp16_weights",[2,96,1536,2,0,4],2,true)
+}
+
+priv fn qkv_layer(mut g: h3graph.Graph) {
+    conv(mut g, "qkv", 768, 256)
+    tensor(mut g, "qkv.bias", "F32", 768, 1)
+}
+
+test "fused QKV replaces the projection and attention preparation" {
+    let g = h3graph.Graph.new()
+    qkv_layer(mut g)
+    let x = g.input("tokens", 129, 256)?
+    let norm = g.empty(1, 128)?
+    let angles = g.empty(129, 24)?
+    let p = pack(mut g, x, .Int8)?
+    let .Some((q, k, v)) = prepacked_qkv(mut g, p, "qkv", 2, norm, norm, 1e-5, .Some(angles))? else { assert false; return }
+    assert dispatch(g, "mpp_int8_qkv_inside", [129, 2, 256, 3, 0, 4, 24, 925353388], 12, true)
+    assert q.rows == 129 && q.cols == 256 && q.bytes == 129 * 256 * 2
+    let .Kernel { args, .. } = g.ops[g.ops.len() - 1] else { assert false; return }
+    assert args.len() == 13 && args[7] == norm && args[8] == norm && args[9] == angles
+    assert args[10] == q && args[11] == k && args[12] == v
+    assert args[5] == args[2] && args[6] == args[2]
+}
+
+test "fused QKV packs plain rows and keeps the LoRA product" {
+    let g = h3graph.Graph.new()
+    qkv_layer(mut g)
+    tensor(mut g, "lora.qkv.down", "BF16", 8, 256)
+    tensor(mut g, "lora.qkv.up", "BF16", 768, 8)
+    let x = g.input("tokens", 129, 256)?
+    let norm = g.empty(1, 128)?
+    let result = project_qkv(mut g, x, "qkv", 2, norm, norm, 1e-5, .None)?
+    assert result.is_some()
+    assert dispatch(g, "rotate_pack_linear_input", [256, 1, 0], 129, true)
+    assert dispatch(g, "mpp_int8", [129, 8, 256, 1, 0, 4], 2, true)
+    assert dispatch(g, "mpp_int8_qkv_inside", [129, 2, 256, 11, 8, 4, 0, 925353388], 12, true)
+    let .Kernel { args, .. } = g.ops[g.ops.len() - 1] else { assert false; return }
+    assert args[9] == norm && args[5] != args[2] && args[6] != args[2]
+}
+
+test "interleaved QKV preserves whole tiles and the combined projection limit" {
+    let g = h3graph.Graph.new()
+    qkv_layer(mut g)
+    conv(mut g, "odd", 576, 256)
+    let rows = 2147483647u64 / 768
+    let x = g.input("tokens", 129, 256)?
+    let fits = g.input("last", rows, 256)?
+    let large = g.input("large", rows + 1, 256)?
+    let norm = g.empty(1, 64)?
+    let wide = g.empty(1, 128)?
+    let angles = g.empty(129, 33)?
+    let before = g.ops.len()
+    assert project_interleaved_qkv(mut g, x, "odd", 3, norm, norm, 1e-5, .None)?.is_none()
+    assert project_interleaved_qkv(mut g, x, "qkv", 4, wide, norm, 1e-5, .None)?.is_none()
+    assert project_interleaved_qkv(mut g, x, "qkv", 4, norm, norm, 1e-5, .Some(angles))?.is_none()
+    assert project_interleaved_qkv(mut g, large, "qkv", 4, norm, norm, 1e-5, .None)?.is_none()
+    assert g.ops.len() == before
+    let .Some((q, k, v)) = project_interleaved_qkv(mut g, x, "qkv", 4, norm, norm, 1e-5, .None)? else { assert false; return }
+    assert dispatch(g, "mpp_int8_qkv_per_head_64", [129, 2, 256, 3, 0, 4, 0, 925353388], 12, true)
+    for buf in [q, k, v] { assert buf.rows == 129 && buf.cols == 256 && buf.bytes == 129 * 256 * 2 }
+    assert project_interleaved_qkv(mut g, fits, "qkv", 4, norm, norm, 1e-5, .None)?.is_some()
+}
+
+test "ineligible QKV appends nothing" {
+    let g = h3graph.Graph.new()
+    qkv_layer(mut g)
+    tensor(mut g, "float.weight", "BF16", 768, 256)
+    let few = g.input("few", 63, 256)?
+    let x = g.input("tokens", 64, 256)?
+    let norm = g.empty(1, 128)?
+    let narrow = g.empty(1, 64)?
+    let angles = g.empty(63, 24)?
+    let before = g.ops.len()
+    assert project_qkv(mut g, few, "qkv", 2, norm, norm, 1e-5, .None)?.is_none()
+    assert project_qkv(mut g, x, "float", 2, norm, norm, 1e-5, .None)?.is_none()
+    assert project_qkv(mut g, x, "qkv", 4, norm, norm, 1e-5, .None)?.is_none()
+    assert project_qkv(mut g, x, "qkv", 2, narrow, norm, 1e-5, .None)?.is_none()
+    assert project_qkv(mut g, x, "qkv", 2, norm, norm, 1e-5, .Some(angles))?.is_none()
+    assert g.ops.len() == before
+    let p = pack(mut g, x, .Fp16)?
+    let packed = g.ops.len()
+    assert prepacked_qkv(mut g, p, "qkv", 2, norm, norm, 1e-5, .None)?.is_none()
+    assert g.ops.len() == packed
+}
+
+test "FP32 adapter products apply their coefficient after both matrix products" {
+    for mode in [Precision.Fp32,Precision.MpsFp16] {
+        let g = h3graph.Graph.new()
+        conv(mut g,"q",64,256)
+        tensor(mut g,"lora.q.down","F16",8,256)
+        let scale: f32 = 0.5
+        g.tensors.insert("lora.q.up",h3graph.Tensor { shape: [64,8], dtype: "F16", offset: 0, bytes: 1024, scale })
+        let x = g.empty(3,256)?
+        let _ = project(mut g,x,"q",mode,false)?
+        let product: Option<h3graph.Buffer> = .None
+        let scaled: Option<h3graph.Buffer> = .None
+        for op in g.ops {
+            if op is .Product { w, out, .. } && w.rows == 64 && w.cols == 8 { product = .Some(out) }
+            if op is .Kernel { name, args, params, .. } && name == "unary_op" {
+                assert product == .Some(args[0]) && params == [192u32,0u32,scale.to_bits()]
+                scaled = .Some(args[1])
+            }
+        }
+        let .Kernel { name, args, .. } = g.ops[g.ops.len()-1] else { assert false; return }
+        if mode == .Fp32 { assert name == "binary_op" && scaled == .Some(args[1]) }
+        else { assert name == "finish_linear" && scaled == .Some(args[4]) }
+    }
+}

@@ -1,0 +1,99 @@
+namespace h3codec
+
+pub extern service Media {
+    fn apple() -> i32 = "h3codec_apple"
+    fn compress_bound(n: u64) -> u64 = "compressBound"
+    fn compress(@ptr mut output: [u8], @ptr mut length: [u64], @ptr input: [u8], n: u64, level: i32) -> i32 = "compress2"
+    fn checksum(crc: u64, @ptr bytes: [u8], length: u32) -> u64 = "crc32"
+    fn png_rows(@ptr planes: [f32], @ptr mut rows: [u8], width: u64, height: u64) -> i32 = "h3codec_png_rows"
+    fn write_png(@ptr path: [u8], @ptr planes: [f32], width: u64, height: u64) -> i32 = "h3codec_write_png"
+    fn write_device(@ptr path: [u8], buffer: u64, @ptr sound: [f32], w: u64, h: u64, t: u64, samples: u64, @ptr mut error: [u8]) -> i32 = "h3codec_write_device"
+    fn write(@ptr path: [u8], @ptr pixels: [f32], @ptr sound: [f32], w: u64, h: u64, t: u64, samples: u64, @ptr mut error: [u8]) -> i32 = "h3codec_write"
+    fn write_yuv(@ptr path: [u8], @ptr frames: [u8], @ptr sound: [f32], w: u64, h: u64, t: u64, samples: u64, @ptr mut error: [u8]) -> i32 = "h3codec_write_yuv"
+    fn read(@ptr path: [u8], mode: u64, limit: u64, @ptr mut info: [u64], @ptr mut rate: [f64], @ptr mut error: [u8]) -> u64 = "h3codec_read"
+    fn copy(handle: u64, index: u64, @ptr mut dest: [f32], count: u64) -> i32 = "h3codec_copy"
+    fn close(handle: u64) = "h3codec_close"
+}
+
+fn bad(message: str) -> h3media.Error { h3media.Error { message: message.clone() } }
+
+fn terminated(path: str) -> Vec<u8> fails { h3media.Error } {
+    if path.is_empty() || path.contains("\0") { fail bad("invalid media path") }
+    let bytes = Vec.with_capacity<u8>(path.len()+1)
+    for i in 0..path.len() { bytes.push(path.byte(i)) }
+    bytes.push(0)
+    bytes
+}
+
+fn detail(buf: [u8]) -> h3media.Error {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    bad(std.text.from_utf8_slice(buf[0..n]) ?? "invalid native error")
+}
+
+pub fn video(path: str, pixels: [f32], sound: [f32], w: u64, h: u64, t: u64) needs { Media } fails { h3media.Error } {
+    if pixels.len() != check_video(sound,w,h,t)?*3 { fail bad("expected RGB [3,T,H,W]") }
+    for x in pixels { if !x.is_finite() { fail bad("non-finite pixel") } }
+    let error = Vec.filled<u8>(1024,0)
+    if Media.write(terminated(path)?,pixels,sound,w,h,t,sound.len()/2,mut error) != 0 { fail detail(error) }
+}
+
+pub fn video_yuv(path: str, frames: [u8], sound: [f32], w: u64, h: u64, t: u64) needs { Media } fails { h3media.Error } {
+    if frames.len() != check_video(sound,w,h,t)?*3/2 { fail bad("expected planar YUV420 [T,H*W*3/2]") }
+    let error = Vec.filled<u8>(1024,0)
+    if Media.write_yuv(terminated(path)?,frames,sound,w,h,t,sound.len()/2,mut error) != 0 { fail detail(error) }
+}
+
+fn check_video(sound: [f32], w: u64, h: u64, t: u64) -> u64 fails { h3media.Error } {
+    if w == 0 || h == 0 || w%2 != 0 || h%2 != 0 || w > 16384 || h > 16384 || t == 0 ||
+        t > 12582 { fail bad("expected even video dimensions within 16384 per side and 12582 frames") }
+    if sound.len() == 0 || sound.len()%2 != 0 { fail bad("expected stereo [2,S]") }
+    for x in sound { if !x.is_finite() { fail bad("non-finite sample") } }
+    w*h*t
+}
+
+pub fn device_video(path: str, buffer: h3gpu.Output, sound: [f32], w: u64, h: u64, t: u64) needs { Media } fails { h3media.Error } {
+    if buffer.bytes != check_video(sound,w,h,t)?*12 { fail bad("expected RGB [3,T,H,W]") }
+    if Media.apple() == 0 || buffer.bytes / 4 > 4294967295 { fail bad("unsupported device video buffer") }
+    let error = Vec.filled<u8>(1024,0)
+    if Media.write_device(terminated(path)?,buffer.handle(),sound,w,h,t,sound.len()/2,mut error) != 0 { fail detail(error) }
+}
+
+fn collect(handle: u64, index: u64, count: u64) -> Vec<f32> needs { Media } fails { h3media.Error } {
+    let values = Vec.filled<f32>(count,0.0)
+    if Media.copy(handle,index,mut values,count) != 0 { fail bad("unexpected native tensor size") }
+    values
+}
+
+fn read(path: str, mode: u64, limit: u64) -> h3media.ReferenceClip needs { Media } fails { h3media.Error } {
+    let info: [u64;4] = [0,0,0,0]
+    let rate: [f64;1] = [0.0]
+    let error = Vec.filled<u8>(1024,0)
+    let handle = Media.read(terminated(path)?,mode,limit,mut info,mut rate,mut error)
+    if handle == 0 { fail detail(error) }
+    defer Media.close(handle)
+    let frames = Vec.with_capacity<h3media.Picture>(info[2])
+    for i in 0..info[2] {
+        frames.push(h3media.Picture { width: info[0], height: info[1], pixels: collect(handle,i,3*info[0]*info[1])? })
+    }
+    let sound: Option<Vec<f32>> = if info[3] == 0 { .None } else { .Some(collect(handle,info[2],info[3])?) }
+    h3media.ReferenceClip { frames, fps: rate[0], sound }
+}
+
+pub fn still(path: str) -> h3media.Picture needs { Media, std.sys.Process, std.sys.Fs } fails { h3media.Error, std.sys.IoError } {
+    if Media.apple() == 0 { return h3media.still(path)? }
+    let result = read(path,0,1)?
+    result.frames[0].clone()
+}
+
+pub fn audio(path: str) -> Vec<f32> needs { Media, std.sys.Process, std.sys.Fs } fails { h3media.Error, std.sys.IoError } {
+    if Media.apple() == 0 { return h3media.audio(path)? }
+    let result = read(path,1,0)?
+    result.sound ?? fail bad("missing audio track")
+}
+
+pub fn clip(path: str, limit: u64) -> h3media.ReferenceClip needs { Media, std.sys.Process, std.sys.Fs } fails { h3media.Error, std.sys.IoError } {
+    if !h3cli.extension(path,"mp4") && !h3cli.extension(path,"mov") && !h3cli.extension(path,"m4v") { return h3media.clip(path,limit)? }
+    if limit < 5 { fail bad("a reference clip needs at least five frames") }
+    read(path,2,std.num.min(limit,12582))?
+}

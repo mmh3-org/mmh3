@@ -1,0 +1,206 @@
+namespace h3cli
+
+priv fn filename_at(path: str) -> u64 {
+    let slash = std.text.rfind(path, "/") ?? return 0
+    slash + 1
+}
+
+pub fn extension(path: str, expected: str) -> bool {
+    let dot = std.text.rfind(path, ".") ?? return false
+    if dot <= filename_at(path) || path.len() - dot - 1 != expected.len() { return false }
+    for i in 0..expected.len() {
+        let c = path.byte(dot+1+i)
+        let lower = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if lower != expected.byte(i) { return false }
+    }
+    true
+}
+
+pub fn seed_path(template: str, seed: u64) -> str {
+    let at = filename_at(template)
+    let result = template[..at].clone()
+    result.push(template[at..].clone().replace("{seed}", "$seed"))
+    result
+}
+
+pub fn output_path(o: Options, seed: u64) -> str {
+    if o.seeds.is_empty() { return o.out.clone() }
+    seed_path(o.out, seed)
+}
+
+priv fn same_path(a: str, b: str) -> bool {
+    if a == b { return true }
+    // Folding .. before following a directory symlink can identify the wrong parent.
+    for path in [a.clone(), b.clone()] {
+        for part in path.split("/") {
+            if part == ".." { return false }
+        }
+    }
+    std.path.normalize(a) == std.path.normalize(b)
+}
+
+priv fn batch(mut o: Options, media: bool) fails { Error } {
+    if !o.raw.contains("seeds") {
+        if o.raw.contains("batch-size") { fail bad("--batch-size needs --seeds") }
+        return
+    }
+    if (o.raw.get("devices") ?? "").contains(",") { fail bad("--seeds needs one local device") }
+    if o.raw.contains("seed") { fail bad("give --seed or --seeds once") }
+    if media || !o.workers.is_empty() { fail bad("--seeds needs local text conditioning") }
+    if o.raw.contains("save-latent") { fail bad("--save-latent takes a single --seed") }
+    if !o.out[filename_at(o.out)..].contains("{seed}") { fail bad("--seeds needs {seed} in the --out filename") }
+    o.batch_size = number(o.raw, "batch-size", 2)?
+    if o.batch_size == 0 { fail bad("--batch-size must be positive") }
+    let seen = Set.new<u64>()
+    let list = o.raw.get("seeds") ?? ""
+    for v in list.split(",") {
+        if v.starts_with("+") { fail bad("--seeds takes comma-separated integers") }
+        let seed = integer(v, "seeds")?
+        if !seen.insert(seed) { fail bad("duplicate seed $seed") }
+        if o.raw.contains("save-context") && same_path(seed_path(o.out, seed), o.save_context) {
+            fail bad("--save-context would overwrite an output")
+        }
+        o.seeds.push(seed)
+    }
+}
+
+priv fn snap(side: f64) -> u64 {
+    std.num.max(1u64, (side / 32.0).round_ties_even().to_u64()) * 32
+}
+
+pub fn keyframe_canvas(width: u64, height: u64) -> (u64,u64) fails { Error } {
+    if width == 0 || height == 0 { fail bad("empty keyframe") }
+    let ratio = width.to_f64() / height.to_f64()
+    let w = if ratio >= 1.0 { 768.0 * ratio } else { 768.0 }
+    let h = if ratio >= 1.0 { 768.0 } else { 768.0 / ratio }
+    let scale = std.num.min(1.0, (1032192.0 / (w * h)).sqrt())
+    (snap(w * scale), snap(h * scale))
+}
+
+priv fn image_settings(mut o: Options) fails { Error } {
+    if !extension(o.out, "png") { fail bad("--out must name a .png file") }
+    o.width = number(o.raw, "width", 2048)?
+    o.height = number(o.raw, "height", 2048)?
+    if o.width < 32 || o.height < 32 || o.width > std.u64.MAX / o.height { fail bad("invalid image size, minimum 32 per side") }
+    o.min_generation_area = number(o.raw, "min-generation-area", 4194304)?
+    if o.min_generation_area < 1024 || o.min_generation_area > 16777216 { fail bad("--min-generation-area must be from 1024 to 16777216") }
+    let scale = std.num.max(1.0, (o.min_generation_area.to_f64() / (o.width * o.height).to_f64()).sqrt())
+    o.canvas_width = snap(o.width.to_f64() * scale)
+    o.canvas_height = snap(o.height.to_f64() * scale)
+    o.steps = number(o.raw, "steps", 0)?
+    if o.raw.contains("steps") && o.steps == 0 { fail bad("--steps must be positive") }
+    if o.steps == 0 && o.raw.contains("shift") { fail bad("--shift needs --steps") }
+    o.shift = real(o.raw, "shift", 12.0)?
+    if o.raw.contains("renoise-sigma") {
+        if o.draft_steps == 0 { fail bad("--renoise-sigma needs --draft-steps") }
+        o.renoise_sigma = real(o.raw, "renoise-sigma", 0.0)?
+        let limit = 1.0f32
+        if o.steps > 0 {
+            if o.draft_steps > o.steps { fail bad("--draft-steps exceeds --steps") }
+            let base = 1.0f32 - (o.draft_steps - 1).to_f32() / o.steps.to_f32()
+            limit = 1.0f32 - (1.0f32 - o.shift * base / (1.0f32 + (o.shift - 1.0f32) * base))
+        }
+        if !(o.renoise_sigma > 0.0 && o.renoise_sigma < limit) { fail bad("invalid --renoise-sigma for draft") }
+    } else if o.steps > 0 && o.draft_steps >= o.steps { fail bad("leave at least one full-size step") }
+}
+
+priv fn video_settings(mut o: Options, keyframe: bool, refs: bool) fails { Error } {
+    if !o.use_ffmpeg && !extension(o.out, "mp4") && !extension(o.out, "webm") { fail bad("choose .mp4, .webm or --ffmpeg") }
+    if !keyframe || o.raw.contains("width") || o.raw.contains("height") {
+        o.width = number(o.raw, "width", 1344)?
+        o.height = number(o.raw, "height", 768)?
+        if o.width == 0 || o.height == 0 || o.width % 32 != 0 || o.height % 32 != 0 { fail bad("video sides must be positive multiples of 32") }
+        o.canvas_width = o.width
+        o.canvas_height = o.height
+    }
+    let frames = number(o.raw, "frames", 124)?
+    let extra = (22 - frames % 17) % 17
+    if frames > std.u64.MAX - extra { fail bad("--frames exceeds the frame grid") }
+    o.frames = frames + extra
+    o.shift_video = real(o.raw, "shift-video", 12.0)?
+    o.shift_audio = real(o.raw, "shift-audio", 3.0)?
+    if o.shift_video <= 0.0 || o.shift_audio <= 0.0 { fail bad("diffusion shifts must be positive") }
+    o.schedule = choice(o.raw, "schedule", "uniform", ["uniform", "taomate", "pih3"])?
+    o.sampler = choice(o.raw, "sampler", "euler", ["euler", "renoise"])?
+    if o.schedule == "taomate" {
+        if o.raw.contains("steps") { fail bad("--schedule taomate fixes --steps at 3") }
+        o.steps = 3
+    } else if o.schedule == "pih3" {
+        o.steps = number(o.raw, "steps", 2)?
+        if o.steps != 2 && o.steps != 4 { fail bad("--schedule pih3 needs 2 or 4 steps") }
+    } else {
+        o.steps = number(o.raw, "steps", 20)?
+        if o.steps == 0 { fail bad("--steps must be positive") }
+    }
+    if o.draft_steps >= o.steps { fail bad("leave at least one full-size step") }
+    if o.raw.contains("dwd") {
+        if o.raw.contains("patch") || !o.workers.is_empty() || o.devices.len() > 1 { fail bad("--dwd needs one local device and applies its own patch") }
+        if refs || o.sampler != "euler" || o.schedule != "pih3" || o.attention == "vsa" { fail bad("--dwd needs pi-H3 Euler and FL2VA without VSA") }
+    }
+}
+
+pub fn parse(command: str, args: [str]) -> Options fails { Error } {
+    let o = scan(command, args)?
+    let image = command == "image"
+    let m = o.raw.clone()
+    o.out = m.get("out") ?? fail bad("missing --out")
+    let prompt = m.contains("prompt")
+    let file = m.contains("prompt-file")
+    if (prompt && file) || ((prompt || file) == m.contains("context")) { fail bad("give exactly one of --prompt, --prompt-file or --context") }
+    o.prompt = m.get("prompt") ?? ""
+    o.prompt_file = m.get("prompt-file") ?? ""
+    o.context = m.get("context") ?? ""
+    o.save_context = m.get("save-context") ?? ""
+    o.save_latent = m.get("save-latent") ?? ""
+    o.first_frame = m.get("first-frame") ?? ""
+    o.last_frame = m.get("last-frame") ?? ""
+    o.token_file = m.get("token") ?? ""
+    o.models = m.get("models") ?? ""
+    o.dit = m.get("dit") ?? ""
+    o.text_encoder = m.get("text-encoder") ?? ""
+    o.vae = m.get("vae") ?? ""
+    o.video_vae = m.get("video-vae") ?? ""
+    o.audio_vae = m.get("audio-vae") ?? ""
+    o.patch = m.get("patch") ?? ""
+    o.dwd = m.get("dwd") ?? ""
+    o.lora = m.get("lora") ?? ""
+    o.latent_upscaler = m.get("latent-upscaler") ?? ""
+    o.veda_predictor = m.get("veda-predictor") ?? ""
+    o.consistent = m.contains("consistent")
+    o.draft_steps = number(m, "draft-steps", 0)?
+    o.seed = number(m, "seed", 0)?
+    let refs = !o.references.is_empty() || !o.reference_audio.is_empty() || !o.reference_video.is_empty()
+    let keyframe = m.contains("first-frame") || m.contains("last-frame")
+    let limit = if image { 16u64 } else { 9u64 }
+    if o.references.len() > limit || o.reference_audio.len() > 3 || o.reference_video.len() > 3 { fail bad("too many references") }
+    if refs && keyframe { fail bad("keyframes conflict with references") }
+    if (refs || keyframe) && (m.contains("context") || m.contains("save-context") || o.draft_steps > 0) { fail bad("media needs a prompt without context saving or draft steps") }
+    if o.draft_steps == 0 && m.contains("latent-upscaler") { fail bad("--latent-upscaler needs --draft-steps") }
+    if m.lookup("devices") is .Some(cards) {
+        if m.contains("worker") && !m.contains("local-worker") { fail bad("--devices with --worker needs --local-worker") }
+        o.devices = parse_devices(cards)?
+    }
+    batch(mut o, refs || keyframe)?
+    o.attention = choice(m, "attention", if image { "dense" } else { "" }, ["dense","sol","vsa","veda"])?
+    o.attention_precision = choice(m, "attention-precision", "", ["fp32","fp16","int8-fp16","bf16","int8-fp8"])?
+    o.linear_precision = choice(m, "linear-precision", "", ["fp32","fp16","int8","mps-fp16","nvfp4"])?
+    o.lora_mode = choice(m, "lora-mode", "adapter", ["adapter","merge"])?
+    o.lora_strength = real(m, "lora-strength", 1.0)?
+    o.vram_budget = real(m, "vram-budget", 0.0)?
+    if o.vram_budget < 0.0 { fail bad("negative --vram-budget") }
+    o.sparse_tau = real(m, "sparse-tau", 1.3)?
+    o.sparse_start = real(m, "sparse-start", if o.attention == "sol" { 0.2 } else { 0.0 })?
+    if o.sparse_start < 0.0 || o.sparse_start > 1.0 { fail bad("--sparse-start must be between 0 and 1") }
+    o.vsa_sparsity = fraction(m, "vsa-sparsity")?
+    o.veda_sparsity = fraction(m, "veda-sparsity")?
+    o.veda_reference_sparsity = fraction(m, "veda-reference-sparsity")?
+    if image { image_settings(mut o)? } else { video_settings(mut o, keyframe, refs)? }
+    if o.draft_steps > 0 && (o.canvas_width % 64 != 0 || o.canvas_height % 64 != 0) { fail bad("--draft-steps needs canvas sides divisible by 64") }
+    o
+}
+
+pub fn parse_devices(cards: str) -> Vec<u64> fails { Error } {
+    let result = Vec.new<u64>()
+    for card in cards.split(",") { result.push(integer(card.trim(), "devices")?) }
+    result
+}

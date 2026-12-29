@@ -13,10 +13,15 @@
 use mmh3_core::dit::timestep::Modality;
 use mmh3_core::safetensors::SafeTensors;
 use mmh3_core::tensor::Tensor;
+use mmh3_core::vision::VisionPrompt;
+#[cfg(feature = "cuda")]
+use mmh3_cuda::vision::VisionEmbeddings;
+#[cfg(feature = "metal")]
+use mmh3_metal::{text_encoder::PicturePrefix, vision::VisionEmbeddings};
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "cuda")]
@@ -72,14 +77,269 @@ impl DitKey {
     }
 }
 
-/// What an encoded prompt was made from: the text encoder, by its checkpoint's digest, the token
-/// ids it read and the reference pictures it saw, by their digests. Two of these equal means the
-/// same states, so a server with them kept need not read the encoder again.
+/// What the DiT of `file` with the adapters `options` asks for is kept under, with those adapters
+/// and the files they come from.
+pub(crate) fn dit_key(
+    file: &SafeTensors,
+    options: &HashMap<&str, &str>,
+) -> Result<(DitKey, Adapters), Box<dyn Error>> {
+    let adapters = wanted_adapters(options)?;
+    let key = DitKey {
+        checkpoint: file.local_identity(),
+        adapters: adapters
+            .iter()
+            .map(|(_, adapter)| (adapter.digest, adapter.strength.to_bits(), adapter.mode))
+            .collect(),
+    };
+    Ok((key, adapters))
+}
+
+/// Adapters with the files they come from, in the order they apply.
+type Adapters = Vec<(SafeTensors, mmh3_core::worker::Adapter)>;
+
+/// The patch of `--patch` and the LoRA of `--lora` with the files they come from, in the order they
+/// apply, since they do not commute. A patch applies as adapters at full strength.
+fn wanted_adapters(options: &HashMap<&str, &str>) -> Result<Adapters, Box<dyn Error>> {
+    use crate::models::model_file;
+    use mmh3_core::worker::Adapter;
+
+    let wanted = [
+        (
+            model_file(options, "patch", &["patches", "loras"])?,
+            1.0,
+            "adapter",
+        ),
+        (
+            model_file(options, "lora", &["loras"])?,
+            crate::cli::option_float(options, "lora-strength", 1.0)?,
+            options.get("lora-mode").copied().unwrap_or("adapter"),
+        ),
+    ];
+    let mut adapters = Vec::new();
+    for (path, strength, mode) in wanted {
+        let Some(path) = path else {
+            continue;
+        };
+        let mode = match mode {
+            "adapter" => Adapter::ADAPTER,
+            "merge" => Adapter::MERGE,
+            other => {
+                return Err(format!("--lora-mode must be adapter or merge, not {other}").into());
+            }
+        };
+        let file = SafeTensors::open(Path::new(&path))?;
+        let digest = file.local_identity();
+        adapters.push((
+            file,
+            Adapter {
+                digest,
+                strength,
+                mode,
+            },
+        ));
+    }
+    Ok(adapters)
+}
+
+#[cfg(feature = "cuda")]
+use mmh3_cuda::video_encoder::{CudaVideoEncoder as VideoEncoder, Posterior, Temporal};
+#[cfg(feature = "metal")]
+use mmh3_metal::video_encoder::{MetalVideoEncoder as VideoEncoder, Posterior, Temporal};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextPicture {
+    Edit { encoded: u64, vision: u64 },
+    Video(u64),
+}
+
+struct Pictures {
+    encoder: u64,
+    pixels: Vec<u64>,
+    posteriors: Arc<[Posterior]>,
+}
+
+/// A local video can override the encoder's attention precision. Workers and images kept by
+/// the server always encode at the device default, independently of the DiT's precision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextKey {
     pub encoder: u64,
     pub ids: Vec<u32>,
-    pub references: Vec<u64>,
+    pub references: Vec<ContextPicture>,
+    #[cfg(feature = "metal")]
+    pub attention: mmh3_metal::AttentionPrecision,
+}
+
+impl ContextKey {
+    pub fn text(encoder: u64, ids: Vec<u32>) -> Self {
+        Self {
+            encoder,
+            ids,
+            references: Vec::new(),
+            #[cfg(feature = "metal")]
+            attention: crate::metal::default_attention_precision(),
+        }
+    }
+}
+
+type Prompt = (Tensor, Vec<Modality>);
+
+fn prompt_limit(value: &str) -> usize {
+    match value.as_bytes() {
+        [digit @ b'1'..=b'8'] => usize::from(digit - b'0'),
+        _ => 1,
+    }
+}
+
+#[cfg(feature = "metal")]
+fn single_use_encoder(
+    file: &SafeTensors,
+    attention: mmh3_metal::AttentionPrecision,
+) -> Result<TextEncoder, Box<dyn Error>> {
+    let mut encoder = TextEncoder::load_fitting(file)?;
+    encoder.set_precision(crate::metal::default_linear_precision(), attention)?;
+    encoder.read_once();
+    Ok(encoder)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PromptInput<'a> {
+    Text(&'a [u32]),
+    Vision(&'a VisionPrompt),
+}
+
+impl PromptInput<'_> {
+    fn encode(
+        self,
+        encoder: &TextEncoder,
+        embeddings: &[VisionEmbeddings],
+    ) -> Result<Prompt, Box<dyn Error>> {
+        Ok(match self {
+            Self::Text(ids) => (encoder.encode(ids, &[])?.context, Vec::new()),
+            Self::Vision(prompt) => (
+                encoder.encode_prompt(prompt, embeddings, &[])?.context,
+                prompt.modalities.clone(),
+            ),
+        })
+    }
+}
+
+pub(crate) fn encode_prompt(
+    file: &SafeTensors,
+    key: Option<ContextKey>,
+    #[allow(unused_variables)] options: &HashMap<&str, &str>,
+    input: PromptInput<'_>,
+    prepare: impl Fn() -> Result<Vec<VisionEmbeddings>, Box<dyn Error>>,
+) -> Result<Prompt, Box<dyn Error>> {
+    let Some(key) = key else {
+        return with_room(|| {
+            let inputs = prepare()?;
+            #[cfg(feature = "cuda")]
+            let encoder = TextEncoder::load_fitting(file)?;
+            #[cfg(feature = "metal")]
+            let encoder = single_use_encoder(file, crate::metal::attention_precision(options)?)?;
+            input.encode(&encoder, &inputs)
+        });
+    };
+
+    // Release the vision tower before loading a text encoder. Keep the
+    // embeddings if another model has to give up its place on the device.
+    let mut prepared = None;
+    #[cfg(feature = "metal")]
+    let mut try_prefix = true;
+    Table::new(current_device()).with_room(|models| {
+        models.encode_cached(&key, |models| {
+            #[cfg(feature = "metal")]
+            if let PromptInput::Vision(prompt) = input
+                && !key.references.is_empty()
+                && std::mem::take(&mut try_prefix)
+            {
+                let kept = models.prefix.take().filter(|(pictures, prefix)| {
+                    *pictures == key.references
+                        && prefix.matches(key.encoder, key.attention, prompt)
+                });
+                let attempt = if let Some((_, prefix)) = kept {
+                    models.with_text_encoder(file.path(), &key, |encoder| {
+                        let states = encoder.continue_prompt(prompt, &prefix)?;
+                        if states.is_some() {
+                            println!("reused {} picture prompt tokens", prefix.rows());
+                        }
+                        Ok((states, Some(prefix)))
+                    })
+                } else {
+                    let inputs = prepared.insert(prepare()?);
+                    models.with_text_encoder(file.path(), &key, |encoder| {
+                        let (states, prefix) = encoder.encode_picture_prefix(prompt, inputs)?;
+                        Ok((Some(states), prefix))
+                    })
+                };
+                match attempt {
+                    Ok((states, prefix)) => {
+                        models.prefix = prefix.map(|prefix| (key.references.clone(), prefix));
+                        if let Some(states) = states {
+                            return Ok((states, prompt.modalities.clone()));
+                        }
+                    }
+                    // If retaining the prefix cost us the working space, drop
+                    // it and run the usual pass before evicting another model.
+                    Err(error) if out_of_memory(&*error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let inputs = match &prepared {
+                Some(inputs) => inputs,
+                None => prepared.insert(prepare()?),
+            };
+            models.with_text_encoder(file.path(), &key, |encoder| input.encode(encoder, inputs))
+        })
+    })
+}
+
+/// The VAE produces a distribution. Only the caller knows which noise stream to sample it with.
+pub(crate) fn picture_posteriors(
+    path: &Path,
+    pictures: &[&mmh3_core::picture::Picture],
+) -> Result<Arc<[Posterior]>, Box<dyn Error>> {
+    use mmh3_core::vae::{DEFAULT_TILE_SIZE, PICTURE_TILE_OVERLAP_MIN};
+
+    let file = SafeTensors::open(path)?;
+    let encode = || -> Result<Arc<[Posterior]>, Box<dyn Error>> {
+        let encoder = VideoEncoder::load(
+            &file,
+            Temporal::Frame,
+            DEFAULT_TILE_SIZE,
+            PICTURE_TILE_OVERLAP_MIN,
+        )?;
+        let posteriors = pictures
+            .iter()
+            .map(|picture| encoder.encode_picture(&picture.to_tensor()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(posteriors.into())
+    };
+    if !crate::generation::keeps_models() {
+        return encode();
+    }
+    let encoder = file.local_identity();
+    let pixels: Vec<_> = pictures
+        .iter()
+        .map(|picture| crate::pictures::digest(picture))
+        .collect();
+    Table::new(current_device()).with_room(|models| {
+        models.touch();
+        if let Some(kept) = &models.pictures
+            && kept.encoder == encoder
+            && kept.pixels == pixels
+        {
+            println!("reused {} picture posteriors", pixels.len());
+            return Ok(Arc::clone(&kept.posteriors));
+        }
+        let posteriors = encode()?;
+        models.pictures = Some(Pictures {
+            encoder,
+            pixels: pixels.clone(),
+            posteriors: Arc::clone(&posteriors),
+        });
+        Ok(posteriors)
+    })
 }
 
 /// One model, and when it was last used.
@@ -105,10 +365,14 @@ impl<K, T> Slot<K, T> {
 /// Which model to let go of.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    #[cfg(feature = "metal")]
+    PicturePrefix,
     TextEncoder,
     VideoDecoder,
     PictureDecoder,
     AudioDecoder,
+    #[cfg(feature = "metal")]
+    DwdDecoder,
     LatentUpscaler,
     Dit,
     /// The blocks a DiT kept on the device, which it reads on the way until it keeps some again.
@@ -119,10 +383,14 @@ impl Kind {
     /// What a line about letting go of one calls it.
     fn name(self) -> &'static str {
         match self {
+            #[cfg(feature = "metal")]
+            Kind::PicturePrefix => "the picture prefix",
             Kind::TextEncoder => "the text encoder",
             Kind::VideoDecoder => "the video VAE",
             Kind::PictureDecoder => "the picture VAE",
             Kind::AudioDecoder => "the audio VAE",
+            #[cfg(feature = "metal")]
+            Kind::DwdDecoder => "the DWD refiner",
             Kind::LatentUpscaler => "the latent upscaler",
             Kind::Dit => "the DiT",
             Kind::DitBlocks => "the DiT's blocks",
@@ -132,31 +400,48 @@ impl Kind {
     /// What a program reading an answer calls it.
     fn key(self) -> &'static str {
         match self {
+            #[cfg(feature = "metal")]
+            Kind::PicturePrefix => "picture_prefix",
             Kind::TextEncoder => "text_encoder",
             Kind::VideoDecoder => "video_vae",
             Kind::PictureDecoder => "image_vae",
             Kind::AudioDecoder => "audio_vae",
+            #[cfg(feature = "metal")]
+            Kind::DwdDecoder => "dwd",
             Kind::LatentUpscaler => "latent_upscaler",
             Kind::Dit | Kind::DitBlocks => "dit",
         }
     }
 }
 
+#[cfg(feature = "metal")]
+type DwdKey = (
+    u64,
+    mmh3_metal::LinearPrecision,
+    mmh3_metal::AttentionPrecision,
+);
+
 /// The models one device is holding on to.
 pub struct Models {
     /// Which device they were read onto, for the lines that say what became of them.
     device: usize,
+    #[cfg(feature = "metal")]
+    stream_text: bool,
     text_encoder: Slot<u64, TextEncoder>,
     video_decoder: Slot<VideoDecoderKey, VideoDecoder>,
     /// The picture VAE of MiniMax H3 Image, apart from the video VAE so that a picture after a
     /// video, or a video after a picture, finds its own still here.
     picture_decoder: Slot<VideoDecoderKey, VideoDecoder>,
     audio_decoder: Slot<u64, AudioDecoder>,
+    #[cfg(feature = "metal")]
+    dwd_decoder: Slot<DwdKey, mmh3_metal::vae::dwd::MetalDwdDecoder>,
     latent_upscaler: Slot<u64, LatentUpscaler>,
     dit: Slot<DitKey, Dit>,
-    /// The last prompt encoded, with the DiT's modality of each token, which is on the host and
-    /// stays however the device fills: it is the one thing here that costs no memory to speak of.
-    context: Option<(ContextKey, Tensor, Vec<Modality>)>,
+    contexts: Vec<(ContextKey, Prompt)>,
+    prompt_limit: usize,
+    pictures: Option<Pictures>,
+    #[cfg(feature = "metal")]
+    prefix: Option<(Vec<ContextPicture>, PicturePrefix)>,
     /// Counts the uses, so that the least recent one is the smallest.
     tick: u64,
     /// When a model was last asked for, for letting go of them all after a quiet while.
@@ -169,51 +454,113 @@ impl Models {
     pub const fn new(device: usize) -> Self {
         Self {
             device,
+            #[cfg(feature = "metal")]
+            stream_text: false,
             text_encoder: Slot::new(),
             video_decoder: Slot::new(),
             picture_decoder: Slot::new(),
             audio_decoder: Slot::new(),
+            #[cfg(feature = "metal")]
+            dwd_decoder: Slot::new(),
             latent_upscaler: Slot::new(),
             dit: Slot::new(),
-            context: None,
+            contexts: Vec::new(),
+            prompt_limit: 1,
+            pictures: None,
+            #[cfg(feature = "metal")]
+            prefix: None,
             tick: 0,
             touched: None,
             lent: 0,
         }
     }
 
-    /// The text encoder of `path`, loaded unless the kept one came from the same checkpoint.
-    pub fn text_encoder(&mut self, path: &Path, key: u64) -> Result<&TextEncoder, Box<dyn Error>> {
-        if self.text_encoder.kept.as_ref().map(|(kept, _)| *kept) != Some(key) {
+    /// The server and a local worker can use the same plain-text prompt.
+    pub fn encode_text(&mut self, path: &Path, key: &ContextKey) -> Result<Tensor, Box<dyn Error>> {
+        self.encode_cached(key, |models| {
+            models.with_text_encoder(path, key, |encoder| {
+                Ok((encoder.encode(&key.ids, &[])?.context, Vec::new()))
+            })
+        })
+        .map(|(context, _)| context)
+    }
+
+    fn encode_cached(
+        &mut self,
+        key: &ContextKey,
+        encode: impl FnOnce(&mut Self) -> Result<Prompt, Box<dyn Error>>,
+    ) -> Result<Prompt, Box<dyn Error>> {
+        if let Some(prompt) = self.context(key) {
+            println!("reused {} encoded prompt tokens", prompt.0.shape[0]);
+            return Ok(prompt);
+        }
+        let prompt = encode(self)?;
+        self.keep_context(key.clone(), prompt.0.clone(), prompt.1.clone());
+        Ok(prompt)
+    }
+
+    fn with_text_encoder<T>(
+        &mut self,
+        path: &Path,
+        key: &ContextKey,
+        encode: impl FnOnce(&TextEncoder) -> Result<T, Box<dyn Error>>,
+    ) -> Result<T, Box<dyn Error>> {
+        // Metal budgets each process separately. Several workers on one Mac may each
+        // have room for the encoder and the DiT but exhaust shared memory together.
+        #[cfg(feature = "metal")]
+        if self.stream_text {
+            let file = SafeTensors::open_version(path, key.encoder)?;
+            let encoder = single_use_encoder(&file, key.attention)?;
+            return encode(&encoder);
+        }
+        encode(self.text_encoder(path, key)?)
+    }
+
+    /// The same encoder may be used at different precisions by consecutive requests.
+    pub fn text_encoder(
+        &mut self,
+        path: &Path,
+        key: &ContextKey,
+    ) -> Result<&TextEncoder, Box<dyn Error>> {
+        if self.text_encoder.kept.as_ref().map(|(kept, _)| *kept) != Some(key.encoder) {
             self.text_encoder.kept = None;
-            let file = SafeTensors::open(path)?;
-            #[allow(unused_mut)]
-            let mut encoder = self.read_fitting(
+            let file = SafeTensors::open_version(path, key.encoder)?;
+            let encoder = self.read_fitting(
                 || load(path, || TextEncoder::load(&file)),
                 || load(path, || TextEncoder::load_fitting(&file)),
             )?;
-            #[cfg(feature = "metal")]
-            encoder.set_precision(
-                crate::metal::default_linear_precision(),
-                crate::metal::default_attention_precision(),
-            )?;
-            self.text_encoder.kept = Some((key, encoder));
+            self.text_encoder.kept = Some((key.encoder, encoder));
         }
         self.text_encoder.used = self.touch();
-        Ok(&self.text_encoder.kept.as_ref().expect("just loaded").1)
+        let encoder = &mut self.text_encoder.kept.as_mut().expect("just loaded").1;
+        #[cfg(feature = "metal")]
+        encoder.set_precision(crate::metal::default_linear_precision(), key.attention)?;
+        Ok(encoder)
     }
 
-    /// The encoded prompt kept under `key`, when the last one was.
-    pub fn context(&self, key: &ContextKey) -> Option<(Tensor, Vec<Modality>)> {
-        self.context
-            .as_ref()
-            .filter(|(kept, _, _)| kept == key)
-            .map(|(_, context, modalities)| (context.clone(), modalities.clone()))
+    pub fn context(&mut self, key: &ContextKey) -> Option<Prompt> {
+        let i = self.contexts.iter().position(|(kept, _)| kept == key)?;
+        self.contexts[i..].rotate_left(1);
+        self.touch();
+        self.contexts.last().map(|(_, prompt)| prompt.clone())
     }
 
-    /// Keeps an encoded prompt in place of the last one.
     pub fn keep_context(&mut self, key: ContextKey, context: Tensor, modalities: Vec<Modality>) {
-        self.context = Some((key, context, modalities));
+        // A long prompt may still be the sole entry, as on a device without history.
+        self.contexts.retain(|(kept, _)| kept != &key);
+        self.contexts.push((key, (context, modalities)));
+        while self.contexts.len() > 1
+            && (self.contexts.len() > self.prompt_limit
+                || self
+                    .contexts
+                    .iter()
+                    .map(|(_, (states, _))| states.shape[0])
+                    .sum::<usize>()
+                    > 4096)
+        {
+            self.contexts.remove(0);
+        }
+        self.touch();
     }
 
     /// The video decoder of `path` for the tile geometry `key` names.
@@ -257,8 +604,8 @@ impl Models {
         path: &Path,
         key: VideoDecoderKey,
     ) -> Result<VideoDecoder, Box<dyn Error>> {
-        let file = SafeTensors::open(path)?;
-        let (_, tile_size, tile_overlap) = key;
+        let (identity, tile_size, tile_overlap) = key;
+        let file = SafeTensors::open_version(path, identity)?;
         self.read(|| {
             load(path, || {
                 #[allow(unused_mut)]
@@ -322,12 +669,28 @@ impl Models {
     ) -> Result<&AudioDecoder, Box<dyn Error>> {
         if self.audio_decoder.kept.as_ref().map(|(kept, _)| *kept) != Some(key) {
             self.audio_decoder.kept = None;
-            let file = SafeTensors::open(path)?;
+            let file = SafeTensors::open_version(path, key)?;
             let decoder = self.read(|| load(path, || AudioDecoder::load(&file, "")))?;
             self.audio_decoder.kept = Some((key, decoder));
         }
         self.audio_decoder.used = self.touch();
         Ok(&self.audio_decoder.kept.as_ref().expect("just loaded").1)
+    }
+
+    #[cfg(feature = "metal")]
+    pub(crate) fn dwd_decoder(
+        &mut self,
+        file: &SafeTensors,
+        key: DwdKey,
+    ) -> Result<&mmh3_metal::vae::dwd::MetalDwdDecoder, Box<dyn Error>> {
+        if self.dwd_decoder.kept.as_ref().map(|(kept, _)| *kept) != Some(key) {
+            self.dwd_decoder.kept = None;
+            let decoder =
+                self.read(|| mmh3_metal::vae::dwd::MetalDwdDecoder::load(file, key.1, key.2))?;
+            self.dwd_decoder.kept = Some((key, decoder));
+        }
+        self.dwd_decoder.used = self.touch();
+        Ok(&self.dwd_decoder.kept.as_ref().expect("just loaded").1)
     }
 
     /// The latent upscaler of `path`, loaded unless the kept one came from the same checkpoint.
@@ -338,7 +701,7 @@ impl Models {
     ) -> Result<&LatentUpscaler, Box<dyn Error>> {
         if self.latent_upscaler.kept.as_ref().map(|(kept, _)| *kept) != Some(key) {
             self.latent_upscaler.kept = None;
-            let file = SafeTensors::open(path)?;
+            let file = SafeTensors::open_version(path, key)?;
             let upscaler = self.read(|| load(path, || LatentUpscaler::load(&file)))?;
             self.latent_upscaler.kept = Some((key, upscaler));
         }
@@ -417,6 +780,8 @@ impl Models {
             (self.video_decoder.kept.is_some(), Kind::VideoDecoder),
             (self.picture_decoder.kept.is_some(), Kind::PictureDecoder),
             (self.audio_decoder.kept.is_some(), Kind::AudioDecoder),
+            #[cfg(feature = "metal")]
+            (self.dwd_decoder.kept.is_some(), Kind::DwdDecoder),
             (self.latent_upscaler.kept.is_some(), Kind::LatentUpscaler),
             (self.dit.kept.is_some(), Kind::Dit),
         ]
@@ -428,12 +793,26 @@ impl Models {
 
     /// Lets go of every model, and says how many there were.
     pub fn release_all(&mut self) -> usize {
+        #[cfg(feature = "metal")]
+        {
+            self.prefix = None;
+        }
         let mut released = 0;
         while self.release_oldest().is_some() {
             released += 1;
         }
+        self.contexts.clear();
+        self.pictures = None;
         self.touched = None;
         released
+    }
+
+    fn release_if_idle(&mut self, idle: Duration) -> usize {
+        if self.lent == 0 && self.idle_for().is_some_and(|quiet| quiet >= idle) {
+            self.release_all()
+        } else {
+            0
+        }
     }
 
     /// What the kept DiT is, for a caller deciding whether it has anything to read at all.
@@ -487,11 +866,20 @@ impl Models {
         lent
     }
 
-    /// Puts back a DiT `lend_dit` lent, and tells whoever waits for the memory it holds.
-    pub fn return_dit(&mut self, key: DitKey, dit: Dit) {
+    /// Finish a loan even when a failed session can no longer vouch for the model's readers.
+    pub fn return_dit(
+        &mut self,
+        model: (DitKey, Dit),
+        result: Result<(), Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
         self.lent -= 1;
-        self.keep_dit(key, dit);
+        if result.is_ok() {
+            self.keep_dit(model.0, model.1);
+        } else {
+            drop(model);
+        }
         RETURNED[self.device].notify_all();
+        result
     }
 
     /// Keeps a DiT for the sessions that follow.
@@ -511,11 +899,17 @@ impl Models {
     /// only reads on the way what the other model left no room for. A DiT in `kept` still gives up
     /// its blocks unless `kept` holds those too.
     fn release_oldest_except(&mut self, kept: &[Kind]) -> Option<Kind> {
+        #[cfg(feature = "metal")]
+        if !kept.contains(&Kind::PicturePrefix) && self.prefix.take().is_some() {
+            return Some(Kind::PicturePrefix);
+        }
         let mut models = [
             (self.text_encoder.releasable(), Kind::TextEncoder),
             (self.video_decoder.releasable(), Kind::VideoDecoder),
             (self.picture_decoder.releasable(), Kind::PictureDecoder),
             (self.audio_decoder.releasable(), Kind::AudioDecoder),
+            #[cfg(feature = "metal")]
+            (self.dwd_decoder.releasable(), Kind::DwdDecoder),
             (self.latent_upscaler.releasable(), Kind::LatentUpscaler),
             (self.dit.releasable(), Kind::Dit),
         ]
@@ -535,11 +929,15 @@ impl Models {
             (!kept.contains(&kind)).then_some(kind)
         })?;
         match kind {
+            #[cfg(feature = "metal")]
+            Kind::PicturePrefix => unreachable!(),
             Kind::DitBlocks => {}
             Kind::TextEncoder => self.text_encoder.kept = None,
             Kind::VideoDecoder => self.video_decoder.kept = None,
             Kind::PictureDecoder => self.picture_decoder.kept = None,
             Kind::AudioDecoder => self.audio_decoder.kept = None,
+            #[cfg(feature = "metal")]
+            Kind::DwdDecoder => self.dwd_decoder.kept = None,
             Kind::LatentUpscaler => self.latent_upscaler.kept = None,
             Kind::Dit => self.dit.kept = None,
         }
@@ -695,6 +1093,54 @@ impl Table {
         }
     }
 
+    pub(crate) fn local_dit(
+        &mut self,
+        options: &HashMap<&str, &str>,
+        default_file: &str,
+    ) -> Result<(Dit, DitKey), Box<dyn Error>> {
+        #[cfg(feature = "metal")]
+        let (linear, attention) = crate::metal::step_precision(options)?;
+        #[cfg(feature = "cuda")]
+        let attention = crate::models::cuda_attention_precision(options)?;
+        let path = crate::models::option_path(options, "dit", default_file)?;
+        let file = SafeTensors::open(Path::new(&path))?;
+        let (key, adapters) = dit_key(&file, options)?;
+        let mut models = self.borrow();
+        // Adapters only ever add, so a kept DiT whose adapters begin this run's takes the rest.
+        let (mut dit, applied) = match models.take_dit() {
+            Some((kept, dit)) if key.builds_on(&kept) => (dit, kept.adapters.len()),
+            other => {
+                drop(other);
+                let started = Instant::now();
+                #[cfg(feature = "cuda")]
+                let dit = models
+                    .read_fitting(|| Dit::load(&file, ""), || Dit::load_fitting(&file, ""))?;
+                #[cfg(feature = "metal")]
+                let dit = models.read(|| Dit::load_fitting(&file, ""))?;
+                println!("loaded {path} in {:.1} s", started.elapsed().as_secs_f64());
+                (dit, 0)
+            }
+        };
+        for (file, adapter) in &adapters[applied..] {
+            let started = Instant::now();
+            let adapter_path = file.path().display();
+            let layers = crate::worker::add_adapter(&mut dit, file, adapter)?;
+            println!(
+                "added {adapter_path} to {layers} layers at strength {} in {:.1} s",
+                adapter.strength,
+                started.elapsed().as_secs_f64()
+            );
+        }
+        #[cfg(feature = "metal")]
+        {
+            dit.set_linear_precision(linear)?;
+            dit.set_attention_precision(attention)?;
+        }
+        #[cfg(feature = "cuda")]
+        dit.set_attention_precision(attention);
+        Ok((dit, key))
+    }
+
     /// The models, for as long as the returned borrow lives, which is one request at a time on
     /// this device. That is also all the device can do at once, and it is why the tables are apart:
     /// one lock across the process would make a second device wait for the first.
@@ -752,7 +1198,17 @@ const RETURN_TIMEOUT: Duration = Duration::from_secs(60);
 static MODELS: [OnceLock<Mutex<Models>>; DEVICES] = [const { OnceLock::new() }; DEVICES];
 
 fn shared(device: usize) -> &'static Mutex<Models> {
-    MODELS[device].get_or_init(|| Mutex::new(Models::new(device)))
+    MODELS[device].get_or_init(|| {
+        let models = Models {
+            prompt_limit: prompt_limit(
+                &std::env::var("MMH3_PROMPT_CACHE_ENTRIES").unwrap_or_default(),
+            ),
+            #[cfg(feature = "metal")]
+            stream_text: std::env::var_os("MMH3_STREAM_TEXT_ENCODER").is_some_and(|v| v == "1"),
+            ..Models::new(device)
+        };
+        Mutex::new(models)
+    })
 }
 
 fn locked(device: usize) -> std::sync::MutexGuard<'static, Models> {
@@ -891,6 +1347,23 @@ pub fn kept() -> Option<Vec<&'static str>> {
     Some(names)
 }
 
+pub(crate) fn release_idle(idle: Duration) {
+    for table in MODELS.iter().filter_map(OnceLock::get) {
+        let mut models = table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match models.release_if_idle(idle) {
+            0 => {}
+            released => println!(
+                "device {} let go of {} after {} s with nothing to do",
+                models.device,
+                counted(released),
+                idle.as_secs()
+            ),
+        }
+    }
+}
+
 /// Lets go of every model after `idle` without a request, so that a machine nothing is asking
 /// anything of is a machine with its memory back.
 pub fn release_when_idle(idle: Duration) {
@@ -900,23 +1373,7 @@ pub fn release_when_idle(idle: Duration) {
     let watch = move || {
         loop {
             std::thread::sleep(interval);
-            for table in MODELS.iter().filter_map(OnceLock::get) {
-                let mut models = table
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !models.idle_for().is_some_and(|quiet| quiet >= idle) {
-                    continue;
-                }
-                match models.release_all() {
-                    0 => {}
-                    released => println!(
-                        "device {} let go of {} after {} s with nothing to do",
-                        models.device,
-                        counted(released),
-                        idle.as_secs()
-                    ),
-                }
-            }
+            release_idle(idle);
         }
     };
     if let Err(error) = std::thread::Builder::new()
@@ -927,10 +1384,318 @@ pub fn release_when_idle(idle: Duration) {
     }
 }
 
+#[cfg(all(test, feature = "metal"))]
+mod prefix_tests;
+
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "metal")]
+    #[test]
+    fn a_failed_reader_does_not_keep_a_stale_model_or_erase_a_newer_one() {
+        use super::{Dit, DitKey, Models, SafeTensors};
+        use std::path::Path;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("model.safetensors");
+        let next = root.path().join("next.safetensors");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dit_tiny.safetensors");
+        std::fs::copy(&source, &path).unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+        let key = DitKey {
+            checkpoint: crate::worker::digest(&file),
+            adapters: Vec::new(),
+        };
+        let mut models = Models::new(0);
+        models.keep_dit(key.clone(), Dit::load_resident(&file, "weight.").unwrap());
+        let loan = models.lend_dit().unwrap();
+        std::fs::copy(&source, &next).unwrap();
+        std::fs::rename(next, &path).unwrap();
+        let fresh = SafeTensors::open(&path).unwrap();
+        assert_eq!(crate::worker::digest(&fresh), key.checkpoint);
+        assert_ne!(fresh.local_identity(), file.local_identity());
+        let result = loan.1.prepare_worker(32, &mut || false);
+        assert!(models.return_dit(loan, result.map_err(Into::into)).is_err());
+        assert!(models.dit_key().is_none());
+        assert_eq!(models.lent, 0);
+
+        models.keep_dit(key.clone(), Dit::load_resident(&fresh, "weight.").unwrap());
+        let another = models.lend_dit().unwrap();
+        models.keep_dit(key.clone(), Dit::load_resident(&fresh, "weight.").unwrap());
+        let ready = models.lend_dit().unwrap();
+        ready.1.prepare_worker(32, &mut || false).unwrap();
+        models.return_dit(ready, Ok(())).unwrap();
+        assert!(
+            models
+                .return_dit(another, Err("session closed".into()))
+                .is_err()
+        );
+        assert_eq!(models.dit_key(), Some(&key));
+        assert_eq!(models.lent, 0);
+    }
+
+    #[test]
+    fn local_adapters_track_replacements_and_scalar_changes() {
+        use mmh3_core::safetensors::{SafeTensors, write_f32};
+        use std::collections::HashMap;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("test.safetensors");
+        let other = temp.path().join("other.safetensors");
+        let write = |file: &std::path::Path, value| {
+            write_f32(file, &[("block.alpha", &[1], &[value])], &[]).unwrap();
+        };
+        let options = HashMap::from([("lora", path.to_str().unwrap())]);
+        let key = || {
+            let file = SafeTensors::open(&path).unwrap();
+            let (key, _) = super::dit_key(&file, &options).unwrap();
+            (crate::worker::digest(&file), key.adapters[0])
+        };
+        write(&path, 1.0);
+        let first = key();
+        assert_eq!(first, key());
+        write(&other, 2.0);
+        std::fs::rename(&other, &path).unwrap();
+        let second = key();
+        assert_eq!(first.0, second.0);
+        assert_ne!(first.1, second.1);
+        let previous = std::fs::metadata(&path).unwrap().modified().unwrap();
+        write(&path, 3.0);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(previous + std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_ne!(second.1, key().1);
+    }
+
     use super::{DEVICES, Table, cards, device_count, kept, shared};
     use std::collections::HashMap;
+
+    #[test]
+    fn extra_prompts_require_an_explicit_limit() {
+        for value in ["", "0", "9", "01", " 2", "+4", "34", "-1", "true"] {
+            assert_eq!(super::prompt_limit(value), 1);
+        }
+        for limit in 1..=8 {
+            assert_eq!(super::prompt_limit(&limit.to_string()), limit);
+        }
+    }
+
+    #[test]
+    fn a_hit_keeps_the_prompt_and_its_modalities_ahead_of_the_next_eviction() {
+        use super::{ContextKey, Modality, Models, Tensor};
+
+        let mut models = Models::new(0);
+        let first = ContextKey::text(1, vec![3]);
+        let second = ContextKey::text(1, vec![2]);
+        let third = ContextKey::text(2, vec![3]);
+        let context = Tensor::new(vec![1, 1], vec![0.25]);
+        models.keep_context(first.clone(), context.clone(), Vec::new());
+        models.keep_context(second.clone(), context.clone(), Vec::new());
+        assert!(models.context(&first).is_none());
+
+        models.prompt_limit = 2;
+        let picture = vec![Modality::Video];
+        models.keep_context(first.clone(), context.clone(), picture.clone());
+        assert!(models.context(&second).is_some());
+        assert_eq!(models.context(&first), Some((context.clone(), picture)));
+        models.keep_context(third.clone(), context.clone(), Vec::new());
+        assert!(models.context(&second).is_none());
+        models.keep_context(first.clone(), context.clone(), vec![Modality::Text]);
+        assert!(models.context(&third).is_some());
+        assert_eq!(
+            models.context(&first),
+            Some((context, vec![Modality::Text]))
+        );
+        models.release_if_idle(std::time::Duration::ZERO);
+        assert!(models.context(&first).is_none());
+        assert!(models.context(&third).is_none());
+    }
+
+    #[test]
+    fn the_token_budget_counts_all_recent_prompts() {
+        use super::{ContextKey, Models, Tensor};
+
+        let mut models = Models {
+            prompt_limit: 8,
+            ..Models::new(0)
+        };
+        let key = |n| ContextKey::text(1, vec![1; n]);
+        for n in [1, 2, 4093, 3] {
+            models.keep_context(key(n), Tensor::new(vec![n, 1], vec![0.25; n]), Vec::new());
+            if n == 4093 {
+                assert_eq!(models.contexts.len(), 3);
+            }
+        }
+        assert!(models.context(&key(1)).is_none());
+        assert!(models.context(&key(2)).is_none());
+        assert!(models.context(&key(4093)).is_some());
+        assert!(models.context(&key(3)).is_some());
+        let long = Tensor::new(vec![4097, 1], vec![0.25; 4097]);
+        models.keep_context(key(4097), long.clone(), Vec::new());
+        assert_eq!(models.contexts.len(), 1);
+        assert_eq!(models.context(&key(4097)), Some((long, Vec::new())));
+        models.keep_context(key(1), Tensor::new(vec![1, 1], vec![0.25]), Vec::new());
+        assert!(models.context(&key(4097)).is_none());
+    }
+
+    #[test]
+    fn a_picture_hit_needs_the_same_input_order_shape_pixels_and_presentation() {
+        use super::{ContextKey, ContextPicture, Modality, Models, Tensor};
+        use crate::pictures::digest;
+        use mmh3_core::picture::Picture;
+
+        let first = Picture {
+            width: 1,
+            height: 2,
+            pixels: vec![8, 4, 2, 5, 3, 1],
+        };
+        let mut other = first.clone();
+        other.pixels[3] += 1;
+        let mut wide = first.clone();
+        (wide.width, wide.height) = (2, 1);
+        let (a, b, c) = (digest(&first), digest(&other), digest(&wide));
+        let key = ContextKey {
+            references: vec![ContextPicture::Video(a), ContextPicture::Video(b)],
+            ..ContextKey::text(17, vec![1, 2])
+        };
+        let mut models = Models::new(0);
+        let context = Tensor::new(vec![2, 1], vec![0.5, 0.25]);
+        let modalities = vec![Modality::Video, Modality::Text];
+        models.keep_context(key.clone(), context.clone(), modalities.clone());
+        for references in [
+            vec![ContextPicture::Video(b), ContextPicture::Video(a)],
+            vec![ContextPicture::Video(c), ContextPicture::Video(b)],
+            vec![ContextPicture::Video(b), ContextPicture::Video(b)],
+            vec![
+                ContextPicture::Edit {
+                    encoded: a,
+                    vision: a,
+                },
+                ContextPicture::Video(b),
+            ],
+        ] {
+            let other = ContextKey {
+                references,
+                ..key.clone()
+            };
+            assert!(models.context(&other).is_none());
+        }
+        assert_eq!(models.context(&key), Some((context, modalities)));
+    }
+
+    #[test]
+    fn idle_release_waits_for_the_last_loan_and_clears_both_caches() {
+        use std::time::Duration;
+        let mut models = super::Models::new(0);
+        let key = super::ContextKey::text(17, vec![4]);
+        models.keep_context(
+            key.clone(),
+            super::Tensor::new(vec![1, 1], vec![0.25]),
+            Vec::new(),
+        );
+        models.pictures = Some(super::Pictures {
+            encoder: 17,
+            pixels: vec![4],
+            posteriors: Vec::new().into(),
+        });
+        models.lent = 1;
+        models.release_if_idle(Duration::ZERO);
+        assert!(models.context(&key).is_some());
+        assert!(models.pictures.is_some());
+        models.lent = 0;
+        models.release_if_idle(Duration::MAX);
+        assert!(models.context(&key).is_some());
+        models.release_if_idle(Duration::ZERO);
+        assert!(models.context(&key).is_none());
+        assert!(models.pictures.is_none());
+        assert!(models.idle_for().is_none());
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn a_prompt_miss_rejects_a_replaced_encoder_before_loading() {
+        use super::{ContextKey, Models, SafeTensors};
+        use mmh3_core::safetensors::write_f32;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("encoder.safetensors");
+        let next = temp.path().join("next.safetensors");
+        write_f32(&path, &[("alpha", &[1], &[1.0])], &[]).unwrap();
+        let id = SafeTensors::open(&path).unwrap().local_identity();
+        let key = ContextKey::text(id, vec![4, 2, 7, 1]);
+        write_f32(&next, &[("alpha", &[1], &[2.0])], &[]).unwrap();
+        std::fs::rename(next, &path).unwrap();
+        for stream_text in [false, true] {
+            let mut models = Models {
+                stream_text,
+                ..Models::new(0)
+            };
+            let error = models.encode_text(&path, &key).unwrap_err();
+            assert!(error.to_string().contains("checkpoint changed"), "{error}");
+            assert!(models.context(&key).is_none());
+            assert!(models.kept().is_empty());
+        }
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "reads the text encoder twice, run with --ignored when the checkpoint is installed"]
+    fn streaming_keeps_the_same_prompt_but_releases_the_encoder() {
+        use super::{ContextKey, Models};
+        use std::path::Path;
+
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+        let path = models.join(crate::models::TEXT_ENCODER_FILE);
+        if !path.exists() {
+            eprintln!("no checkpoint at {}, skipping", path.display());
+            return;
+        }
+        let id = super::SafeTensors::open(&path).unwrap().local_identity();
+        let key = ContextKey::text(id, vec![4, 2, 7, 1]);
+        let expected = Models::new(0).encode_text(&path, &key).unwrap();
+        let mut streamed = Models {
+            stream_text: true,
+            ..Models::new(0)
+        };
+        let actual = streamed.encode_text(&path, &key).unwrap();
+        assert!(actual == expected);
+        assert!(streamed.kept().is_empty());
+
+        let missing = Path::new("");
+        assert!(streamed.encode_text(missing, &key).unwrap() == expected);
+        let mut other = key.clone();
+        other.ids.reverse();
+        assert!(streamed.encode_text(missing, &other).is_err());
+        assert!(streamed.encode_text(missing, &key).unwrap() == expected);
+        streamed.release_if_idle(std::time::Duration::ZERO);
+        assert!(streamed.encode_text(missing, &key).is_err());
+    }
+
+    #[test]
+    fn an_encoded_prompt_expires_even_when_no_model_is_kept() {
+        let mut models = super::Models::new(0);
+        let key = super::ContextKey::text(17, vec![4, 2]);
+        let context = super::Tensor::new(vec![2, 1], vec![0.5, 0.25]);
+        models.keep_context(key.clone(), context.clone(), Vec::new());
+        assert!(models.idle_for().is_some());
+        assert_eq!(models.context(&key).unwrap().0, context);
+        let mut different = key.clone();
+        different.references.push(super::ContextPicture::Video(0));
+        assert!(models.context(&different).is_none());
+        #[cfg(feature = "metal")]
+        {
+            use mmh3_metal::AttentionPrecision::{Fp16, Fp32};
+            let mut other = key.clone();
+            other.attention = if key.attention == Fp16 { Fp32 } else { Fp16 };
+            assert!(models.context(&other).is_none());
+        }
+        assert_eq!(models.release_all(), 0);
+        assert!(models.context(&key).is_none());
+        assert!(models.idle_for().is_none());
+    }
 
     /// Two devices take their turns apart, which is the whole point of a table apiece: one holding
     /// its models while it computes leaves the other free to compute too. The machine is busy

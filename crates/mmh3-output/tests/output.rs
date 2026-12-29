@@ -99,6 +99,7 @@ fn webm_decodes_with_correct_frames_color_audio_alignment_duration_and_seeking()
     // Full resampling + flush, a single-frame file, and short audio requiring silence padding.
     for (frames, channels, rate, samples) in [
         (60, 2, 32_000, 80_123),
+        (12, 2, 44_100, 22_050),
         (1, 1, 32_000, 2_000),
         (6, 1, 48_000, 8_000),
     ] {

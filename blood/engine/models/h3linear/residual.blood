@@ -1,0 +1,32 @@
+namespace h3linear
+
+@derive(Copy)
+pub struct Update {
+    delta: h3graph.Buffer, gates: h3graph.Buffer, gate: u32
+}
+
+pub fn supports_residual(width: u64) -> bool {
+    width != 0 && width % 256 == 0 && width <= 6144
+}
+
+pub fn residual(mut g: h3graph.Graph, x: h3graph.Buffer, update: Option<Update>, w: h3graph.Buffer,
+    m: h3graph.Buffer, rows: h3graph.Buffer, shift: u32, scale: u32, eps: f32) -> (h3graph.Buffer, Packed) fails { h3graph.Problem } {
+    if !supports_residual(x.cols) || w.len() != x.cols || x.bytes != x.len() * 4 || w.bytes != w.len() * 4 ||
+        rows.len() != x.rows || rows.bytes != 4 * x.rows || m.cols % x.cols != 0 || m.bytes != m.len() * 4 ||
+        shift.to_u64() >= m.cols / x.cols || scale.to_u64() >= m.cols / x.cols {
+        fail h3graph.Problem { message: "incompatible fused residual norm" }
+    }
+    let u = update ?? Update { delta: x, gates: m, gate: 0 }
+    if u.delta.rows != x.rows || u.delta.cols != x.cols || u.delta.bytes != x.bytes ||
+        u.gates.rows != m.rows || u.gates.cols % x.cols != 0 || u.gates.bytes != u.gates.len() * 4 ||
+        u.gate.to_u64() >= u.gates.cols / x.cols {
+        fail h3graph.Problem { message: "invalid gated residual update" }
+    }
+    let apply: u32 = if update is .Some(_) { 1 } else { 0 }
+    let hidden = if apply == 1 { g.empty(x.rows, x.cols)? } else { x }
+    let values = g.bind(x.rows, x.cols, x.len(), .Empty)?
+    let scales = g.empty(x.rows, 1)?
+    g.run("add_norm_pack", [x, u.delta, u.gates, m, rows, w, hidden, x, values, scales],
+        [x.cols.to_u32(), eps.to_bits(), m.cols.to_u32(), shift, scale, apply, u.gate, u.gates.cols.to_u32(), 1, 0, apply], x.rows, true)?
+    (hidden, Packed { original: .None, values, scales, precision: .Int8 })
+}

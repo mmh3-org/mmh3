@@ -14,21 +14,48 @@ the local DWD pixel refiner.
 - About 55 GB of disk for the models. A run loads one model at a time. The largest is the DiT, with
   21 GB of weights plus activations. See [Models](models.md) for the checkpoints.
 
-A Mac whose GPU may not hold a whole model runs it anyway. The text encoder and the DiT load whole
-when they fit in the share of memory the GPU may fill. When one does not, it keeps as many of its
-layers as fit beside what the run computes in, and reads the others from the disk each time they
-run, while the layers before them compute. A line such as `keeping 25 of 52 DiT blocks on the
-device and reading the rest as they run` says how many it kept. The GPU reads the layers where
-they land from the disk, with no copy. A text encoder that does not fit keeps none of its layers,
-since `generate` encodes one prompt and reads each layer once either way, and layers kept would
-only push the rest of the system's memory into swap. It also leaves its embedding table on the
-disk and reads the rows of the prompt from there. A 24 GB Mac generates the clip of
-`make generate` this way within 18 GB.
+For a single `image` or `generate` run, Metal reads the next layers while the GPU computes the
+preceding ones. The GPU uses the weights where they land, without another copy. The text encoder
+reads only the prompt's rows of the embedding table and releases each layer after use, since it
+encodes just one prompt.
 
-A worker is the exception: it keeps what it has read for the runs that follow, so a Mac serving one
-holds several models at once and lets go of the one it used least when the device has no memory
-left. `--vram-budget GB` holds it to less than the device would give, and `--idle-unload SECONDS`
-gives the memory back when nothing is asking.
+The first denoising step reads the DiT blocks and keeps as many as fit alongside the working
+memory for that sample. Later steps read only the rest. A line such as `keeping 25 of 52 DiT
+blocks on the device and reading the rest as they run` reports that choice. The time to prepare
+the DiT excludes the block reads during sampling. A 24 GB Mac generates the clip of `make generate`
+this way within 18 GB.
+
+Metal workers apply the session's patches before reading the blocks. This avoids
+reading tensors that a patch replaces. If the patched blocks fit beside the
+session's working memory, the worker reads them before accepting the first step.
+Otherwise it reads blocks as it runs. Keep the checkpoint and its patches
+available while the worker is running.
+
+When several ranks share a step, a worker can read just its range of rows from
+each of the three stacked attention projections. Those weights live separately
+from the rest of the block, so assigning a different range on the next request
+only replaces the projection. A complete block kept from a previous request
+can supply any range on the device. Once evicted, it too reads only the rows
+the current rank needs.
+
+A worker or [server](server.md) can keep several models for subsequent runs. It lets go of
+the model used least recently when the device needs more memory. `--vram-budget GB` holds it to
+less than the device would give, and `--idle-unload SECONDS` gives the memory back when nothing
+is asking.
+
+The budget limits live buffers. Before allocating a different size, Metal releases
+idle buffers and can wait for queued work to return more space. Driver allocations,
+page rounding and buffers held by other contexts can still raise the reported peak
+above the budget.
+
+When several Metal processes share one Mac, each sees its own working-set allowance.
+Together the text encoders and DiTs can force macOS to compress or swap memory.
+Start a Rust worker or server with `MMH3_STREAM_TEXT_ENCODER=1` to release each
+encoder layer after use. A [cached prompt](server.md) skips those reads even if
+the seed changes. Set `MMH3_PROMPT_CACHE_ENTRIES=2` to alternate two prompts.
+Leave `MMH3_STREAM_TEXT_ENCODER` unset
+when the models fit together and prompts change frequently. One-off `image` and
+`generate` commands already stream the encoder.
 
 MP4 output needs nothing further, since VideoToolbox is part of the system. ffmpeg is optional and
 only for the explicit `--ffmpeg` path. A machine that only hands work out to others needs none of
@@ -75,6 +102,12 @@ takes FP16 products with FP32 softmax and accumulation. A LoRA adapter's two pro
 copies of its weights. On an older macOS the defaults are FP16 products through MPS and FP32
 attention.
 
+For video VAE decoding with packed INT8 layers and FP16 attention, several spatial
+tiles can share each transformer projection. Each tile attends only to itself. The
+decoder keeps the input and output projections separate to preserve MPS rounding.
+It reduces the group size to fit the available working memory. This does not affect
+DWD or the picture VAE.
+
 `--linear-precision` selects the product of the DiT's INT8-weight layers:
 
 | Value | Mode |
@@ -110,6 +143,75 @@ images with [MiniMax H3 Image](image.md) run with `mmh3 image`, whose edits need
 the same encoder. INT8/FP8 attention, NVFP4 and LoRA merge mode are not yet supported.
 The Metal CLI supports `generate`, `image`, `latent`, `device` and checkpoint inspection. The
 `bench` and `check` are not yet available. See [Usage](usage.md) for general command options.
+
+## Checkpoint reads
+
+The Rust loader uses up to eight threads per reader, including the calling thread. Set
+`MMH3_READ_WORKERS` to a number from 1 to 64 to change that limit. The loader also caps
+it at the available CPU parallelism and the number of read requests. Use
+`MMH3_READ_WORKERS=1` to read on the calling thread alone when other jobs are busy.
+This setting applies to weights read straight into place. Aligned reads through a staging
+buffer still run in sequence.
+
+By default, Rust asks macOS to bypass the page cache. Set `MMH3_USE_PAGE_CACHE=1` to
+use it. The [Blood host](../blood/README.md) defaults to one reader and uses the page
+cache unless `MMH3_NOCACHE=1` is set.
+
+## Multiple seeds
+
+Generate several candidates for one text prompt with a single model load. Give each output
+its own filename by including `{seed}` in the last component of `--out`.
+
+```sh
+target/release/mmh3 image --models models --prompt 'A red boat on the river.' \
+  --width 2048 --height 2048 --seeds 1,2,3 --batch-size 2 --out 'boat-{seed}.png'
+
+target/release/mmh3 generate --models models --prompt 'A boat drifts past a jetty.' \
+  --width 640 --height 384 --frames 73 --steps 2 --schedule pih3 \
+  --dwd minimax_h3_pih3_2step_dwd.safetensors --seeds 1,2 --out 'boat-{seed}.mp4'
+```
+
+`--batch-size` defaults to 2. Each seed has its own random stream, including the fresh
+noise after a draft. The group shares one refined prompt. With packed INT8 weights the
+linear layers can process several seeds together for dense attention, Sol-Attn and VSA.
+Each seed routes and attends only to its own rows. Veda runs one seed at a time. Products
+that use MPS also stay separate because changing matrix sizes can change how MPS rounds a sum.
+A final group may be smaller. The model can also reduce a group to fit the estimated
+working memory for the full canvas. Other applications can still cause paging. Use
+`--batch-size 1` to process one seed at a time while still reusing the prompt and weights.
+
+This mode takes distinct unsigned seeds, a text prompt or a saved context, and a local
+device. Leave out `--seed`, references, first and last frames, workers and `--save-latent`.
+The server accepts one seed per request.
+
+### Comparing runs
+
+With two release binaries, the same models, uv and ffmpeg, use a new directory for each run.
+
+```sh
+uv run tools/benchmark_seeds.py image ./baseline ./candidate target/seeds-image --single
+uv run tools/benchmark_seeds.py video ./baseline ./candidate target/seeds-video --single
+```
+
+Size 0 runs the baseline in one process per seed. With `--single`, size -1 runs the
+candidate in the same way. Positive sizes use `--seeds`. Each trial reverses the previous
+order. The times include startup through writing the last file. Read them as the total for
+the group. The script checks decoded RGB or raw YUV and PCM per seed. Use `--native-mp4`
+for VideoToolbox timing. Its choice of keyframes can change decoded hashes between identical
+runs. The default video check avoids that variation by storing the raw streams in NUT files.
+
+`results.jsonl` records the time, stream hashes and host load for each arm. Other CPU load
+is the share of total CPU time used outside the measured command and its children.
+`rounds.jsonl` records excluded trials. By default the script excludes a whole trial when
+another mmh3 process is seen, swap traffic exceeds 64 MiB in one invocation, other CPU
+load varies by over 10 percentage points or other GPU client time exceeds 10% of the
+elapsed time. It reports matched rounds above 50% other CPU load separately.
+
+On Apple GPUs where `ioreg` exposes per-client counters, the script samples them once a
+second and at the end of the run. The sum of other clients’ GPU time can include concurrent
+work and miss clients that exit between samples. A null value means counters were unavailable.
+With `--idle-wait SECONDS` the script also waits before each invocation for no other mmh3
+process and a sample within `--max-other-cpu` and `--max-other-gpu`. This wait is untimed.
 
 ## Sparse attention
 

@@ -1,0 +1,10 @@
+/.blood/
+/build/
+/engine/models/h3codec/lib/
+/engine/models/h3gpu/lib/
+*.a
+*.dylib
+*.so
+*.o
+*.pcm
+*.swiftmodule

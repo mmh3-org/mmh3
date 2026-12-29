@@ -1,0 +1,11 @@
+namespace h3.probe
+
+pub fn main() fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
+    provide { h3rdma.Native, std.sys.Host, h3numeric.HostMath, h3gpu.Gpu, h3gpu.Disk, h3gpu.Serial } {
+        let tmp = std.r#test.TempDir.with_prefix("mmh3-worker")?
+        defer tmp.close_quiet()
+        let d = h3.device("..")?
+        defer h3gpu.Device.close(move d)
+        h3.probe_worker_lifetime(mut d,tmp.join("checkpoint")?)?
+    }
+}

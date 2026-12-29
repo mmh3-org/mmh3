@@ -1,0 +1,110 @@
+namespace h3tokens
+
+priv fn field(table: str, at: u64) -> u32 {
+    let value: u32 = 0
+    for i in at..at + 4 { value = value * 64 + (table.byte(i).to_u32() - 63) }
+    value
+}
+
+priv fn lookup_row(table: str, a: u32, b: u32, ranges: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = table.len() / 12
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let pos = mid * 12
+        let first = field(table, pos)
+        let second = field(table, pos + 4)
+        if (ranges && second < a) || (!ranges && (first < a || (first == a && second < b))) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo * 12
+}
+
+priv fn range_value(table: str, c: u32) -> u32 {
+    let pos = lookup_row(table, c, 0, true)
+    if pos == table.len() || field(table, pos) > c { return 0 }
+    field(table, pos + 8)
+}
+
+priv fn combining(c: u32) -> u32 {
+    if c < 768 { return 0 }
+    range_value(classes(), c)
+}
+
+priv fn decompose(c: u32, mut out: Vec<u32>) {
+    if c >= 0xac00 && c < 0xac00 + 11172 {
+        let s = c - 0xac00
+        out.push(0x1100 + s / 588)
+        out.push(0x1161 + s % 588 / 28)
+        if s % 28 != 0 { out.push(0x11a7 + s % 28) }
+        return
+    }
+    let table = decompositions()
+    let pos = lookup_row(table, c, 0, false)
+    if pos < table.len() && field(table, pos) == c {
+        decompose(field(table, pos + 4), mut out)
+        let second = field(table, pos + 8)
+        if second != 0 { decompose(second, mut out) }
+    } else {
+        out.push(c)
+    }
+}
+
+priv fn compose(a: u32, b: u32) -> u32 {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return 0xac00 + (a - 0x1100) * 588 + (b - 0x1161) * 28
+    }
+    if a >= 0xac00 && a < 0xac00 + 11172 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 {
+        return a + b - 0x11a7
+    }
+    let table = compositions()
+    let pos = lookup_row(table, a, b, false)
+    if pos < table.len() && field(table, pos) == a && field(table, pos + 4) == b {
+        return field(table, pos + 8)
+    }
+    0
+}
+
+priv fn normalise(text: str) -> Vec<u32> {
+    let chars = Vec.new<u32>()
+    let stable = true
+    for c in text.chars() {
+        if c >= 768 { stable = false }
+        chars.push(c.to_u64().to_u32())
+    }
+    if stable { return chars }
+    let parts = Vec.new<u32>()
+    for c in chars { decompose(c, mut parts) }
+    for i in 0..parts.len() {
+        let c = parts[i]
+        let rank = combining(c)
+        if rank == 0 { continue }
+        let j = i
+        while j > 0 && combining(parts[j - 1]) > rank {
+            let prev = parts[j - 1]
+            parts[j] = prev
+            j -= 1
+        }
+        parts[j] = c
+    }
+    chars.clear()
+    let starter = std.u64.MAX
+    let last: u32 = 0
+    for c in parts {
+        let rank = combining(c)
+        if starter < chars.len() && (last == 0 || last < rank) {
+            let merged = compose(chars[starter], c)
+            if merged != 0 {
+                chars[starter] = merged
+                continue
+            }
+        }
+        if rank == 0 { starter = chars.len() }
+        chars.push(c)
+        last = rank
+    }
+    chars
+}

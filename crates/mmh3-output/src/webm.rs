@@ -1,5 +1,6 @@
 use crate::webm_mux::{self, Packet};
 use crate::{DecodedMedia, MediaSpec, OutputBackend, Result, output_parent, validate_destination};
+use mmh3_core::audio::resampling_chunk;
 use opus::{Application, Bitrate, Channels};
 use rubato::{FftFixedInOut, Resampler};
 use shiguredo_libvpx::{
@@ -230,8 +231,9 @@ fn resample(media: &DecodedMedia<'_>) -> Result<Vec<Vec<f32>>> {
             })
             .collect());
     }
+    let chunk = resampling_chunk(media.spec.sample_rate, OPUS_RATE)?;
     let mut resampler =
-        FftFixedInOut::<f32>::new(media.spec.sample_rate, OPUS_RATE, 1024, channels)?;
+        FftFixedInOut::<f32>::new(media.spec.sample_rate, OPUS_RATE, chunk, channels)?;
     let delay = resampler.output_delay();
     let resampled_frames = usize::try_from(
         source_frames as u128 * OPUS_RATE as u128 / media.spec.sample_rate as u128,
@@ -258,4 +260,43 @@ fn resample(media: &DecodedMedia<'_>) -> Result<Vec<Vec<f32>>> {
         channel.resize(target_frames, 0.0);
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mmh3_core::{media::Yuv420, tensor::Tensor};
+
+    #[test]
+    fn resamples_44100_hz_without_a_fractional_delay() {
+        let spec = MediaSpec {
+            width: 2,
+            height: 2,
+            frames: 12,
+            fps: 24,
+            channels: 1,
+            sample_rate: 44_100,
+        };
+        let video = Yuv420 {
+            frames: 12,
+            width: 2,
+            height: 2,
+            data: vec![0; 72],
+        };
+        let tone = |n: usize, rate: usize| {
+            (std::f64::consts::TAU * 1000.0 * n as f64 / rate as f64).sin() as f32
+        };
+        let samples = (0..22_050).map(|n| tone(n, spec.sample_rate)).collect();
+        let audio = Tensor::new(vec![1, 22_050], samples);
+        let result = resample(&DecodedMedia {
+            spec,
+            video: &video,
+            audio: &audio,
+        })
+        .unwrap();
+        assert_eq!(result[0].len(), 24_000);
+        for (i, &value) in result[0].iter().enumerate().take(22_000).skip(2_000) {
+            assert!((value - tone(i, OPUS_RATE)).abs() < 1e-4, "sample {i}");
+        }
+    }
 }

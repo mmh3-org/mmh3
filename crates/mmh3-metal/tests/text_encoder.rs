@@ -1,74 +1,49 @@
 #![cfg(target_os = "macos")]
 use mmh3_core::dit::timestep::Modality;
+use mmh3_core::safetensors::{SafeTensors, write_f32};
 use mmh3_core::vision::VisionPrompt;
-use mmh3_core::{
-    safetensors::{SafeTensors, write_f32},
-    tensor::Tensor,
+use mmh3_metal::{
+    AttentionPrecision, Device, LinearPrecision, ops::Array, text_encoder::MetalTextEncoder,
+    vision::VisionEmbeddings,
 };
-use mmh3_metal::{Device, ops::Array, text_encoder::MetalTextEncoder, vision::VisionEmbeddings};
 
-/// A language tower of two layers, 32 wide, with 8 tokens, and its embedding table. `name` keeps
-/// the checkpoints of tests that run at once apart.
+mod common;
+
 fn tiny_encoder(name: &str) -> (MetalTextEncoder, Vec<f32>) {
-    let mut tensors: Vec<(String, Tensor)> = Vec::new();
-    let mut weight = |name: &str, rows: usize, cols: usize| {
-        let salt = tensors.len();
-        let data = (0..rows * cols)
-            .map(|i| ((i * 17 + salt * 19) as f32 * 0.13).sin() / (cols as f32).sqrt())
-            .collect();
-        tensors.push((
-            format!("model.{name}.weight"),
-            Tensor::new(vec![rows, cols], data),
-        ));
-    };
+    let (file, embedding) = common::tiny_checkpoint(name);
+    let encoder = MetalTextEncoder::load(&file).unwrap();
+    std::fs::remove_file(file.path()).unwrap();
+    (encoder, embedding)
+}
 
-    weight("embed_tokens", 8, 32);
-    for layer in 0..2 {
-        for (name, rows, cols) in [
-            ("self_attn.q_proj", 256, 32),
-            ("self_attn.k_proj", 128, 32),
-            ("self_attn.v_proj", 128, 32),
-            ("self_attn.o_proj", 32, 256),
-            ("mlp.gate_proj", 48, 32),
-            ("mlp.up_proj", 48, 32),
-            ("mlp.down_proj", 32, 48),
-        ] {
-            weight(&format!("layers.{layer}.{name}"), rows, cols);
-        }
-    }
-
-    for layer in 0..2 {
-        for (name, cols) in [
-            ("input_layernorm", 32),
-            ("post_attention_layernorm", 32),
-            ("self_attn.q_norm", 128),
-            ("self_attn.k_norm", 128),
-        ] {
-            tensors.push((
-                format!("model.layers.{layer}.{name}.weight"),
-                Tensor::new(vec![cols], vec![1.0; cols]),
-            ));
-        }
-    }
-
+#[test]
+fn a_gap_in_the_layer_norms_reports_the_missing_weight() {
     let path = std::env::temp_dir().join(format!(
-        "mmh3-metal-text-{name}-{}.safetensors",
+        "mmh3-metal-text-incomplete-{}.safetensors",
         std::process::id()
     ));
     write_f32(
         &path,
-        &tensors
-            .iter()
-            .map(|(n, t)| (n.as_str(), t.shape.as_slice(), t.data.as_slice()))
-            .collect::<Vec<_>>(),
+        &[(
+            "model.layers.1.post_attention_layernorm.weight",
+            &[1],
+            &[1.0],
+        )],
         &[],
     )
     .unwrap();
     let file = SafeTensors::open(&path).unwrap();
-    // The encoder reads its weights from the file, so it goes once they are loaded.
-    let encoder = MetalTextEncoder::load(&file).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    (encoder, tensors[0].1.data.clone())
+    let result = MetalTextEncoder::load_fitting(&file);
+    std::fs::remove_file(path).unwrap();
+    let Err(error) = result else {
+        panic!("accepted a checkpoint with a missing layer norm");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("model.layers.0.input_layernorm.weight"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -216,4 +191,93 @@ fn pictures_take_their_rows_positions_and_deepstack_features() {
         placed.context.data[before + 32..],
         embedded.context.data[before + 32..]
     );
+}
+
+#[test]
+fn floating_point_weights_skip_prefix_storage_even_in_int8_mode() {
+    let device = Device::shared().unwrap();
+    if !device.supports_tensor_ops() {
+        return;
+    }
+    let (mut encoder, _) = tiny_encoder("prefix-float");
+    encoder
+        .set_precision(LinearPrecision::Int8, AttentionPrecision::Fp16)
+        .unwrap();
+    let mut prompt = VisionPrompt {
+        ids: vec![2, 7, 1, 3],
+        picture_starts: vec![1],
+        positions: (0..4).map(|i| [i; 3]).collect(),
+        modalities: vec![Modality::Text; 4],
+    };
+    let pictures = [VisionEmbeddings {
+        merged: Array::from_f32(&device, 1, 32, &[0.125; 32]).unwrap(),
+        deepstack: vec![],
+        tokens: 1,
+    }];
+    let whole = encoder.encode_prompt(&prompt, &pictures, &[]).unwrap();
+    let (context, prefix) = encoder.encode_picture_prefix(&prompt, &pictures).unwrap();
+    assert!(prefix.is_none());
+    assert_eq!(context.data, whole.context.data);
+    prompt.picture_starts[0] = usize::MAX;
+    assert!(encoder.encode_picture_prefix(&prompt, &pictures).is_err());
+}
+
+#[test]
+#[ignore = "needs the Qwen3-VL INT8 checkpoint in MMH3_TEXT_ENCODER and Metal tensor operations"]
+fn picture_prefix_matches_the_complete_language_tower_bit_for_bit() {
+    use mmh3_core::{
+        picture::Picture,
+        tokenizer::Tokenizer,
+        vision::{VisionGrid, picture_prompt},
+    };
+    use mmh3_metal::vision::MetalVisionEncoder;
+    let path = std::env::var_os("MMH3_TEXT_ENCODER").unwrap();
+    let file = SafeTensors::open(std::path::Path::new(&path)).unwrap();
+    let tokenizer = Tokenizer::h3();
+    for (width, height) in [(608, 96), (1024, 1024)] {
+        let picture = Picture {
+            width,
+            height,
+            pixels: (0..width * height * 3).map(|i| (i % 251) as u8).collect(),
+        };
+        let grid = VisionGrid::for_picture(height, width);
+        let prompt = |instruction: &str| picture_prompt(&tokenizer, instruction, &[grid], 4096);
+        let pictures = {
+            let mut vision = MetalVisionEncoder::load(&file).unwrap();
+            vision
+                .set_precision(LinearPrecision::Int8, AttentionPrecision::Fp16)
+                .unwrap();
+            [vision.encode(&picture.to_tensor()).unwrap()]
+        };
+        let mut encoder = MetalTextEncoder::load_fitting(&file).unwrap();
+        encoder
+            .set_precision(LinearPrecision::Int8, AttentionPrecision::Fp16)
+            .unwrap();
+        let original = prompt("A ship on the water.");
+        let (first, prefix) = encoder.encode_picture_prefix(&original, &pictures).unwrap();
+        let saved = prefix.unwrap();
+        let check = |prompt: &VisionPrompt, actual: &mmh3_core::tensor::Tensor| {
+            let expected = encoder
+                .encode_prompt(prompt, &pictures, &[])
+                .unwrap()
+                .context;
+            assert_eq!(actual.shape, expected.shape);
+            assert_eq!(actual.data.len(), expected.data.len());
+            for (i, (a, b)) in actual.data.iter().zip(&expected.data).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "first difference at {i} of {} tokens",
+                    prompt.ids.len()
+                );
+            }
+        };
+        check(&original, &first);
+        for n in [0, 1, 63, 64, 65] {
+            let edited = prompt(&" blue".repeat(n));
+            assert_eq!(edited.ids.len(), saved.rows() + n);
+            let actual = encoder.continue_prompt(&edited, &saved).unwrap().unwrap();
+            check(&edited, &actual);
+        }
+    }
 }

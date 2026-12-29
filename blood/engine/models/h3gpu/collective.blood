@@ -1,0 +1,27 @@
+namespace h3gpu
+
+pub service Collective default Collective.Local {
+    fn gather(values: [u8], scales: [u8]) -> (Vec<u8>,Vec<u8>) fails { h3graph.Problem }
+    fn scatter(values: [u8]) -> Vec<u8> fails { h3graph.Problem }
+}
+
+pub layer Collective.Local: Collective {
+    fn gather(_values: [u8], _scales: [u8]) -> (Vec<u8>,Vec<u8>) fails { h3graph.Problem } {
+        fail h3graph.Problem { message: "no peers for the requested gather" }
+    }
+    fn scatter(_values: [u8]) -> Vec<u8> fails { h3graph.Problem } {
+        fail h3graph.Problem { message: "no peers for the requested scatter" }
+    }
+}
+
+priv fn download(handles: [u64], b: h3graph.Buffer) -> Vec<u8> needs { Gpu } fails { h3graph.Problem } {
+    let bytes = Vec.zeroed_u8(b.bytes)
+    if Gpu.read_bytes(handles[b.index()],mut bytes,b.bytes) != 0 { fail h3graph.Problem { message: "cannot read exchange buffer" } }
+    bytes
+}
+
+priv fn upload(handles: [u64], b: h3graph.Buffer, data: [u8]) needs { Gpu } fails { h3graph.Problem } {
+    if data.len() != b.bytes || Gpu.write(handles[b.index()],data,b.bytes) != 0 {
+        fail h3graph.Problem { message: "invalid exchange buffer" }
+    }
+}

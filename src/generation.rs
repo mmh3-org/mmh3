@@ -81,10 +81,8 @@ pub const OPTIONS: &[&str] = &[
 /// The options that stand alone, taking nothing after them.
 pub const FLAGS: &[&str] = &["local-worker", "consistent"];
 
-/// Whether this process keeps its models between the runs it leads, which a server does and a
-/// command does not. A process that keeps them lends its cards through the worker in it even when
-/// a run could have taken every step on one card by itself, since the worker is what holds models
-/// between runs.
+/// A server keeps its models between requests. Images and local DWD runs use the
+/// device table directly. Ordinary video runs borrow its models through a worker.
 static KEEPS_MODELS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Keeps the models of the runs this process leads loaded between them.
@@ -206,9 +204,9 @@ pub struct KeyframePicture {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct DraftGrid {
+pub(crate) struct DraftGrid {
     spatial: bool,
-    temporal: Option<TemporalDraft>,
+    pub(crate) temporal: Option<TemporalDraft>,
 }
 
 impl DraftGrid {
@@ -253,8 +251,19 @@ impl DraftGrid {
         Ok(Self { spatial, temporal })
     }
 
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    pub(crate) fn image(draft_steps: usize) -> Self {
+        Self {
+            spatial: draft_steps > 0,
+            temporal: None,
+        }
+    }
+
     fn video_shape(self, shape: &GenerationShape) -> Vec<usize> {
-        let mut video = shape.video_latent_shape();
+        self.initial(shape.video_latent_shape())
+    }
+
+    pub(crate) fn initial(self, mut video: Vec<usize>) -> Vec<usize> {
         if self.spatial {
             video[2] /= 2;
             video[3] /= 2;
@@ -326,8 +335,8 @@ impl Settings {
     /// A run that names a `--worker` hands its work out, and this machine is the leader and nothing
     /// else unless `--local-worker` lends it too: a leader reads no model, and a machine with no
     /// GPU can lead. A run that names none computes here, on every card `--devices` names, and
-    /// needs a worker only when there is more than one card to share a step among, or when this
-    /// process keeps its models between runs, as a server does.
+    /// needs a worker to share steps across cards. Ordinary server requests use one even
+    /// on one card, since the local and sharded projection paths can round differently.
     ///
     /// The worker in this process is not started here. Its address is `None`, and `parse_then`
     /// starts it once everything else about the run has been checked.
@@ -370,10 +379,8 @@ impl Settings {
             );
         }
         let mut machines = Vec::new();
-        // A run that has one card and nothing else to hand work to takes every step on that card
-        // itself, which needs no worker unless this process keeps its models between runs.
         let alone = !named && lent == 0;
-        if alone && (cards.len() > 1 || KEEPS_MODELS.load(std::sync::atomic::Ordering::Relaxed)) {
+        if alone && (cards.len() > 1 || keeps_models()) {
             machines.push((None, every_unit()));
         }
         for borrowed in borrowed {
@@ -482,7 +489,7 @@ impl Settings {
                 .iter()
                 .all(|(_, units)| units & mmh3_core::worker::CAPABILITY_DIT_SHARD == 0)
             {
-                crate::metal::validate_step_options(options)?;
+                crate::metal::step_precision(options)?;
             } else if options.contains_key("dit-weights") {
                 return Err("--dit-weights needs local Metal DiT steps".into());
             }
@@ -693,28 +700,36 @@ pub fn sample(
     if options.contains_key("dwd") {
         return Err("--dwd is for mmh3 generate".into());
     }
-    match sample_video(options, settings)? {
-        (SampledVideo::Latent(video), audio) => Ok((video, audio)),
-        #[cfg(any(feature = "cuda", feature = "metal"))]
-        (SampledVideo::Dwd(_), _) => unreachable!("a latent run cannot request DWD"),
-    }
+    let mut result = None;
+    sample_videos(
+        options,
+        settings,
+        #[cfg(feature = "metal")]
+        None,
+        |_, video, audio| {
+            match video {
+                SampledVideo::Latent(video) => result = Some((video, audio)),
+                #[cfg(any(feature = "cuda", feature = "metal"))]
+                SampledVideo::Dwd(_) => unreachable!("a latent run cannot request DWD"),
+            }
+            Ok(())
+        },
+    )?;
+    Ok(result.expect("one seed produces one latent"))
 }
 
 /// Encodes the prompt and samples audio and either video latents or final DWD features.
-pub(crate) fn sample_video(
+pub(crate) fn sample_videos(
     options: &HashMap<&str, &str>,
     settings: &Settings,
-) -> Result<(SampledVideo, Tensor), Box<dyn Error>> {
+    #[cfg(feature = "metal")] batch: Option<&crate::seeds::Batch>,
+    mut finish: impl FnMut(u64, SampledVideo, Tensor) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     use mmh3_core::dit::inputs::{DitInputs, Keyframe, Reference};
-    use mmh3_core::dit::sampler::{euler_step, renoise_step};
     use mmh3_core::generation::FPS;
     use mmh3_core::random::NormalSampler;
     use mmh3_core::tokenizer::Tokenizer;
     use mmh3_core::vision::{PromptReference, VisionGrid};
-    #[cfg(feature = "cuda")]
-    use mmh3_cuda::text_encoder::CudaTextEncoder as TextEncoder;
-    #[cfg(feature = "metal")]
-    use mmh3_metal::text_encoder::MetalTextEncoder as TextEncoder;
     use std::time::Instant;
 
     let prompt = match (options.get("prompt"), options.get("prompt-file")) {
@@ -724,12 +739,11 @@ pub(crate) fn sample_video(
         _ => return Err("pass either --prompt or --prompt-file".into()),
     };
     // The prompt holds the keyframes or the references, whichever the settings have.
-    let pictures: Vec<Tensor> = settings
+    let pictures: Vec<_> = settings
         .keyframes
         .iter()
         .map(|keyframe| &keyframe.picture)
         .chain(&settings.references)
-        .map(|picture| picture.to_tensor())
         .collect();
     #[cfg(any(feature = "cuda", feature = "metal"))]
     let clip_blocks: Vec<Vec<Tensor>> = settings
@@ -743,7 +757,7 @@ pub(crate) fn sample_video(
     let mut prompt_references: Vec<PromptReference> = pictures
         .iter()
         .map(|picture| {
-            PromptReference::Picture(VisionGrid::for_picture(picture.shape[0], picture.shape[1]))
+            PromptReference::Picture(VisionGrid::for_picture(picture.height, picture.width))
         })
         .collect();
     for clip in &settings.clips {
@@ -769,7 +783,7 @@ pub(crate) fn sample_video(
             || options.get("schedule") != Some(&"pih3")
             || options.get("attention") == Some(&"vsa"))
     {
-        return Err("--dwd needs the pi-H3 Euler schedule and FL2VA, without VSA".into());
+        return Err("--dwd needs the pi-H3 Euler schedule and FL2VA without VSA".into());
     }
     #[cfg(any(feature = "cuda", feature = "metal"))]
     let mut video_features = None;
@@ -794,9 +808,11 @@ pub(crate) fn sample_video(
                     let started = Instant::now();
                     // A worker that holds the text encoder spares this machine 27 GB and the load, but only
                     // for a prompt of plain text: pictures and clips still go through the vision tower here.
-                    if prompt_references.is_empty()
-                        && let Some(context) =
-                            encode_on_worker(settings, &Tokenizer::h3().encode(&prompt))?
+                    let ids = prompt_references
+                        .is_empty()
+                        .then(|| Tokenizer::h3().encode(&prompt));
+                    if let Some(ids) = &ids
+                        && let Some(context) = encode_on_worker(settings, ids)?
                     {
                         println!(
                             "encoded {} prompt tokens on a worker in {:.1} s",
@@ -814,75 +830,28 @@ pub(crate) fn sample_video(
                                 .into(),
                         );
                         #[cfg(any(feature = "cuda", feature = "metal"))]
-                        let path = option_path(options, "text-encoder", TEXT_ENCODER_FILE)?;
-                        #[cfg(any(feature = "cuda", feature = "metal"))]
-                        let file = SafeTensors::open(Path::new(&path))?;
-                        #[cfg(any(feature = "cuda", feature = "metal"))]
-                        #[allow(unused_mut)]
-                        let mut encoder = TextEncoder::load_fitting(&file)?;
-                        #[cfg(feature = "metal")]
-                        encoder.set_precision(
-                            crate::metal::default_linear_precision(),
-                            crate::metal::attention_precision(options)?,
-                        )?;
-                        // One prompt reads every layer once, so a Mac that streams the encoder
-                        // keeps none of its layers back.
-                        #[cfg(feature = "metal")]
-                        encoder.read_once();
-                        #[cfg(any(feature = "cuda", feature = "metal"))]
-                        let context = if prompt_references.is_empty() {
-                            let ids = Tokenizer::h3().encode(&prompt);
-                            encoder.encode(&ids, &[])?.context
-                        } else {
-                            {
-                                use mmh3_core::vision::vision_prompt;
-                                #[cfg(feature = "cuda")]
-                                use mmh3_cuda::vision::CudaVisionEncoder as VisionEncoder;
-                                #[cfg(feature = "metal")]
-                                use mmh3_metal::vision::MetalVisionEncoder as VisionEncoder;
-
-                                // One embedding per vision block: the pictures, then the pairs of every clip.
-                                // The tower is gone before the prompt encodes, since a Mac that streams
-                                // the text encoder keeps back what the free memory allows.
-                                let embeddings = if pictures.is_empty() && clip_blocks.is_empty() {
-                                    Vec::new()
-                                } else {
-                                    #[allow(unused_mut)]
-                                    let mut vision = VisionEncoder::load(&file)?;
-                                    #[cfg(feature = "metal")]
-                                    vision.set_precision(
-                                        crate::metal::default_linear_precision(),
-                                        crate::metal::attention_precision(options)?,
-                                    )?;
-                                    let mut embeddings = pictures
-                                        .iter()
-                                        .map(|picture| vision.encode(picture))
-                                        .collect::<Result<Vec<_>, _>>()?;
-                                    for blocks in &clip_blocks {
-                                        for pair in blocks.chunks(2) {
-                                            embeddings
-                                                .push(vision.encode_frames(&pair[0], &pair[1])?);
-                                        }
-                                    }
-                                    embeddings
-                                };
-                                let prompt =
-                                    vision_prompt(&Tokenizer::h3(), &prompt, &prompt_references);
-                                context_modalities = prompt.modalities.clone();
-                                encoder.encode_prompt(&prompt, &embeddings, &[])?.context
-                            }
-                        };
-                        #[cfg(any(feature = "cuda", feature = "metal"))]
-                        println!(
-                            "encoded {} prompt tokens with {} pictures, {} clips and {} sounds in {:.1} s",
-                            context.shape[0],
-                            pictures.len(),
-                            settings.clips.len(),
-                            settings.sounds.len(),
-                            started.elapsed().as_secs_f64()
-                        );
-                        #[cfg(any(feature = "cuda", feature = "metal"))]
-                        context
+                        {
+                            #[cfg(feature = "metal")]
+                            let options = &supporting_options(&settings.workers, options);
+                            let (context, modalities) = encode_local_prompt(
+                                options,
+                                &prompt,
+                                ids.as_deref(),
+                                &prompt_references,
+                                &pictures,
+                                &clip_blocks,
+                            )?;
+                            context_modalities = modalities;
+                            println!(
+                                "prepared {} prompt tokens with {} pictures, {} clips and {} sounds in {:.1} s",
+                                context.shape[0],
+                                pictures.len(),
+                                settings.clips.len(),
+                                settings.sounds.len(),
+                                started.elapsed().as_secs_f64()
+                            );
+                            context
+                        }
                     }
                 }
                 (None, Some(path)) => {
@@ -924,6 +893,30 @@ pub(crate) fn sample_video(
     if options.contains_key("context") && !prompt_references.is_empty() {
         return Err("keyframes and references need a prompt, not --context".into());
     }
+    #[cfg(feature = "metal")]
+    if let Some(batch) = batch {
+        let sampling = crate::seeds::Sampling {
+            full: settings.shape.video_latent_shape(),
+            audio: settings.shape.audio_latent_shape(),
+            shift_video: settings.shift_video,
+            shift_audio: settings.shift_audio,
+            schedule: &settings.schedule,
+            sampler: settings.sampler,
+            options,
+            draft_steps: settings.draft_steps,
+            draft: settings.draft,
+            sparse: sparse_attention(options, gated)?,
+            dwd,
+        };
+        let dit = load_dit(options, "dit", dit_file)?;
+        return batch.sample(&dit, &context, sampling, |seed, video, audio, features| {
+            let video = match features {
+                Some(features) => SampledVideo::Dwd(features),
+                None => SampledVideo::Latent(video),
+            };
+            finish(seed, video, audio)
+        });
+    }
     #[cfg(any(feature = "cuda", feature = "metal"))]
     let latents = encode_pictures(options, settings.seed, &pictures)?;
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -947,9 +940,23 @@ pub(crate) fn sample_video(
     )?;
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     let soundtrack_latents: Vec<Tensor> = Vec::new();
+    #[cfg(feature = "metal")]
+    let mut held = None;
     #[cfg(any(feature = "cuda", feature = "metal"))]
     let mut dit = match hands_out {
         true => None,
+        #[cfg(feature = "metal")]
+        false
+            if keeps_models()
+                && dwd
+                && options.get("attention") != Some(&"veda")
+                && options.get("dit-weights") != Some(&"int4") =>
+        {
+            let mut table = crate::resident::Table::new(crate::resident::current_device());
+            let (model, key) = table.local_dit(options, dit_file)?;
+            held = Some((table, key));
+            Some(model)
+        }
         false => Some(load_dit(options, "dit", dit_file)?),
     };
     // A build with no backend never holds a DiT. `Infallible` says so in the type: there is no
@@ -1035,14 +1042,14 @@ pub(crate) fn sample_video(
         .into_iter()
         .chain(std::iter::once(draft_steps..steps));
     let mut workers = prepared_workers;
-    for phase in phases {
+    'phases: for phase in phases {
         let sparse = crate::models::phase_attention(options, sparse, phase.end <= draft_steps);
         // A machine that can take a share of every step, and a run whose shape one can be cut out
         // of.
         let mut target = shard_target(
             settings,
             options,
-            &config,
+            config.heads,
             sparse.as_ref(),
             &context,
             &context_modalities,
@@ -1076,7 +1083,9 @@ pub(crate) fn sample_video(
         }
         #[cfg(feature = "metal")]
         let prepared = match &dit {
-            Some(dit) => Some(dit.prepare_text(&context)?),
+            Some(dit) => Some(crate::resident::with_room(|| {
+                Ok(dit.prepare_text(&context)?)
+            })?),
             None => None,
         };
         for step in phase {
@@ -1141,69 +1150,24 @@ pub(crate) fn sample_video(
                     }
                 }
             };
-            // NOTE: the fresh noise of the re-noise rule continues the stream of the initial noise,
-            // video before audio. The last step lands on the clean latent, which the Euler step
-            // reaches too, so it draws no noise.
-            // The enlargement after the last draft step says its own time, so the step leaves it out.
-            let mut enlarging = 0.0;
-            if step + 1 == settings.draft_steps {
-                // The clean latent the draft predicts, enlarged to the full canvas and noised to
-                // the next sigma, starts the steps at full size.
-                let enlarged = Instant::now();
-                euler_step(&mut video.data, &velocity.video, schedule.video[step], 0.0);
-                if let Some(draft) = settings.draft.temporal {
-                    video = draft.expand(&video)?;
-                }
+            let update = SamplingStep::new(step, settings);
+            if step + 1 == draft_steps
+                && let Some(path) = options.get("save-draft")
+            {
+                update.clean(&mut video, &velocity.video)?;
                 let draft = checkpoint::Draft {
                     video,
                     audio,
                     audio_velocity: velocity.audio,
                     noise,
                 };
-                if let Some(path) = options.get("save-draft") {
-                    draft.save(Path::new(path), options, settings, &context)?;
-                    println!("saved the draft at step {}/{steps} to {path}", step + 1);
-                    #[cfg(feature = "cuda")]
-                    save_algorithm_cache();
-                    let (video, audio) = draft.preview(settings);
-                    return Ok((SampledVideo::Latent(video), audio));
-                }
-                (video, audio, noise) = draft.finish(options, settings)?;
-                enlarging = enlarged.elapsed().as_secs_f64();
-            } else if settings.sampler == Sampler::Renoise && step + 1 < steps {
-                let fresh = noise.samples(video.data.len());
-                renoise_step(
-                    &mut video.data,
-                    &velocity.video,
-                    &fresh,
-                    schedule.video[step],
-                    schedule.video[step + 1],
-                );
-                let fresh = noise.samples(audio.data.len());
-                renoise_step(
-                    &mut audio.data,
-                    &velocity.audio,
-                    &fresh,
-                    schedule.audio[step],
-                    schedule.audio[step + 1],
-                );
-            } else {
-                // DWD replaces the last video velocity with features for its pixel refiner.
-                if !velocity.video.is_empty() {
-                    euler_step(
-                        &mut video.data,
-                        &velocity.video,
-                        schedule.video[step],
-                        schedule.video[step + 1],
-                    );
-                }
-                euler_step(
-                    &mut audio.data,
-                    &velocity.audio,
-                    schedule.audio[step],
-                    schedule.audio[step + 1],
-                );
+                draft.save(Path::new(path), options, settings, &context)?;
+                println!("saved the draft at step {}/{steps} to {path}", step + 1);
+                (video, audio) = draft.preview(settings);
+                break 'phases;
             }
+            let enlarging = update.video(&mut video, &velocity.video, &mut noise, options)?;
+            update.advance(&mut audio, &velocity.audio, &mut noise, &schedule.audio);
             let routing = routed.map_or(String::new(), |fraction| {
                 match step_sparse.map(|s| s.method) {
                     Some(SparseMethod::Veda { .. }) => {
@@ -1235,13 +1199,111 @@ pub(crate) fn sample_video(
             workers = target.workers;
         }
     }
+    #[cfg(feature = "metal")]
+    if let Some((mut table, key)) = held {
+        table
+            .borrow()
+            .keep_dit(key, dit.take().expect("a local DiT is present"));
+    }
+    // A single run can fit the transformer and the decoder in turn even if
+    // they cannot share the device. The callback may load either decoder.
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    drop(dit);
     #[cfg(feature = "cuda")]
     save_algorithm_cache();
     #[cfg(any(feature = "cuda", feature = "metal"))]
     if let Some(features) = video_features {
-        return Ok((SampledVideo::Dwd(features), audio));
+        return finish(settings.seed, SampledVideo::Dwd(features), audio);
     }
-    Ok((SampledVideo::Latent(video), audio))
+    finish(settings.seed, SampledVideo::Latent(video), audio)
+}
+
+pub(crate) struct SamplingStep<'a> {
+    pub step: usize,
+    pub draft_steps: usize,
+    pub sampler: Sampler,
+    pub sigmas: &'a [f32],
+    pub draft: DraftGrid,
+}
+
+impl<'a> SamplingStep<'a> {
+    pub fn new(step: usize, settings: &'a Settings) -> Self {
+        Self {
+            step,
+            draft_steps: settings.draft_steps,
+            sampler: settings.sampler,
+            sigmas: &settings.schedule.video,
+            draft: settings.draft,
+        }
+    }
+
+    pub fn advance(
+        &self,
+        latent: &mut Tensor,
+        velocity: &[f32],
+        noise: &mut mmh3_core::random::NormalSampler,
+        sigmas: &[f32],
+    ) {
+        use mmh3_core::dit::sampler::{euler_step, renoise_step};
+        let (sigma, next) = (sigmas[self.step], sigmas[self.step + 1]);
+        // The last step lands on the clean latent and consumes no fresh noise.
+        if self.sampler == Sampler::Renoise && self.step + 2 < sigmas.len() {
+            let fresh = noise.samples(latent.data.len());
+            renoise_step(&mut latent.data, velocity, &fresh, sigma, next);
+        } else {
+            euler_step(&mut latent.data, velocity, sigma, next);
+        }
+    }
+
+    /// Updates the video before audio draws from the same stream. Returns time spent enlarging.
+    pub fn video(
+        &self,
+        latent: &mut Tensor,
+        velocity: &[f32],
+        noise: &mut mmh3_core::random::NormalSampler,
+        options: &HashMap<&str, &str>,
+    ) -> Result<f64, Box<dyn Error>> {
+        if self.step + 1 != self.draft_steps {
+            // The DWD refiner takes the final video features in place of a velocity.
+            if !velocity.is_empty() {
+                self.advance(latent, velocity, noise, self.sigmas);
+            }
+            return Ok(0.0);
+        }
+        let started = std::time::Instant::now();
+        self.clean(latent, velocity)?;
+        self.restart(latent, noise, options)?;
+        Ok(started.elapsed().as_secs_f64())
+    }
+
+    fn clean(&self, latent: &mut Tensor, velocity: &[f32]) -> Result<(), Box<dyn Error>> {
+        mmh3_core::dit::sampler::euler_step(
+            &mut latent.data,
+            velocity,
+            self.sigmas[self.step],
+            0.0,
+        );
+        if let Some(timeline) = self.draft.temporal {
+            *latent = timeline.expand(latent)?;
+        }
+        Ok(())
+    }
+
+    fn restart(
+        &self,
+        latent: &mut Tensor,
+        noise: &mut mmh3_core::random::NormalSampler,
+        options: &HashMap<&str, &str>,
+    ) -> Result<(), Box<dyn Error>> {
+        if self.draft.spatial {
+            *latent = enlarge_draft(options, latent, 2 * latent.shape[2], 2 * latent.shape[3])?;
+        }
+        let next = self.sigmas[self.step + 1];
+        for value in &mut latent.data {
+            *value = (1.0 - next) * *value + next * noise.sample();
+        }
+        Ok(())
+    }
 }
 
 /// The clean latent of the last draft step at `height × width`: through the latent upscaler of
@@ -1269,7 +1331,7 @@ pub fn enlarge_draft(
         // A process that keeps its models keeps the upscaler with them, in the table of the device
         // this run computes on.
         let enlarged = if KEEPS_MODELS.load(std::sync::atomic::Ordering::Relaxed) {
-            let key = crate::worker::digest(&SafeTensors::open(path)?);
+            let key = SafeTensors::open(path)?.local_identity();
             crate::resident::Table::new(crate::resident::current_device())
                 .with_room(|models| Ok(models.latent_upscaler(path, key)?.upscale(latent)?))?
         } else {
@@ -1287,6 +1349,64 @@ pub fn enlarge_draft(
     }
     println!("enlarged the draft bilinearly");
     Ok(mmh3_core::dit::latent::resize_video(latent, height, width))
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn encode_local_prompt(
+    options: &HashMap<&str, &str>,
+    text: &str,
+    ids: Option<&[u32]>,
+    references: &[mmh3_core::vision::PromptReference],
+    pictures: &[&mmh3_core::picture::Picture],
+    clips: &[Vec<Tensor>],
+) -> Result<(Tensor, Vec<mmh3_core::dit::timestep::Modality>), Box<dyn Error>> {
+    use crate::resident::{ContextKey, ContextPicture, PromptInput, encode_prompt};
+    use mmh3_core::tokenizer::Tokenizer;
+    use mmh3_core::vision::vision_prompt;
+    #[cfg(feature = "cuda")]
+    use mmh3_cuda::vision::CudaVisionEncoder as VisionEncoder;
+    #[cfg(feature = "metal")]
+    use mmh3_metal::vision::MetalVisionEncoder as VisionEncoder;
+
+    let path = option_path(options, "text-encoder", TEXT_ENCODER_FILE)?;
+    let file = SafeTensors::open(Path::new(&path))?;
+    let prompt = ids
+        .is_none()
+        .then(|| vision_prompt(&Tokenizer::h3(), text, references));
+    let tokens = ids.unwrap_or_else(|| &prompt.as_ref().expect("vision prompt").ids);
+    #[cfg(feature = "metal")]
+    let attention = crate::metal::attention_precision(options)?;
+    // Sounds and clips introduce labels and timestamps that a picture key cannot describe.
+    let key = (keeps_models() && references.len() == pictures.len()).then(|| ContextKey {
+        references: pictures
+            .iter()
+            .map(|p| ContextPicture::Video(crate::pictures::digest(p)))
+            .collect(),
+        #[cfg(feature = "metal")]
+        attention,
+        ..ContextKey::text(file.local_identity(), tokens.to_vec())
+    });
+    let input = prompt
+        .as_ref()
+        .map_or(PromptInput::Text(tokens), PromptInput::Vision);
+    encode_prompt(&file, key, options, input, || {
+        let mut embeddings = Vec::new();
+        if !pictures.is_empty() || !clips.is_empty() {
+            #[allow(unused_mut)]
+            let mut vision = VisionEncoder::load(&file)?;
+            #[cfg(feature = "metal")]
+            vision.set_precision(crate::metal::default_linear_precision(), attention)?;
+            for picture in pictures {
+                embeddings.push(vision.encode(&picture.to_tensor())?);
+            }
+            for blocks in clips {
+                for [first, second] in blocks.as_chunks::<2>().0 {
+                    embeddings.push(vision.encode_frames(first, second)?);
+                }
+            }
+        }
+        Ok(embeddings)
+    })
 }
 
 /// Asks the first worker that holds the text encoder, or returns `None` so the caller encodes here.
@@ -1414,18 +1534,10 @@ fn encode_clips(
 fn encode_pictures(
     options: &HashMap<&str, &str>,
     seed: u64,
-    pictures: &[Tensor],
+    pictures: &[&mmh3_core::picture::Picture],
 ) -> Result<Vec<Tensor>, Box<dyn Error>> {
     use mmh3_core::dit::timestep::VIDEO_CONDITION_TIMESTEP;
     use mmh3_core::random::NormalSampler;
-    #[cfg(feature = "cuda")]
-    use mmh3_cuda::video_encoder::{
-        CudaVideoEncoder as VideoEncoder, DEFAULT_TILE_OVERLAP_MIN, DEFAULT_TILE_SIZE, Temporal,
-    };
-    #[cfg(feature = "metal")]
-    use mmh3_metal::video_encoder::{
-        DEFAULT_TILE_OVERLAP_MIN, DEFAULT_TILE_SIZE, MetalVideoEncoder as VideoEncoder, Temporal,
-    };
     use std::time::Instant;
 
     if pictures.is_empty() {
@@ -1433,17 +1545,11 @@ fn encode_pictures(
     }
     let started = Instant::now();
     let path = video_vae_path(options)?;
-    let encoder = VideoEncoder::load(
-        &SafeTensors::open(Path::new(&path))?,
-        Temporal::Frame,
-        DEFAULT_TILE_SIZE,
-        DEFAULT_TILE_OVERLAP_MIN,
-    )?;
+    let posteriors = crate::resident::picture_posteriors(Path::new(&path), pictures)?;
     let mut noise = NormalSampler::new(seed ^ KEYFRAME_NOISE_STREAM);
-    let latents = pictures
+    let latents: Vec<_> = posteriors
         .iter()
-        .map(|picture| {
-            let posterior = encoder.encode_picture(picture)?;
+        .map(|posterior| {
             let count = posterior.mean.data.len();
             let mut latent = posterior
                 .sampled_latent(&NormalSampler::new(KEYFRAME_POSTERIOR_SEED).samples(count));
@@ -1451,11 +1557,11 @@ fn encode_pictures(
                 *value =
                     VIDEO_CONDITION_TIMESTEP * *value + (1.0 - VIDEO_CONDITION_TIMESTEP) * noise;
             }
-            Ok(latent)
+            latent
         })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        .collect();
     println!(
-        "encoded {} pictures with {path} in {:.1} s",
+        "prepared {} pictures with {path} in {:.1} s",
         latents.len(),
         started.elapsed().as_secs_f64()
     );
@@ -1630,12 +1736,29 @@ fn prepare_after_prompt(
     }
 }
 
+// The first rank refines all the text. Only move boundaries that cross the prompt or
+// would leave a rank empty, keeping the independently measured head ranges intact.
+fn keep_prompt_together(shard: &mut mmh3_core::shard::Shard, text: usize) -> Option<()> {
+    let total = shard.tokens.last()?.end;
+    if total.checked_sub(text)? < shard.ranks() - 1
+        || shard.heads.iter().any(std::ops::Range::is_empty)
+    {
+        return None;
+    }
+    for rank in 1..shard.ranks() {
+        let boundary = shard.tokens[rank].start.max(text + (rank - 1));
+        shard.tokens[rank - 1].end = boundary;
+        shard.tokens[rank].start = boundary;
+    }
+    Some(())
+}
+
 /// The first worker that can take a share of the DiT, or `None` to keep the whole step here.
 #[allow(clippy::too_many_arguments)]
 fn shard_target(
     settings: &Settings,
     options: &HashMap<&str, &str>,
-    config: &mmh3_core::dit::config::DitConfig,
+    heads: usize,
     sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
     context: &Tensor,
     context_modalities: &[mmh3_core::dit::timestep::Modality],
@@ -1717,6 +1840,20 @@ fn shard_target(
         println!("no worker can take a share of a step, so the DiT stays here");
         return None;
     }
+    let precision = session_precision(options);
+    if let Some(rank) = workers.iter().find(|rank| {
+        !mmh3_core::worker::accepts_precision(
+            rank.welcome.backend,
+            rank.welcome.capabilities,
+            precision,
+        )
+    }) {
+        eprintln!(
+            "warning: {} cannot accept the requested CUDA attention precision, keeping the steps here",
+            rank.name()
+        );
+        return None;
+    }
     // A rank that cannot be filled is one the run does without: the ranks are what the machines
     // that answered add up to, not what the arguments named.
     let ranks = workers.len();
@@ -1731,7 +1868,8 @@ fn shard_target(
         shift_video: settings.shift_video,
         shift_audio: settings.shift_audio,
     };
-    let tokens = PackedLayout::for_inputs(&inputs).len();
+    let layout = PackedLayout::for_inputs(&inputs);
+    let tokens = layout.len();
     let shape = |dimensions: &[usize]| -> Vec<u32> {
         dimensions.iter().map(|value| *value as u32).collect()
     };
@@ -1754,7 +1892,7 @@ fn shard_target(
             },
         )
         .collect();
-    let shard = if measured.iter().all(Option::is_some) && ranks > 0 {
+    let mut shard = if measured.iter().all(Option::is_some) && ranks > 0 {
         let say = |what: &str, weights: &[f64]| {
             format!(
                 "{what} {}",
@@ -1770,11 +1908,17 @@ fn shard_target(
             say("tokens by", &products),
             say("heads by", &attentions)
         );
-        Shard::weighted(0, &products, &attentions, tokens, config.heads, 1)
+        Shard::weighted(0, &products, &attentions, tokens, heads, 1)
     } else {
         println!("every machine takes the same share, since none of them measures itself");
-        Shard::even(0, ranks, tokens, config.heads, 1)
+        Shard::even(0, ranks, tokens, heads, 1)
     };
+    keep_prompt_together(
+        &mut shard,
+        layout
+            .segment(mmh3_core::dit::layout::SegmentKind::Text)
+            .end,
+    )?;
     let spans: Vec<mmh3_core::worker::ShardSpan> = shard
         .tokens
         .iter()
@@ -1806,7 +1950,7 @@ fn shard_target(
             conditions: session_conditions(keyframes, references),
             adapters: adapters.clone(),
             shard: spans.clone(),
-            precision: attention_precision(options),
+            precision,
             run,
             processes: processes.clone(),
         })
@@ -1876,17 +2020,245 @@ enum Sharing<'a> {
 /// How a session says this run attends, which only one backend offers a choice about. It comes
 /// from the option rather than from a loaded DiT, since a leader that hands every step out has
 /// none to ask.
-#[cfg(feature = "cuda")]
-fn attention_precision(options: &HashMap<&str, &str>) -> u8 {
+fn session_precision(options: &HashMap<&str, &str>) -> u8 {
+    use mmh3_core::worker::{ATTENTION_BF16, ATTENTION_DEFAULT, ATTENTION_INT8_FP8};
     match options.get("attention-precision").copied() {
-        Some("int8-fp8") => 1,
-        _ => 0,
+        Some("int8-fp8") => ATTENTION_INT8_FP8,
+        Some("bf16") => ATTENTION_BF16,
+        _ => ATTENTION_DEFAULT,
     }
 }
 
-#[cfg(not(feature = "cuda"))]
-fn attention_precision(_options: &HashMap<&str, &str>) -> u8 {
-    0
+/// CUDA precision belongs to the remote steps. Local Metal encoders and decoders
+/// keep their defaults. A local fallback still validates the original options.
+#[cfg(any(feature = "metal", test))]
+pub fn supporting_options<'a, 'v>(
+    workers: &[Machine],
+    options: &'a HashMap<&'v str, &'v str>,
+) -> std::borrow::Cow<'a, HashMap<&'v str, &'v str>> {
+    use mmh3_core::worker::{ATTENTION_DEFAULT, CAPABILITY_DIT_SHARD};
+    let mut local = std::borrow::Cow::Borrowed(options);
+    if session_precision(options) != ATTENTION_DEFAULT
+        && workers.iter().any(|m| m.units & CAPABILITY_DIT_SHARD != 0)
+    {
+        local.to_mut().remove("attention-precision");
+    }
+    local
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::*;
+    use mmh3_core::random::NormalSampler;
+
+    #[test]
+    fn cuda_precision_applies_only_to_delegated_steps() {
+        use mmh3_core::worker::{
+            ATTENTION_BF16, ATTENTION_DEFAULT, ATTENTION_INT8_FP8, CAPABILITY_DECODE_AUDIO,
+            CAPABILITY_DIT_SHARD,
+        };
+        let machine = |units| Machine {
+            address: "fixture".into(),
+            units,
+        };
+        assert_eq!(session_precision(&HashMap::new()), ATTENTION_DEFAULT);
+        for (name, tag) in [
+            ("int8-fp8", ATTENTION_INT8_FP8),
+            ("bf16", ATTENTION_BF16),
+            ("int8-fp16", ATTENTION_DEFAULT),
+            ("fp16", ATTENTION_DEFAULT),
+            ("fp32", ATTENTION_DEFAULT),
+        ] {
+            let options = HashMap::from([("attention-precision", name), ("steps", "2")]);
+            assert_eq!(session_precision(&options), tag);
+            for ranks in [vec![], vec![machine(CAPABILITY_DECODE_AUDIO)]] {
+                assert_eq!(*supporting_options(&ranks, &options), options);
+            }
+            let local = supporting_options(&[machine(CAPABILITY_DIT_SHARD)], &options);
+            assert_eq!(local.get("steps"), Some(&"2"));
+            assert_eq!(
+                local.contains_key("attention-precision"),
+                tag == ATTENTION_DEFAULT
+            );
+            assert_eq!(options["attention-precision"], name);
+        }
+    }
+
+    #[test]
+    fn only_open_steps_on_ranks_that_support_the_requested_precision() {
+        use mmh3_core::dit::timestep::Modality;
+        use mmh3_core::worker::{self, BACKEND_CUDA, BACKEND_METAL, CAPABILITY_DIT_SHARD, Kind};
+        use std::net::TcpListener;
+
+        let rank = |backend, capabilities| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let peer = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (header, _) = worker::receive(&mut stream, 1 << 20).unwrap();
+                assert_eq!(header.kind, Kind::Hello);
+                let welcome = worker::Welcome {
+                    protocol: worker::PROTOCOL,
+                    backend,
+                    device: "fixture".into(),
+                    memory_bytes: 0,
+                    capabilities,
+                    transports: worker::TRANSPORT_TCP,
+                    speed: None,
+                    checkpoints: vec![],
+                    rdma: None,
+                    devices: 1,
+                    card: 0,
+                    process: 1,
+                };
+                worker::send(
+                    &mut stream,
+                    Kind::Welcome,
+                    header.request,
+                    &welcome.encode(),
+                    &[],
+                )
+                .unwrap();
+            });
+            let worker = crate::worker::Worker::connect(&address, "").unwrap();
+            peer.join().unwrap();
+            worker
+        };
+
+        let checkpoint = tempfile::NamedTempFile::new().unwrap();
+        mmh3_core::safetensors::write_f32(checkpoint.path(), &[("weight", &[1], &[1.0])], &[])
+            .unwrap();
+        let settings = Settings {
+            shape: GenerationShape::new(32, 32, 5).unwrap(),
+            keyframes: vec![],
+            references: vec![],
+            sounds: vec![],
+            clips: vec![],
+            schedule: Schedule::uniform(1, 1.0, 1.0),
+            sampler: Sampler::Euler,
+            draft_steps: 0,
+            draft: DraftGrid::default(),
+            steps: 1,
+            seed: 1,
+            shift_video: 1.0,
+            shift_audio: 1.0,
+            workers: vec![Machine {
+                address: "fixture".into(),
+                units: CAPABILITY_DIT_SHARD,
+            }],
+            token: String::new(),
+        };
+        let both = worker::step_capabilities(BACKEND_CUDA, true);
+        let bf16 = worker::step_capabilities(BACKEND_CUDA, false);
+        let plan = |requested: Option<&str>, backend, caps| {
+            let mut options = HashMap::from([("dit", checkpoint.path().to_str().unwrap())]);
+            if let Some(name) = requested {
+                options.insert("attention-precision", name);
+            }
+            shard_target(
+                &settings,
+                &options,
+                4,
+                None,
+                &Tensor::new(vec![1, 1], vec![1.0]),
+                &[Modality::Text],
+                &Tensor::new(vec![24, 2, 2, 2], vec![0.0; 192]),
+                &Tensor::new(vec![32, 2, 8], vec![0.0; 512]),
+                &[],
+                &[],
+                vec![rank(BACKEND_CUDA, both), rank(backend, caps)],
+            )
+            .map(|target| {
+                target
+                    .open
+                    .into_iter()
+                    .map(|request| request.precision)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            plan(None, BACKEND_METAL, CAPABILITY_DIT_SHARD).unwrap(),
+            [0, 0]
+        );
+        assert_eq!(plan(Some("bf16"), BACKEND_CUDA, bf16).unwrap(), [2, 2]);
+        assert_eq!(plan(Some("int8-fp8"), BACKEND_CUDA, both).unwrap(), [1, 1]);
+        assert!(plan(Some("int8-fp8"), BACKEND_CUDA, bf16).is_none());
+        for mode in ["bf16", "int8-fp8"] {
+            assert!(plan(Some(mode), BACKEND_CUDA, CAPABILITY_DIT_SHARD).is_none());
+            assert!(plan(Some(mode), BACKEND_METAL, both).is_none());
+        }
+    }
+
+    #[test]
+    fn the_prompt_stays_on_rank_zero_without_rebalancing_heads() {
+        use mmh3_core::shard::Shard;
+
+        let mut split = Shard::weighted(0, &[1.0, 4.0], &[3.0, 1.0], 622, 56, 1);
+        assert_eq!(split.tokens[0], 0..124);
+        keep_prompt_together(&mut split, 128).unwrap();
+        assert_eq!(split.tokens, [0..128, 128..622]);
+        assert_eq!(split.heads, [0..42, 42..56]);
+
+        let mut equal = Shard::even(0, 3, 300, 56, 1);
+        keep_prompt_together(&mut equal, 64).unwrap();
+        assert_eq!(equal.tokens, [0..100, 100..200, 200..300]);
+        keep_prompt_together(&mut equal, 280).unwrap();
+        assert_eq!(equal.tokens, [0..280, 280..281, 281..300]);
+        assert!(keep_prompt_together(&mut equal, 299).is_none());
+    }
+
+    #[test]
+    fn the_draft_expands_before_audio_uses_the_next_random_values() {
+        let mut noise = NormalSampler::new(17);
+        let mut reference = NormalSampler::new(17);
+        let mut video = Tensor::new(vec![1, 1, 2, 2], vec![1.0; 4]);
+        let mut audio = Tensor::new(vec![1, 2, 1], vec![0.75; 2]);
+        let options = HashMap::new();
+        let first = SamplingStep {
+            step: 0,
+            draft_steps: 1,
+            sampler: Sampler::Renoise,
+            sigmas: &[1.0, 0.25, 0.0],
+            draft: DraftGrid {
+                spatial: true,
+                temporal: None,
+            },
+        };
+        first
+            .video(&mut video, &[0.5; 4], &mut noise, &options)
+            .unwrap();
+        assert_eq!(video.shape, [1, 1, 4, 4]);
+        for (value, expected) in video.data.iter().zip(reference.samples(16)) {
+            assert_eq!(*value, 0.375 + 0.25 * expected);
+        }
+        first.advance(&mut audio, &[0.25; 2], &mut noise, &[1., 0.5, 0.]);
+        for (value, expected) in audio.data.iter().zip(reference.samples(2)) {
+            assert_eq!(*value, 0.25 + 0.5 * expected);
+        }
+        let last = SamplingStep { step: 1, ..first };
+        let saved = video.clone();
+        last.video(&mut video, &[], &mut noise, &options).unwrap();
+        assert_eq!(video, saved);
+        let before = audio.data.clone();
+        last.advance(&mut audio, &[0.25; 2], &mut noise, &[1., 0.5, 0.]);
+        for (value, previous) in audio.data.iter().zip(before) {
+            assert_eq!(*value, previous - 0.125);
+        }
+        assert_eq!(noise.samples(2), reference.samples(2));
+    }
+
+    #[test]
+    fn only_the_draft_overrides_the_default_sparse_threshold() {
+        use crate::models::phase_attention;
+        let options = HashMap::new();
+        let routing = Some(mmh3_core::dit::sparse::SparseAttention::default());
+        assert_eq!(phase_attention(&options, routing, false), routing);
+        assert_eq!(
+            phase_attention(&options, routing, true).unwrap().min_tokens,
+            0
+        );
+        assert!(phase_attention(&options, None, true).is_none());
+    }
 }
 
 #[cfg(test)]

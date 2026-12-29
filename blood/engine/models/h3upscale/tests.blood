@@ -1,0 +1,144 @@
+namespace h3upscale
+
+fn tensor(mut g: h3graph.Graph, key: str, move shape: Vec<u64>) {
+    let bytes: u64 = 2
+    for n in shape { bytes *= n }
+    g.tensors.insert(key.clone(), h3graph.Tensor { shape: move shape, dtype: "BF16", offset: 0, bytes })
+}
+
+fn layer(mut g: h3graph.Graph, name: str, move shape: Vec<u64>) {
+    tensor(mut g, "$name.bias", [shape[0]])
+    tensor(mut g, "$name.weight", move shape)
+}
+
+fn fixture() -> h3graph.Graph {
+    let g = h3graph.Graph.new()
+    layer(mut g, "embed.0", [8, 1])
+    layer(mut g, "embed.2", [16, 8])
+    layer(mut g, "conv_in", [32, 24, 3, 3, 3])
+    layer(mut g, "in_blocks.0.in_layers.0", [32])
+    layer(mut g, "in_blocks.0.in_layers.2", [32, 32, 3, 3, 3])
+    layer(mut g, "in_blocks.0.emb_layers.1", [64, 16])
+    layer(mut g, "in_blocks.0.out_norm", [32])
+    layer(mut g, "in_blocks.0.out_layers.2", [32, 32, 3, 3, 3])
+    layer(mut g, "out_blocks.0.norm", [32])
+    layer(mut g, "out_blocks.0.dwconv", [32, 1, 5, 1, 1])
+    layer(mut g, "out_blocks.0.pwconv", [32, 32, 1, 1, 1])
+    layer(mut g, "norm_out", [32])
+    layer(mut g, "conv_out", [24, 32, 3, 3, 3])
+    g
+}
+
+test "conditioning sums in channel order and adds bias last" {
+    let y = project([1.0, 1.0, 1.0],
+        [16777216.0, 1.0, -16777216.0, 16777216.0, -16777216.0, 1.0], [1.0, 0.0])?
+    assert y.len() == 2 && y[0] == 1.0 && y[1] == 1.0
+    let weight = Vec.filled<f32>(2, 3.0)
+    let bias = Vec.filled<f32>(2, -2.0)
+    fold([0.5, -0.25, 4.0, -1.0], mut weight, mut bias)?
+    assert weight[0] == 4.5 && weight[1] == 2.25
+    assert bias[0] == 1.0 && bias[1] == -2.5
+}
+
+test "conditioning rejects incomplete projections and mismatched channels" {
+    let missing = try {
+        let _ = project([1.0, 2.0], [1.0, 2.0, 3.0], [1.0])?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    let weight = Vec.filled<f32>(2, 1.0)
+    let bias = Vec.filled<f32>(1, 0.0)
+    let channels = try {
+        fold([1.0, 2.0, 3.0, 4.0], mut weight, mut bias)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert missing && channels
+}
+
+test "matches Rust doubles_a_frame_bilinearly" {
+    let out = resize_video([0.0, 4.0], 1, 1, 1, 2, 2, 4)?
+    assert out.len() == 8
+    for row in 0..2 {
+        assert out[row * 4] == 0.0 && out[row * 4 + 1] == 1.0
+        assert out[row * 4 + 2] == 3.0 && out[row * 4 + 3] == 4.0
+    }
+}
+
+test "downsampling preserves plane order and centres" {
+    let out = resize_video([0.0, 4.0, 8.0, 12.0, 16.0, 20.0, 24.0, 28.0], 2, 2, 2, 1, 1, 1)?
+    for i in 0..4 { assert out[i] == 2.0 + 8.0 * i.to_f32() }
+}
+
+test "both kinds of block preserve frames and use whole clip statistics" {
+    let g = fixture()
+    let x = g.input("latent", 24, 3 * 10 * 11)?
+    let network = upscale(mut g, x, 3, 10, 11)?
+    assert network.residuals.len() == 1 && network.residuals[0] == "in_blocks.0"
+    let y = network.output
+    assert y.rows == 24 && y.cols == 1320 && y.bytes == 126720
+    let plan = g.schedule([y])?
+    assert plan.reads == 18 && plan.peak < 1000000
+    let residuals: u64 = 0
+    let norms: u64 = 0
+    let convolutions: u64 = 0
+    let temporal = false
+    for op in g.ops {
+        if op is .Kernel { name, args, params, count, groups } {
+            if name == "mpp_video_convolution" {
+                assert groups && params[3] == 3 && params[6] == 3
+                if convolutions == 0 { assert params[2] == 32 && args[1].cols == 864 }
+                if params[13] == 1 { residuals += 1 }
+                convolutions += 1
+            }
+            if name == "video_encoder_norm_partials" {
+                assert groups
+                if norms < 2 { assert params[0] == 330 && count == 1 }
+                else { assert params[0] == 1320 && count == 2 }
+                norms += 1
+            }
+            if name == "latent_upscaler_temporal" {
+                assert params[1] == 440 && params[3] == 3 && params[4] == 5
+                temporal = true
+            }
+        }
+    }
+    assert residuals == 2 && convolutions == 5 && norms == 4 && temporal
+}
+
+test "rejects bad dimensions before allocating" {
+    let overflow = try {
+        let _ = extent(24, 18446744073709551615, 2, 2)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert overflow
+    let empty = try {
+        let _ = resize_video([1.0], 1, 1, 1, 1, 0, 1)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert empty
+    let g = fixture()
+    let x = g.input("latent", 24, 4)?
+    let invalid = try {
+        let _ = upscale(mut g, x, 1, 1, 4)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert invalid && g.ops.len() == 1
+}
+
+test "rejects wrong modulation and gaps in block numbering" {
+    let g = fixture()
+    layer(mut g, "in_blocks.0.emb_layers.1", [63, 16])
+    let x = g.input("latent", 24, 4)?
+    let invalid = try {
+        let _ = upscale(mut g, x, 1, 2, 2)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert invalid
+    let other = fixture()
+    tensor(mut other, "out_blocks.2.dwconv.weight", [32, 1, 3, 1, 1])
+    let y = other.input("latent", 24, 4)?
+    let gap = try {
+        let _ = upscale(mut other, y, 1, 2, 2)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert gap
+}

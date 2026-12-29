@@ -24,6 +24,36 @@ pub const VIDEO_VAE_INT8_FILE: &str = "vae/minimax_h3_video_vae_int8_convrot.saf
 pub const AUDIO_VAE_FILE: &str = "vae/minimax_h3_audio_vae_fp32.safetensors";
 pub const TEXT_ENCODER_FILE: &str = "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
 
+/// Resolve this on the card that will run the steps, before taking or loading a DiT.
+#[cfg(feature = "cuda")]
+pub fn cuda_attention_precision(
+    options: &HashMap<&str, &str>,
+) -> Result<mmh3_cuda::attention::AttentionPrecision, Box<dyn Error>> {
+    resolve_cuda_attention(
+        options
+            .get("attention-precision")
+            .copied()
+            .unwrap_or("bf16"),
+        mmh3_cuda::attention::supports_int8_fp8,
+    )
+}
+
+#[cfg(feature = "cuda")]
+fn resolve_cuda_attention(
+    name: &str,
+    supports_int8_fp8: impl FnOnce() -> bool,
+) -> Result<mmh3_cuda::attention::AttentionPrecision, Box<dyn Error>> {
+    use mmh3_cuda::attention::AttentionPrecision;
+    match name {
+        "bf16" => Ok(AttentionPrecision::Bf16),
+        "int8-fp8" if supports_int8_fp8() => Ok(AttentionPrecision::Int8Fp8),
+        "int8-fp8" => {
+            Err("the selected CUDA device and build cannot run INT8/FP8 attention".into())
+        }
+        other => Err(format!("--attention-precision must be bf16 or int8-fp8, not {other}").into()),
+    }
+}
+
 /// Loads the DiT from `--weights` or `--dit`, whichever `name` says, or `file` in the models
 /// directory, with the patch of `--patch` and the LoRA of `--lora` when given. NVFP4 layers take
 /// them into their weights, so they come before `--linear-precision`.
@@ -35,19 +65,7 @@ pub fn load_dit(
 ) -> Result<mmh3_cuda::dit::CudaDit, Box<dyn Error>> {
     use std::time::Instant;
 
-    let precision = match options
-        .get("attention-precision")
-        .copied()
-        .unwrap_or("bf16")
-    {
-        "bf16" => mmh3_cuda::attention::AttentionPrecision::Bf16,
-        "int8-fp8" => mmh3_cuda::attention::AttentionPrecision::Int8Fp8,
-        other => {
-            return Err(
-                format!("--attention-precision must be bf16 or int8-fp8, not {other}").into(),
-            );
-        }
-    };
+    let precision = cuda_attention_precision(options)?;
     let started = Instant::now();
     let path = option_path(options, name, file)?;
     let mut dit = mmh3_cuda::dit::CudaDit::load_fitting(&SafeTensors::open(Path::new(&path))?, "")?;
@@ -362,6 +380,22 @@ pub(crate) fn model_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn local_precision_checks_only_the_requested_kernel() {
+        use mmh3_cuda::attention::AttentionPrecision;
+        assert_eq!(
+            resolve_cuda_attention("bf16", || unreachable!()).unwrap(),
+            AttentionPrecision::Bf16
+        );
+        assert_eq!(
+            resolve_cuda_attention("int8-fp8", || true).unwrap(),
+            AttentionPrecision::Int8Fp8
+        );
+        assert!(resolve_cuda_attention("int8-fp8", || false).is_err());
+        assert!(resolve_cuda_attention("fp16", || unreachable!()).is_err());
+    }
 
     #[test]
     fn sol_token_threshold_is_independent_of_the_first_sparse_step() {

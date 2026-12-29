@@ -1,0 +1,97 @@
+namespace h3media
+
+fn scratch(path: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if path.contains("\0") || path.ends_with("/") { fail bad("invalid destination") }
+    let parent = std.path.parent(path) ?? fail bad("missing destination")
+    let base = std.sys.Fs.resolve(if parent == "" { "." } else { parent })?
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let dir = std.path.join(base, ".h3media-$pid-$nonce")
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    dir
+}
+
+fn encode(path: str, out: str, move args: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = move args
+    cmd.stdout = .Null
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != (std.sys.Exit.Code { code: 0 }) { fail bad("ffmpeg failed") }
+    let meta = std.sys.Fs.stat(out)?
+    if meta.kind != .File || meta.len == 0 { fail bad("missing ffmpeg output") }
+    std.sys.Fs.rename(out,path)?
+}
+
+fn arguments(opts: [str], vid: str, aud: str, out: str, frames: u64) -> Vec<str> fails { Error } {
+    let args: Vec<str> = ["-nostdin","-y","-v","error"]
+    let template = false
+    let output = false
+    for s in opts {
+        if s.contains("\0") { fail bad("NUL in ffmpeg argument") }
+        if s == "{out}" { output = true }
+        if s == "{video}" || s == "{audio}" || output { template = true }
+    }
+    if template {
+        if !output { fail bad("ffmpeg templates must include {out}") }
+        for s in opts {
+            args.push(match s {
+                "{video}" => vid.clone(),
+                "{audio}" => aud.clone(),
+                "{out}" => out.clone(),
+                _ => s.clone()
+            })
+        }
+        return args
+    }
+    args.push("-i")
+    args.push(vid.clone())
+    args.push("-i")
+    args.push(aud.clone())
+    if opts.is_empty() {
+        let webm = out.ends_with(".webm")
+        let samples = if webm { frames*2000 } else { frames*32000/24 }
+        let filter = if webm { "aresample=48000,apad,atrim=end_sample=$samples" } else { "apad,atrim=end_sample=$samples" }
+        let defaults: Vec<str> = ["-c:v",if webm { "libvpx-vp9" } else { "libx264" },"-crf","18","-pix_fmt","yuv420p","-colorspace","bt709","-color_primaries","bt709","-color_trc","bt709","-c:a",if webm { "libopus" } else { "aac" },"-b:a","192k","-af",filter]
+        args.append_move(move defaults)
+    } else {
+        for s in opts { args.push(s.clone()) }
+    }
+    args.push(out.clone())
+    args
+}
+
+priv fn output_extension(path: str, ffmpeg: [str]) -> str fails { Error } {
+    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    if ffmpeg.is_empty() && ext != "mp4" && ext != "webm" { fail bad("expected MP4 or WebM") }
+    ext
+}
+
+pub fn check_ffmpeg(path: str, ffmpeg: [str], frames: u64) needs { std.sys.Process } fails { Error } {
+    let ext = output_extension(path,ffmpeg)?
+    let _ = arguments(ffmpeg,"video.y4m","audio.wav","output.$ext",frames)?
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-version"]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let result = std.sys.Process.run_status(cmd) ?? fail bad("cannot start ffmpeg")
+    if result.status != (std.sys.Exit.Code { code: 0 }) { fail bad("ffmpeg -version failed") }
+}
+
+pub fn video(path: str, pixels: [f32], audio: [f32], width: u64, height: u64, frames: u64, ffmpeg: [str]) needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let data = yuv420(pixels,width,height,frames)?
+    video_yuv(path,data,audio,width,height,frames,ffmpeg)?
+}
+
+pub fn video_yuv(path: str, frames420: [u8], audio: [f32], width: u64, height: u64, frames: u64, ffmpeg: [str]) needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let stream = y4m(frames420,width,height,frames)?
+    let ext = output_extension(path,ffmpeg)?
+    let dir = scratch(path)?
+    defer std.sys.Fs.remove_tree(dir)?
+    let out = "$dir/output.$ext"
+    let vid = "$dir/video.y4m"
+    let aud = "$dir/audio.wav"
+    let args = arguments(ffmpeg,vid,aud,out,frames)?
+    std.sys.Fs.write_atomic(aud,wav(audio)?)?
+    std.sys.Fs.write_atomic(vid,stream)?
+    encode(path,out,move args)?
+}

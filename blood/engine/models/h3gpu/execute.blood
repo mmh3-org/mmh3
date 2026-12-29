@@ -1,0 +1,356 @@
+namespace h3gpu
+
+fn allocate(make: () -> u64 from { make }, reclaim: () -> bool from { reclaim }) -> u64 {
+    let h = make()
+    while h == 0 && reclaim() { h = make() }
+    h
+}
+
+@derive(Copy)
+enum Access { Host, Exact, Flexible }
+
+fn Cache.scratch(c: Cache, budget: u64, plan: h3graph.Schedule) -> Access {
+    // The cache limit already excludes the live graph. A larger match can consume
+    // at most one more graph peak, even if every temporary doubles in size.
+    if budget == 0 && c.fits(plan.peak, plan.traffic) { .Flexible } else { .Exact }
+}
+
+priv fn grab(d: Device, size: u64, access: Access, source: h3graph.Source, inputs: Map<str, Vec<f32>>, reclaim: () -> bool from { reclaim })
+    -> u64 needs { Gpu } fails { h3graph.Problem } {
+    let handle = match source {
+        .Empty => {
+            if access is .Host {
+                allocate({ => Gpu.alloc(d.ctx, size, .None, d.pool_limit) },reclaim)
+            } else {
+                allocate({ => Gpu.scratch(d.ctx, size, access is .Flexible, d.pool_limit) },reclaim)
+            }
+        }
+        .Checkpoint { .. } => fail h3graph.Problem { message: "unbound checkpoint" }
+        .Floats(v) => {
+            if v.len() * 4 != size { fail h3graph.Problem { message: "wrong float allocation size" } }
+            allocate({ => Gpu.upload_f32(d.ctx, size, v.view_of(), d.pool_limit) },reclaim)
+        }
+        .Words(v) => {
+            if v.len() * 4 != size { fail h3graph.Problem { message: "wrong word allocation size" } }
+            allocate({ => Gpu.upload_u32(d.ctx, size, v, d.pool_limit) },reclaim)
+        }
+        .Input(key) => {
+            let .Some(v) = inputs.get_view(key) else { fail h3graph.Problem { message: "missing graph input $key" } }
+            if v.len() * 4 != size { fail h3graph.Problem { message: "wrong input size for $key" } }
+            allocate({ => Gpu.upload_f32(d.ctx, size, v.view_of(), d.pool_limit) },reclaim)
+        }
+    }
+    if handle == 0 { fail h3graph.Problem { message: "GPU allocation of $size bytes failed" } }
+    handle
+}
+
+priv fn clear(d: Device, handles: [u64], borrowed: [bool]) needs { Gpu } {
+    for i in 0..handles.len() { if handles[i] != 0 && !borrowed[i] { Gpu.release(d.ctx, handles[i]) } }
+}
+
+fn dispatch(d: Device, name: str, ids: [u64], params: [u32], count: u64, groups: bool, i: u64) needs { Gpu } fails { h3graph.Problem } {
+    if Gpu.run(d.ctx, terminated(name)?, ids, params, params.len() * 4, count, group_size(name), groups) != 0 {
+        fail h3graph.Problem { message: "failed dispatch of $name at op $i" }
+    }
+}
+
+fn submit(d: Device, op: h3graph.Op, handles: [u64], mut ids: Vec<u64>, i: u64) needs { Gpu } fails { h3graph.Problem } {
+    match op {
+        .Product { x,w,out,offset,half } => {
+            if Gpu.product(d.ctx, handles[x.index()], handles[w.index()], handles[out.index()], x.rows, w.rows, x.cols, out.cols, offset, half) != 0 {
+                fail h3graph.Problem { message: "failed matrix multiplication at op $i" }
+            }
+        }
+        .Kernel { name,args,params,count,groups } => {
+            ids.clear()
+            for b in args { ids.push(handles[b.index()]) }
+            dispatch(d,name,ids,params,count,groups,i)?
+        }
+        _ => fail h3graph.Problem { message: "expected a device operation at op $i" }
+    }
+}
+
+priv fn launch(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str, Vec<f32>>, mut handles: [u64], mut borrowed: [bool],
+    reclaim: () -> bool from { reclaim }) needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
+    let ids = Vec.with_capacity<u64>(30)
+    let ahead: Option<Pending> = .None
+    defer abandon_read(move ahead,d)
+    let scratch = cache.scratch(d.budget, plan)
+    let overlap = plan.reads > 1 && cache.limit > READ_CHUNK && Reader.asynchronous()
+    for i in 0..g.ops.len() {
+        match g.ops[i] {
+            .Bind { buf, source } => {
+                if borrowed[buf.index()] {
+                    if !(source is .Input(_)) { fail h3graph.Problem { message: "expected a borrowed input" } }
+                } else if source is .Checkpoint { file, offset, key } {
+                    let previous = cache.reads
+                    let (h, kept) = cache.weight(d, files, file, offset, buf.bytes, key, mut ahead, i, reclaim)?
+                    if overlap && buf.bytes > READ_CHUNK && cache.reads != previous {
+                        let next = cache.ahead(d,files,g,i+1)
+                        abandon_read(std.mem.replace(mut ahead,move next),d)
+                    }
+                    handles[buf.index()] = h
+                    borrowed[buf.index()] = kept
+                } else {
+                    let access = if plan.scratch[buf.index()] { scratch } else { Access.Host }
+                    handles[buf.index()] = grab(d, buf.bytes, access, source, inputs, reclaim)?
+                }
+            }
+            .Gather { x,scales,values,factors } => {
+                d.sync()?
+                let (rows,steps) = Collective.gather(download(handles,x)?,download(handles,scales)?)?
+                upload(handles,values,rows)?
+                upload(handles,factors,steps)?
+            }
+            .Scatter { sent,received } => {
+                d.sync()?
+                let columns = Collective.scatter(download(handles,sent)?)?
+                upload(handles,received,columns)?
+            }
+            _ => submit(d, g.ops[i], handles, mut ids, i)?
+        }
+        for id in plan.release[i] {
+            if !borrowed[id] { Gpu.release(d.ctx, handles[id]) }
+            handles[id] = 0
+        }
+    }
+}
+
+pub fn Device.execute(d: Device, files: Files, g: h3graph.Graph, inputs: Map<str, Vec<f32>>, outputs: [h3graph.Buffer]) -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
+    let plan = g.schedule(outputs)?
+    temporary(d, files, g, plan, inputs, outputs, room(d, plan, 0)?,{ => false })?
+}
+
+fn temporary(d: Device, files: Files, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str,Vec<f32>>,
+    outputs: [h3graph.Buffer], limit: u64, reclaim: () -> bool from { reclaim }) -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
+    let cache = Cache { buffers: Map.new(), limit }
+    provide { Collective.Local } { execute(d, files, mut cache, g, plan, inputs, outputs, reclaim)? }
+}
+
+fn execute(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str, Vec<f32>>,
+    outputs: [h3graph.Buffer], reclaim: () -> bool from { reclaim }) -> Vec<Vec<f32>> needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
+    let handles = Vec.filled<u64>(g.last.len(), 0)
+    let borrowed = Vec.filled<bool>(g.last.len(), false)
+    defer clear(d, handles, borrowed)
+    launch(d, files, mut cache, g, plan, inputs, mut handles, mut borrowed, reclaim)?
+    d.sync()?
+    let result = Vec.with_capacity<Vec<f32>>(outputs.len())
+    for b in outputs {
+        result.push(read_floats(handles,b)?)
+    }
+    result
+}
+
+fn read_floats(handles: [u64], b: h3graph.Buffer) -> Vec<f32> needs { Gpu } fails { h3graph.Problem } {
+    let data = Vec.filled<f32>(b.len(), 0.0)
+    if Gpu.read(handles[b.index()], mut data, b.bytes) != 0 { fail h3graph.Problem { message: "device read failed" } }
+    data
+}
+
+pub linear struct Output { priv raw: u64, priv ctx: u64, bytes: u64 }
+
+pub fn Output.handle(output: Output) -> u64 { output.raw }
+
+pub fn Output.close(move output: Output) needs { Gpu } {
+    let Output { raw,ctx,.. } = move output
+    Gpu.release(ctx,raw)
+}
+
+priv fn check_storage(g: h3graph.Graph, out: h3graph.Buffer, storage: h3graph.Buffer, reuse: bool) fails { h3graph.Problem } {
+    let result = false
+    let found = false
+    for op in g.ops {
+        if op is .Bind { buf, source } {
+            if buf == out { result = true }
+            if buf == storage { found = if reuse { source is .Input(_) } else { source is .Empty } }
+        }
+    }
+    if !found || !result || out.index() == storage.index() {
+        fail h3graph.Problem { message: "invalid retained graph binding" }
+    }
+}
+
+priv fn retention_room(plan: h3graph.Schedule, memory: [u64; 2], borrowed: u64, budget: u64) -> Option<u64> {
+    let live = h3graph.working_set(memory[0],memory[1],borrowed,budget)
+    if plan.peak > live { return .None }
+    .Some(live-plan.peak)
+}
+
+/// A prefix has two outputs. Its storage either becomes the property of the
+/// caller or is borrowed from it until all commands have finished.
+pub fn Weights.try_retaining(mut w: Weights, d: Device, g: h3graph.Graph, out: h3graph.Buffer,
+    storage: h3graph.Buffer, mut kept: Option<Output>, reserve: Option<u64>) -> Option<Vec<f32>>
+    needs { Gpu, Reader } fails { h3graph.Problem } {
+    check_storage(g,out,storage,kept.is_some())?
+    w.try_encoder(d,g,out,.Some(storage),mut kept,reserve)?
+}
+
+pub fn Weights.encode(mut w: Weights, d: Device, g: h3graph.Graph, out: h3graph.Buffer, reserve: Option<u64>)
+    -> Vec<f32> needs { Gpu, Reader } fails { h3graph.Problem } {
+    if reserve.is_some() {
+        let kept: Option<Output> = .None
+        defer { if move kept is .Some(old) { Output.close(move old) } }
+        if move w.try_encoder(d,g,out,.None,mut kept,reserve)? is .Some(data) { return data }
+    }
+    w.encoder.purge(w.ctx)
+    let plan = w.admit(d,g,[out],.Independent)?
+    w.encoder.keep = false
+    w.encoder.limit = w.cache.limit-w.cache.bytes
+    let results = provide { Collective.Local } {
+        execute_cached(d,w.files,mut w.encoder,mut w.media,mut w.setup,mut w.cache,g,plan,Map.new(),[out])?
+    }
+    results.pop() ?? fail h3graph.Problem { message: "missing encoder output" }
+}
+
+priv fn Weights.try_encoder(mut w: Weights, d: Device, g: h3graph.Graph, out: h3graph.Buffer,
+    storage: Option<h3graph.Buffer>, mut kept: Option<Output>, reserve: Option<u64>) -> Option<Vec<f32>>
+    needs { Gpu, Reader } fails { h3graph.Problem } {
+    if w.ctx != d.ctx { fail h3graph.Problem { message: "wrong device for resident weights" } }
+    let outputs: Vec<h3graph.Buffer> = [out]
+    if storage is .Some(buf) { outputs.push(buf) }
+    let plan = g.schedule(outputs)?
+    let handles = Vec.filled<u64>(g.last.len(),0)
+    let borrowed = Vec.filled<bool>(g.last.len(),false)
+    defer clear(d,handles,borrowed)
+    let held = w.held()
+    if kept is .Some(saved) {
+        let .Some(buf) = storage else { fail h3graph.Problem { message: "missing retained input" } }
+        if saved.raw == 0 || saved.ctx != d.ctx || saved.bytes != buf.bytes {
+            fail h3graph.Problem { message: "retained input belongs to a different device or shape" }
+        }
+        handles[buf.index()] = saved.raw
+        borrowed[buf.index()] = true
+        held += buf.bytes
+    }
+    let memory = d.memory() ?? return .None
+    let .Some(room) = retention_room(plan,memory,held,d.budget) else { return .None }
+    let sampler = w.cache.bytes+w.setup.bytes
+    let retain: Option<u64> = if reserve is .Some(bytes) {
+        w.encoder.encoder_limit(g,room,sampler,bytes,w.media.bytes)
+    } else { .None }
+    if retain.is_none() {
+        w.encoder.purge(w.ctx)
+        if storage.is_none() || w.held() > room { return .None }
+    }
+    errdefer w.encoder.purge(w.ctx)
+    w.encoder.keep = retain.is_some()
+    w.encoder.limit = retain ?? (room-w.held())
+    let exhausted = false
+    let result = provide { Collective.Local } {
+        try launch(d,w.files,mut w.encoder,g,plan,Map.new(),mut handles,mut borrowed,{ => exhausted = true; false })
+    }
+    d.sync()?
+    if !retention_completed(move result,exhausted)? {
+        w.encoder.purge(w.ctx)
+        return .None
+    }
+    let data = read_floats(handles,out)?
+    if storage is .Some(buf) && !borrowed[buf.index()] {
+        let saved = Output { raw: handles[buf.index()], ctx: d.ctx, bytes: buf.bytes }
+        handles[buf.index()] = 0
+        if move std.mem.replace(mut kept,.Some(move saved)) is .Some(old) { Output.close(move old) }
+    }
+    .Some(move data)
+}
+
+// Only a failed allocation calls the reclaim hook. A read or dispatch
+// failure must reach the caller even if the smaller graph would fit.
+priv fn retention_completed(move result: Result<(),h3graph.Problem>, exhausted: bool) -> bool fails { h3graph.Problem } {
+    if result.is_err() && exhausted { return false }
+    result?
+    true
+}
+
+test "a device allocation miss can fall back but a dispatch error cannot" {
+    let exhausted = false
+    let handle = allocate({ => 0u64 },{ => exhausted = true; false })
+    assert handle == 0 && exhausted
+    let failure = h3graph.Problem { message: "failed" }
+    assert !retention_completed(.Err(failure.clone()),exhausted)?
+    assert (try retention_completed(.Err(move failure),false)).is_err()
+    assert retention_completed(.Ok(()),false)?
+}
+
+test "only a borrowed allocation already counts towards the live graph" {
+    let g = h3graph.Graph.new()
+    let a = g.empty(1,16)?
+    let result = g.add(a,a)?
+    let plan = g.schedule([result,a])?
+    assert plan.peak == 128
+    assert retention_room(plan,[256,140],0,0).is_none()
+    assert retention_room(plan,[256,140],64,0) == .Some(52)
+    assert retention_room(plan,[256,140],64,127).is_none()
+    assert retention_room(plan,[256,140],64,128) == .Some(0)
+    assert retention_room(plan,[256,193],64,0).is_none()
+    assert retention_room(plan,[0,0],0,0).is_none()
+}
+
+test "a saved output may return only in a separate graph input" {
+    let g = h3graph.Graph.new()
+    let a = g.empty(1,8)?
+    let b = g.empty(1,8)?
+    let c = g.input("prefix",1,8)?
+    check_storage(g,a,b,false)?
+    check_storage(g,a,c,true)?
+    assert (try check_storage(g,a,b,true)).is_err()
+    assert (try check_storage(g,a,c,false)).is_err()
+    assert (try check_storage(g,a,a,false)).is_err()
+    assert (try check_storage(g,a,c.reshape(2,4)?,true)).is_err()
+}
+
+pub fn Device.output(d: Device, files: Files, g: h3graph.Graph, out: h3graph.Buffer) -> Output
+    needs { Gpu, Reader } fails { h3graph.Problem } {
+    let plan = g.schedule([out])?
+    let cache = Cache { buffers: Map.new(), limit: room(d, plan, 0)? }
+    provide { Collective.Local } { retain(d,files,mut cache,g,plan,out,{ => false })? }
+}
+
+fn retain(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3graph.Schedule, out: h3graph.Buffer,
+    reclaim: () -> bool from { reclaim }) -> Output
+    needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
+    let handles = Vec.filled<u64>(g.last.len(),0)
+    let borrowed = Vec.filled<bool>(g.last.len(),false)
+    defer clear(d,handles,borrowed)
+    launch(d,files,mut cache,g,plan,Map.new(),mut handles,mut borrowed,reclaim)?
+    d.sync()?
+    let raw = handles[out.index()]
+    if raw == 0 { fail h3graph.Problem { message: "missing graph output" } }
+    if borrowed[out.index()] { cache.detach(raw)? }
+    handles[out.index()] = 0
+    Output { raw, ctx: d.ctx, bytes: out.bytes }
+}
+
+test "only a failed allocation with reclaimed storage gets a second attempt" {
+    let calls = 0u64
+    let reclaimed = 0u64
+    let ok = allocate({ => calls += 1; 20u64 },{ => reclaimed += 1; true })
+    assert ok == 20 && calls == 1 && reclaimed == 0
+    let exhausted = allocate({ => calls += 1; 0u64 },{ => reclaimed += 1; false })
+    assert exhausted == 0 && calls == 2 && reclaimed == 1
+    let recovered = allocate({ => calls += 1; if calls == 4 { 27u64 } else { 0u64 } },{ => reclaimed += 1; true })
+    assert recovered == 27 && calls == 4 && reclaimed == 2
+    let failed = allocate({ => calls += 1; 0u64 },{ => reclaimed += 1; reclaimed == 3 })
+    assert failed == 0 && calls == 6 && reclaimed == 4
+}
+
+test "a second allocation miss can release the next tier of idle buffers" {
+    let released = 0u64
+    let calls = 0u64
+    let result = allocate({ => calls += 1; if calls == 3 { 42u64 } else { 0u64 } },{ => released += 1; released <= 2 })
+    assert result == 42 && released == 2 && calls == 3
+}
+
+test "larger scratch leaves room for cached weights and all checkpoint reads" {
+    let g = h3graph.Graph.new()
+    let _ = g.raw(64)?
+    let _ = g.bind(1, 4, 16, .Checkpoint { file: 0, offset: 0, key: "incoming" })?
+    let plan = g.schedule([])?
+    assert plan.peak == 64 && plan.traffic == 16
+    let cache = Cache { buffers: Map.new(), bytes: 8, limit: 88 }
+    assert cache.scratch(0, plan) is .Flexible
+    assert cache.scratch(1024, plan) is .Exact
+    cache.limit = 87
+    assert cache.scratch(0, plan) is .Exact
+    cache.limit = 0
+    assert cache.scratch(0, plan) is .Exact
+}

@@ -1,0 +1,117 @@
+namespace h3server
+
+/// Produces one output at a time. [[run_resident]] makes every call from the thread that called it.
+pub service Generate {
+    /// Runs `image` or `generate` arguments and writes the file named by `--out`. `.Some` carries
+    /// a message that HTTP clients can read.
+    fn render(args: [str]) -> Option<str>
+    /// Releases the models. The next `render` loads them again.
+    fn unload()
+}
+
+struct Board {
+    jobs: Vec<Job>
+    held: bool = false
+    last_id: u64 = 0
+    streams: u64 = 0
+}
+
+fn Board.next_id(mut b: Board, time: i64) -> str {
+    b.last_id = std.num.max(std.num.max(0i64,time).to_u64(),b.last_id + 1)
+    "${b.last_id}"
+}
+
+@derive(Copy)
+struct Queue { board: view std.sync.Mutex<Board>, ready: view std.sync.Channel<bool> }
+
+fn Queue.push(queue: Queue, move job: Job) {
+    queue.board.with { mut b => b.jobs.push(move job) }
+    // A full channel already holds the wake-up that will find this job.
+    let _ = queue.ready.try_send(true)
+}
+
+@derive(Copy)
+enum Wake { Ready, Idle, Closed }
+
+fn wait(ready: std.sync.Channel<bool>, limit: Option<u64>) -> Wake {
+    if limit is .Some(ns) {
+        return match ready.recv_timeout(ns) {
+            .Ok(_) => .Ready,
+            .Err(.Timeout) => .Idle,
+            .Err(.Closed) => .Closed
+        }
+    }
+    if (try ready.recv()).is_ok() { .Ready } else { .Closed }
+}
+
+pub fn idle_timeout_ns(idle: u64) -> Option<u64> {
+    if idle == 0 || idle > std.u64.MAX / 1000000000 { .None } else { .Some(idle * 1000000000) }
+}
+
+fn perform(work: Work) -> Option<str> needs { Generate, std.sys.Fs } {
+    if Generate.render(work.args) is .Some(problem) { return .Some(problem.clone()) }
+    let meta = std.sys.Fs.stat(work.output) ?? return .Some("missing output")
+    if meta.kind != .File || meta.len == 0 { return .Some("invalid output") }
+    .None
+}
+
+fn finish(mut jobs: Vec<Job>, id: str, elapsed: f64, error: Option<str>) {
+    for job in mut jobs {
+        if job.info.id == id {
+            job.info.state = if error.is_some() { "failed" } else { "done" }
+            job.info.seconds = .Some(elapsed)
+            job.info.error = error.clone()
+        }
+    }
+}
+
+fn unload(queue: Queue) needs { Generate, Status } {
+    Status.models(.None)
+    Status.memory(.None)
+    Generate.unload()
+    queue.board.with { mut b => b.held = false }
+}
+
+fn worker(token: std.tasks.CancelToken, queue: Queue, idle: u64, resident: bool) needs { Generate, Status, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let held = false
+    while true {
+        while !token.is_cancelled() {
+            // Clearing before the claim keeps the last job's step out of this one.
+            Status.progress(.None)
+            let work = queue.board.with { mut b =>
+                let next = claim(mut b.jobs)
+                if next.is_some() { b.held = resident }
+                next
+            }
+            let .Some(w) = work else { break }
+            held = true
+            Status.models(.None)
+            let start = std.sys.Clock.now()
+            let error = perform(w)
+            let elapsed = (std.sys.Clock.now() - start).to_f64() / 1000000000.0
+            queue.board.with { mut b => finish(mut b.jobs, w.id, elapsed, error) }
+        }
+        match wait(queue.ready, if held { idle_timeout_ns(idle) } else { .None }) {
+            .Ready => (),
+            .Idle => {
+                unload(queue)
+                held = false
+            },
+            .Closed => break
+        }
+    }
+    if held { unload(queue) }
+}
+
+layer Spawn(executable: str): Generate needs { std.sys.Process } {
+    fn render(args: [str]) -> Option<str> {
+        let cmd = std.sys.command(executable)
+        cmd.args = args.to_vec()
+        cmd.stdout = .Null
+        cmd.stderr = .Inherit
+        let result = std.sys.Process.run_status(cmd) ?? return .Some("could not run generator")
+        if result.status != (std.sys.Exit.Code { code: 0 }) { return .Some("generator failed") }
+        .None
+    }
+    fn unload() {}
+}

@@ -1,0 +1,92 @@
+namespace h3sampler
+
+// Rust reference fingerprints fold each f32 bit pattern in stream order.
+priv fn fingerprint(values: [f32]) -> u64 {
+    let hash: u64 = 0
+    for value in values {
+        hash = hash.wrapping_mul(0x100000001b3) ^ value.to_bits().to_u64()
+    }
+    hash
+}
+
+test "odd draws keep the spare across empty calls and scalar draws" {
+    let rng = NormalSampler.new(std.u64.MAX)
+    assert fingerprint(rng.samples(3)) == 0x1671ba1c68e2e2f5
+    assert rng.samples(0).is_empty()
+    assert rng.sample().to_bits() == 3214220250
+    assert rng.sample().to_bits() == 3187255352
+    assert rng.sample().to_bits() == 3213322525
+}
+
+test "640x384x73 video then audio follow the Rust pi-H3 two-step Euler stream" {
+    let .Some(grid) = Schedule.pi_h3(2, 12.0, 3.0) else { assert false; return }
+    assert fingerprint(grid.video) == 0x5e39c147d01b9ed0
+    assert fingerprint(grid.audio) == 0xa215bb55bf4db314
+    let rng = NormalSampler.new(7)
+    let slopes = NormalSampler.new(std.u64.MAX ^ 7)
+    let video = rng.samples(24 * 22 * 24 * 40)
+    let audio = rng.samples(32 * 2 * 122)
+    assert fingerprint(video) == 0x0288bec80a0ba01c
+    assert fingerprint(audio) == 0x123a617321647248
+    for i in 0..grid.steps() {
+        let v = slopes.samples(video.len())
+        let a = slopes.samples(audio.len())
+        advance(.Euler, i, grid.video, mut video, v, mut rng)
+        advance(.Euler, i, grid.audio, mut audio, a, mut rng)
+    }
+    assert fingerprint(video) == 0x4a4b28166ea84f95
+    assert fingerprint(audio) == 0x784ba471510cb150
+    assert fingerprint(rng.samples(5)) == 0x304cacee63589ed4
+}
+
+test "pi-H3 four-step grid has a shortened last interval" {
+    let .Some(grid) = Schedule.pi_h3(4, 12.0, 3.0) else { assert false; return }
+    assert fingerprint(grid.video) == 0xadd430d54b0a757b
+    assert fingerprint(grid.audio) == 0x85587033c252dfa2
+    assert Schedule.pi_h3(3, 12.0, 3.0) is .None
+    assert Schedule.pi_h3(0, 12.0, 3.0) is .None
+}
+
+test "2048 square image follows the rounded Rust image schedule" {
+    let grid = step_schedule([1.0, 0.96, 0.857, 0.75, 0.5, 0.23200887])
+    assert fingerprint(grid) == 0xf316c3fc99172543
+    let rng = NormalSampler.new(0)
+    let slopes = NormalSampler.new(std.u64.MAX)
+    let image = rng.samples(24 * 128 * 128)
+    assert fingerprint(image) == 0x674aeb2b49cd26b0
+    for i in 0..grid.len() - 1 {
+        let v = slopes.samples(image.len())
+        euler_step(mut image, v, grid[i], grid[i + 1])
+    }
+    assert fingerprint(image) == 0xe3740dc406163962
+    let .Some(draft) = renoised_schedule(grid, 2, 0.75) else { assert false; return }
+    assert fingerprint(draft) == 0xeb7851eefcd5ecdb
+    assert renoised_schedule(grid, 2, 0.96) is .None
+    assert renoised_schedule(grid, 0, 0.1) is .None
+}
+
+test "TaoMate renoises video before audio and leaves the last draw unused" {
+    let grid = Schedule.taomate(12.0, 3.0)
+    let rng = NormalSampler.new(std.u64.MAX)
+    let slopes = NormalSampler.new(0)
+    let video = rng.samples(3)
+    let audio = rng.samples(5)
+    for i in 0..grid.steps() {
+        advance(.Renoise, i, grid.video, mut video, slopes.samples(3), mut rng)
+        advance(.Renoise, i, grid.audio, mut audio, slopes.samples(5), mut rng)
+    }
+    assert fingerprint(video) == 0xa1fe63c9c0296dd2
+    assert fingerprint(audio) == 0xacabcbe266f6fdc7
+    assert fingerprint(rng.samples(5)) == 0x1fbe897cd14f4b04
+}
+
+test "one-step schedule and unequal slices preserve Rust zip behaviour" {
+    let grid = Schedule.uniform(1, 1.0, 1.0)
+    assert grid.steps() == 1
+    assert grid.video[0] == 1.0 && grid.audio[1] == 0.0
+    let x: Vec<f32> = [1.0, 2.0, 3.0]
+    euler_step(mut x, [0.1, 0.2], 0.8, 0.3)
+    assert fingerprint(x) == 0x0cccfa67df3fa9ae
+    renoise_step(mut x, [0.1, 0.2], [0.5], 0.4, 0.25)
+    assert fingerprint(x) == 0xf33471f708d0ab9f
+}

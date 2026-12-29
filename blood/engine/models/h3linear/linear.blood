@@ -1,0 +1,16 @@
+namespace h3linear
+
+fn rotate(mut g: h3graph.Graph, x: h3graph.Buffer) -> h3graph.Buffer fails { h3graph.Problem } {
+    if x.cols % 256 != 0 { fail h3graph.Problem { message: "ConvRot requires a multiple of 256 features" } }
+    if x.bytes != 4 * x.len() { fail h3graph.Problem { message: "ConvRot expects FP32 rows" } }
+    let out = g.empty(x.rows, x.cols)?
+    g.run("hadamard", [x, out], [0], x.len() / 256, true)?
+    out
+}
+
+pub fn gate(mut g: h3graph.Graph, x: h3graph.Buffer) -> h3graph.Buffer fails { h3graph.Problem } {
+    if x.cols % 2 != 0 { fail h3graph.Problem { message: "SwiGLU requires equal halves" } }
+    let out = g.empty(x.rows, x.cols / 2)?
+    g.run("swiglu", [x, out], [out.len().to_u32(), out.cols.to_u32()], out.len(), false)?
+    out
+}

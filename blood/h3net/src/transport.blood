@@ -1,0 +1,120 @@
+namespace h3net
+
+pub const BODY_LIMIT: u64 = 4294967296
+pub const CONTROL_LIMIT: u64 = 1048576
+pub const DEFAULT_PORT: u16 = 7833
+
+@derive(Show)
+pub struct Remote { message: str }
+
+fn check(ok: bool) fails { std.Malformed } {
+    if !ok { fail std.Malformed { at: 0 } }
+}
+
+fn read_into(fd: std.os.Fd, mut data: std.bytes.Bytes, size: u64, allow_eof: bool) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let start = data.len()
+    check(size <= std.u64.MAX - start)?
+    let end = start + size
+    while data.len() < end {
+        let count = std.sys.Net.recv_upto(fd, mut data, std.num.min(4194304, end - data.len()))?
+        if count == 0 {
+            if allow_eof && data.len() == start { break }
+            fail std.Malformed { at: data.len() }
+        }
+    }
+}
+
+fn read_bytes(fd: std.os.Fd, size: u64, allow_eof: bool) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let data = std.bytes.Bytes.new()
+    read_into(fd, mut data, size, allow_eof)?
+    data.into_vec()
+}
+
+fn envelope(kind: h3wire.Kind, request: u64, descriptor: [u8], payload: [u8], limit: u64) -> Vec<u8> fails { std.Malformed } {
+    check(descriptor.len() <= limit && payload.len() <= limit - descriptor.len())?
+    h3wire.encode_header(h3wire.Header { kind, request, length: descriptor.len() + payload.len() })
+}
+
+fn send(fd: std.os.Fd, kind: h3wire.Kind, request: u64, descriptor: [u8], payload: [u8], limit: u64) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let head = envelope(kind,request,descriptor,payload,limit)?
+    std.sys.Net.send(fd, head)?
+    if descriptor.len() > 0 { std.sys.Net.send(fd, descriptor)? }
+    if payload.len() > 0 { std.sys.Net.send(fd, payload)? }
+}
+
+fn response(bytes: [u8], kind: h3wire.Kind, request: u64, limit: u64) -> h3wire.Header fails { std.Malformed } {
+    let h = h3wire.decode_header(bytes,BODY_LIMIT)?
+    check(h.request == request)?
+    if h.kind == .Error { check(h.length <= CONTROL_LIMIT)? }
+    else { check(h.kind == kind && h.length <= limit)? }
+    h
+}
+
+fn expect_length(fd: std.os.Fd, kind: h3wire.Kind, request: u64, limit: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    let header = response(read_bytes(fd,h3wire.HEADER_BYTES,false)?,kind,request,limit)?
+    if header.kind == .Error {
+        let message = std.bytes.to_str(read_bytes(fd,header.length,false)?)?
+        fail Remote { message }
+    }
+    header.length
+}
+
+fn expect(fd: std.os.Fd, kind: h3wire.Kind, request: u64, limit: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    read_bytes(fd, expect_length(fd, kind, request, limit)?, false)?
+}
+
+fn product(a: u64, b: u64) -> u64 fails { std.Malformed } {
+    check(a == 0 || b <= BODY_LIMIT / a)?
+    a * b
+}
+
+fn floats(n: u64) -> u64 fails { std.Malformed } { product(n, 4)? }
+
+fn states_size(v: h3wire.TextStates) -> u64 fails { std.Malformed } {
+    floats(product(v.tokens, v.hidden)?)?
+}
+
+fn frames_size(v: h3wire.Frames) -> u64 fails { std.Malformed } {
+    check(v.height % 2 == 0 && v.width % 2 == 0)?
+    let pixels = h3wire.elements([v.frames, v.height, v.width])?
+    product(pixels / 2, 3)?
+}
+
+fn samples_size(v: h3wire.Samples) -> u64 fails { std.Malformed } {
+    floats(h3wire.elements(v.shape)?)?
+}
+
+fn velocity_size(v: h3wire.VelocityPart) -> u64 fails { std.Malformed } {
+    check(v.first_row <= v.last_row)?
+    floats(v.video_values)? + floats(v.audio_values)?
+}
+
+fn session_size(v: h3wire.OpenSession, size: u64, limit: u64) -> u64 fails { std.Malformed } {
+    check(v.rank < v.ranks && v.ranks <= 4096)?
+    check(v.shard.len() == 0 || v.shard.len() == v.ranks.to_u64())?
+    check(v.processes.len() == 0 || v.processes.len() == v.ranks.to_u64())?
+    let tokens: u32 = 0
+    let heads: u32 = 0
+    for span in v.shard {
+        check(span.tokens[0] == tokens && span.tokens[1] >= tokens)?
+        check(span.heads[0] == heads && span.heads[1] >= heads)?
+        tokens = span.tokens[1]
+        heads = span.heads[1]
+    }
+    let wanted = floats(h3wire.elements(v.context_shape)?)? + v.context_shape[0].to_u64()
+    for condition in v.conditions {
+        if condition.kind == h3wire.REFERENCE_AUDIO {
+            check(h3wire.elements(condition.audio_shape)? > 0)?
+        } else if condition.kind == h3wire.REFERENCE_VIDEO || condition.kind == h3wire.REFERENCE_PICTURE {
+            check(h3wire.elements(condition.video_shape)? > 0)?
+        } else {
+            check(condition.kind == h3wire.KEYFRAME)?
+        }
+        wanted += floats(h3wire.condition_values(condition)?)?
+        check(wanted <= size)?
+    }
+    check(wanted == size)?
+    let step = floats(h3wire.elements(v.video_shape)?)? + floats(h3wire.elements(v.audio_shape)?)?
+    check(step + h3wire.STEP_SHARD_BYTES <= limit)?
+    step
+}

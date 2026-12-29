@@ -1,0 +1,7 @@
+Package {
+    name: "h3numeric"
+    ffi: Ffi {
+        symbols: ["expf"]
+        linux: Link { libs: ["m"] }
+    }
+}

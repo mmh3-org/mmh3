@@ -1,0 +1,26 @@
+namespace h3lead
+
+pub struct Samples { video: Vec<f32>, audio: Vec<f32>, features: Vec<f32> }
+
+pub struct Conditions {
+    keyframes: Vec<h3layout.KeyframeShape> = []
+    references: Vec<h3layout.ReferenceShape> = []
+    rows: Vec<Vec<f32>> = []
+    modalities: Vec<h3layout.Modality> = []
+}
+
+pub fn Conditions.layout(c: Conditions, shape: h3layout.GenerationShape, tokens: u64) -> h3layout.PackedLayout fails { h3graph.Problem } {
+    let layout = h3layout.PackedLayout.new(tokens, shape.latent_frames, shape.height / 16, shape.width / 16,
+        shape.audio_frames, c.keyframes, c.references)
+    if !c.modalities.is_empty() {
+        if c.modalities.len() != tokens { fail h3graph.Problem { message: "prompt modality count mismatch" } }
+        layout.set_text_modalities(c.modalities)
+    }
+    if layout.segments.len() != c.rows.len() + 3 { fail h3graph.Problem { message: "condition count mismatch" } }
+    for i in 0..c.rows.len() {
+        let segment = layout.segments[i+1]
+        let width: u64 = if segment.kind.modality() == .Video { 96 } else { 32 }
+        if c.rows[i].len() != segment.len() * width { fail h3graph.Problem { message: "condition $i shape mismatch" } }
+    }
+    layout
+}

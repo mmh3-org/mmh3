@@ -1,0 +1,139 @@
+namespace h3attn
+
+priv fn floats(x: h3graph.Buffer) -> bool { x.bytes == 4 * x.len() }
+
+/// FP32 matrices in token order. Set half only on devices with matrix units.
+pub fn attention(mut g: h3graph.Graph, q: h3graph.Buffer, k: h3graph.Buffer, v: h3graph.Buffer, heads: u64, kv_heads: u64, causal: bool, half: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    if !floats(q) || !floats(k) || !floats(v) || heads == 0 || kv_heads == 0 || heads % kv_heads != 0 || q.cols % heads != 0 ||
+        q.cols / heads > 256 || k.cols != kv_heads * (q.cols / heads) || k.rows != v.rows ||
+        k.cols != v.cols || (causal && q.rows != k.rows) {
+        fail h3graph.Problem { message: "unsupported attention layout" }
+    }
+    let dim = q.cols / heads
+    if !half || dim > 128 {
+        return dispatch(mut g, q, k, v, heads, kv_heads, dim, causal, false, 1)?
+    }
+    let padded: u64 = if dim <= 64 { 64 } else if dim <= 96 { 96 } else { 128 }
+    let scale = (padded.to_f32() / dim.to_f32()).sqrt()
+    let query = pack(mut g, q, dim, padded, scale)?
+    let key = pack(mut g, k, dim, padded, 1.0)?
+    let value = pack(mut g, v, dim, padded, 1.0)?
+    let result = dispatch(mut g, query, key, value, heads, kv_heads, padded, causal, true, 1)?
+    if dim == padded { return result }
+    let out = g.empty(q.rows, q.cols)?
+    g.run("unpad_heads", [result, out], [out.len().to_u32(), dim.to_u32(), padded.to_u32()], out.len(), false)?
+    out
+}
+
+/// QKV rows use [3, heads, dim] or [heads, 3, dim] with per_head.
+/// Each of the windows spans an equal number of consecutive rows.
+pub fn fused(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q_norm: h3graph.Buffer, k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>, half: bool, per_head: bool, int8: bool, windows: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    if windows == 0 || qkv.rows % windows != 0 { fail h3graph.Problem { message: "invalid dense attention windows" } }
+    let x = inputs(mut g, qkv, heads, q_norm, k_norm, epsilon, angles, half, per_head, int8)?
+    attend_inputs(mut g, x, windows)?
+}
+
+/// Dense attention over prepared inputs, within equal contiguous windows.
+pub fn attend_inputs(mut g: h3graph.Graph, x: Inputs, windows: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    if windows == 0 || x.q.rows % windows != 0 { fail h3graph.Problem { message: "invalid dense attention windows" } }
+    if x.quant is .Some(i) {
+        let out = g.empty(x.q.rows, x.q.cols)?
+        let rows = x.q.rows / windows
+        g.run("mpp_attention_int8_128", [x.q, x.k, x.v, out, i.q, i.k, i.scales],
+            [rows.to_u32(), x.heads.to_u32(), x.heads.to_u32(), 128, 0, rows.to_u32(), x.q.rows.to_u32()],
+            ((rows + 63) / 64) * x.heads * windows, true)?
+        return out
+    }
+    dispatch(mut g, x.q, x.k, x.v, x.heads, x.heads, x.dim, false, x.half, windows)?
+}
+
+priv fn flag(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+priv fn pack(mut g: h3graph.Graph, x: h3graph.Buffer, dim: u64, padded: u64, scale: f32) -> h3graph.Buffer fails { h3graph.Problem } {
+    let values = x.len() / dim * padded
+    let out = g.bind(x.rows, x.cols / dim * padded, values * 2, .Empty)?
+    if dim == padded {
+        g.run("float_to_half", [x, out], [values.to_u32()], values, false)?
+    } else {
+        g.run("pad_heads_to_half", [x, out], [values.to_u32(), dim.to_u32(), padded.to_u32(), scale.to_bits()], values, false)?
+    }
+    out
+}
+
+priv fn dispatch(mut g: h3graph.Graph, q: h3graph.Buffer, k: h3graph.Buffer, v: h3graph.Buffer, heads: u64, kv_heads: u64, dim: u64, causal: bool, half: bool, windows: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let rows = q.rows / windows
+    let shared = !half && !causal && dim == 128 && rows >= 64 && q.rows * heads >= 2048
+    let tile: u64 = if half { 64 } else if shared { 32 } else { 8 }
+    let kernel = if half {
+        if !causal && (dim == 128 || dim == 64) { "mpp_attention_unmasked_$dim" } else { "mpp_attention_$dim" }
+    } else if shared {
+        "attention_unmasked_128"
+    } else {
+        let width: u64 = 32
+        while width < dim { width *= 2 }
+        "attention_$width"
+    }
+    let out = g.empty(q.rows, q.cols)?
+    g.run(kernel, [q, k, v, out], [(k.rows / windows).to_u32(), heads.to_u32(), kv_heads.to_u32(), dim.to_u32(), flag(causal), rows.to_u32()],
+        ((rows + tile - 1) / tile) * heads * windows, true)?
+    out
+}
+
+priv struct Quant { q: h3graph.Buffer, k: h3graph.Buffer, scales: h3graph.Buffer }
+
+pub struct Inputs {
+    priv q: h3graph.Buffer, priv k: h3graph.Buffer, priv v: h3graph.Buffer
+    priv heads: u64, priv dim: u64, priv half: bool, priv quant: Option<Quant>
+}
+
+/// Wraps already normalised and rotated [rows, heads * dim] FP16 matrices.
+pub fn Inputs.from_half(q: h3graph.Buffer, k: h3graph.Buffer, v: h3graph.Buffer, heads: u64, dim: u64) -> Inputs fails { h3graph.Problem } {
+    if heads == 0 || (dim != 64 && dim != 96 && dim != 128) || q.cols % heads != 0 || q.cols / heads != dim ||
+        k.rows != q.rows || v.rows != q.rows || k.cols != q.cols || v.cols != q.cols ||
+        q.bytes != q.len() * 2 || k.bytes != k.len() * 2 || v.bytes != v.len() * 2 {
+        fail h3graph.Problem { message: "invalid prepared attention inputs" }
+    }
+    Inputs { q, k, v, heads, dim, half: true, quant: .None }
+}
+
+/// Heads, head width and whether the matrices are FP16.
+pub fn Inputs.layout(x: Inputs) -> (u64, u64, bool) { (x.heads, x.dim, x.half) }
+
+pub fn Inputs.tensors(x: Inputs) -> (h3graph.Buffer, h3graph.Buffer, h3graph.Buffer) { (x.q, x.k, x.v) }
+
+pub fn Inputs.quantised(x: Inputs) -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> {
+    if x.quant is .Some(i) { return .Some((i.q, i.k, i.scales)) }
+    .None
+}
+
+/// Prepare normalised, rotated inputs once for sparse attention or several indexed batches.
+pub fn inputs(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q_norm: h3graph.Buffer, k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>, half: bool, per_head: bool, int8: bool) -> Inputs fails { h3graph.Problem } {
+    let rows = qkv.rows
+    let width = qkv.cols / 3
+    if heads == 0 { fail h3graph.Problem { message: "attention requires heads" } }
+    let dim = width / heads
+    let pairs: u64 = 0
+    let rotation = q_norm
+    if angles is .Some(a) {
+        if !floats(a) || a.rows != rows || a.cols * 2 > dim { fail h3graph.Problem { message: "invalid attention angles" } }
+        pairs = a.cols
+        rotation = a
+    }
+    if !floats(qkv) || !floats(q_norm) || !floats(k_norm) || qkv.cols != 3 * (heads * dim) || dim > 256 || q_norm.len() != dim || k_norm.len() != dim ||
+        (half && dim != 64 && dim != 96 && dim != 128) || (int8 && (!half || dim != 128)) {
+        fail h3graph.Problem { message: "invalid attention input shapes or precision" }
+    }
+    let bytes = rows * width * if half { 2 } else { 4 }
+    let q = g.bind(rows, width, bytes, .Empty)?
+    let k = g.bind(rows, width, bytes, .Empty)?
+    let v = g.bind(rows, width, bytes, .Empty)?
+    let i = Quant { q: v, k: v, scales: v }
+    if int8 {
+        i.q = g.raw(rows * width)?
+        i.k = g.raw(rows * width)?
+        i.scales = g.empty(2 * rows, heads)?
+    }
+    g.run("attention_inputs", [qkv, q_norm, k_norm, rotation, q, k, v, i.q, i.k, i.scales],
+        [heads.to_u32(), pairs.to_u32(), flag(half), epsilon.to_bits(), dim.to_u32(), flag(per_head), flag(int8), rows.to_u32()], rows, true)?
+    Inputs { q, k, v, heads, dim, half, quant: if int8 { .Some(move i) } else { .None } }
+}

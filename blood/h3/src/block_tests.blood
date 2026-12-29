@@ -1,0 +1,329 @@
+namespace h3
+
+priv fn tensor(mut g: h3graph.Graph, key: str, dtype: str, shape: Vec<u64>) {
+    let size: u64 = if dtype == "I8" { 1 } else { 4 }
+    let len: u64 = 1
+    for n in shape { len *= n }
+    g.tensors.insert(key.clone(), h3graph.Tensor { shape: shape.clone(), dtype: dtype.clone(), offset: 0, bytes: len * size })
+}
+
+priv fn named_attention(prefix: str) -> h3graph.Graph {
+    let g = h3graph.Graph.new()
+    tensor(mut g, "${prefix}.attn.qkv_proj.weight", "I8", [768, 256])
+    tensor(mut g, "${prefix}.attn.qkv_proj.weight_scale", "F32", [768, 1])
+    tensor(mut g, "${prefix}.attn.out_proj.weight", "I8", [256, 256])
+    tensor(mut g, "${prefix}.attn.out_proj.weight_scale", "F32", [256, 1])
+    tensor(mut g, "${prefix}.attn.q_norm.weight", "F32", [128])
+    tensor(mut g, "${prefix}.attn.k_norm.weight", "F32", [128])
+    g
+}
+
+priv fn attention_graph() -> h3graph.Graph { named_attention("b") }
+
+priv fn count(g: h3graph.Graph, expected: str) -> u64 {
+    let n: u64 = 0
+    for op in g.ops {
+        if op is .Kernel { name, .. } {
+            if name == expected { n += 1 }
+        }
+    }
+    n
+}
+
+test "self attention fuses QKV only when enabled" {
+    for enabled in [true, false] {
+        let g = attention_graph()
+        let x = g.input("tokens", 129, 256)?
+        let _ = self_attention(mut g, .Plain(x), "b", 2, .None, Attention { fused_qkv: enabled }, 0)?
+        let fused: u64 = if enabled { 1 } else { 0 }
+        assert count(g, "mpp_int8_qkv_inside") == fused
+        assert count(g, "attention_inputs") == 1 - fused
+        assert count(g, "mpp_attention_unmasked_128") == 1
+    }
+}
+
+test "self attention falls back for short sequences and INT8 scores" {
+    let short = attention_graph()
+    let x = short.input("tokens", 63, 256)?
+    let _ = self_attention(mut short, .Plain(x), "b", 2, .None, Attention { fused_qkv: true }, 0)?
+    assert count(short, "mpp_int8_qkv_inside") == 0 && count(short, "attention_inputs") == 1
+    let quantised = attention_graph()
+    let y = quantised.input("tokens", 129, 256)?
+    let _ = self_attention(mut quantised, .Plain(y), "b", 2, .None, Attention { fused_qkv: true, precision: .Int8Fp16 }, 0)?
+    assert count(quantised, "mpp_int8_qkv_inside") == 0 && count(quantised, "mpp_attention_int8_128") == 1
+}
+
+test "dense CUDA BF16 bypasses both FP16 preparation paths" {
+    for fused in [false,true] {
+        let g = attention_graph()
+        let x = g.input("tokens", 129, 256)?
+        let mode = Attention { precision: .Bf16, fused_qkv: fused }
+        let out = self_attention(mut g,.Plain(x),"b",2,.None,mode,0)?
+        assert out.rows == 129 && out.cols == 256
+        assert count(g,"mpp_attention_bf16_128") == 1 && count(g,"mpp_qk_norm_rope_bf16") == 1
+        assert count(g,"mpp_int8_qkv_inside") == 0 && count(g,"attention_inputs") == 0
+        assert count(g,"mpp_attention_unmasked_128") == 0
+    }
+}
+
+test "CUDA ranks attend to every row with just their own heads and exchange BF16 directly" {
+    for precision in [h3lead.AttentionPrecision.Bf16,h3lead.AttentionPrecision.Int8Fp8] {
+        let expected = if precision == .Bf16 { "mpp_attention_bf16_128" } else { "mpp_attention_int8_fp8_128" }
+        for rows in [63u64,64,65,127,128,129] {
+            let g = attention_graph()
+            let x = g.input("tokens",rows-30,256)?
+            let angles = g.input("angles",rows,48)?
+            let span = h3wire.ShardSpan { tokens: [30,rows.to_u32()], heads: [1,2] }
+            let mode = Attention { precision, rank: .Some(span), quantised_rank_adapter: true }
+            let out = attend_block(mut g,.Plain(x),"b",2,.Some(angles),mode,0)?
+            let plan = g.schedule([out])?
+            assert out.rows == rows-30 && out.cols == 256 && plan.release[g.ops.len()] == [out.index()]
+            assert count(g,expected) == 1 && count(g,"mpp_qk_norm_rope_bf16") == 1
+            assert count(g,"to_bf16") == 3 && count(g,"from_bf16") == 1
+            let attended = std.u64.MAX
+            for op in g.ops {
+                if op is .Kernel { name,args,params, .. } {
+                    if name == expected {
+                        assert params == [rows.to_u32(),1,1] && args[0].bytes == rows*384*2
+                        attended = args[1].index()
+                    }
+                }
+            }
+            let .Scatter { sent,received } = g.ops[g.ops.len()-3] else { assert false; return }
+            assert sent.index() == attended && sent.bytes == rows*128*2 && received.bytes == (rows-30)*256*2
+            mode.windows = 2
+            assert (try attend_block(mut g,.Plain(x),"b",2,.Some(angles),mode,0)).is_err()
+        }
+    }
+}
+
+test "rank admission checks all projections and the largest active Sol layout" {
+    let g = named_attention("blocks.0")
+    tensor(mut g, "blocks.1.attn.qkv_proj.weight", "F32", [768, 256])
+    assert (try check_rank_weights(g,1,128)).is_ok()
+    assert (try check_rank_weights(g,1,64)).is_err()
+    assert (try check_rank_weights(g,2,128)).is_err()
+    let s = h3wire.SparseSettings { method: h3wire.SOL, tau: 1.3, vsa_sparsity: 0.0, start_fraction: 0.5, min_tokens: 0 }
+    let limit = 4096 * 64u64
+    assert (try check_rank_attention(s,2,limit)).is_ok()
+    assert (try check_rank_attention(s,2,limit+1)).is_err()
+    assert (try check_rank_attention(s,1,limit+1)).is_ok()
+    s.min_tokens = (limit+2).to_u32()
+    assert (try check_rank_attention(s,2,limit+1)).is_ok()
+    s.method = h3wire.VSA
+    assert (try check_rank_attention(s,2,limit)).is_err()
+}
+
+test "Sol ranks route every tile for their own heads and scatter only their own rows" {
+    for precision in [h3lead.AttentionPrecision.Fp16, .Fp32, .Int8Fp16, .Bf16, .Int8Fp8] {
+        let g = attention_graph()
+        let x = g.input("tokens",65,256)?
+        let angles = g.input("angles",129,48)?
+        let span = h3wire.ShardSpan { tokens: [64,129], heads: [1,2] }
+        let native = precision == .Bf16 || precision == .Int8Fp8
+        let pass = h3attn.sol(mut g,129,1,1.3,(0,1),(1,2))?
+        let mode = Attention { precision, rank: .Some(span), sparse: .Some(move pass), quantised_rank_adapter: native }
+        let out = attend_block(mut g,.Plain(x),"b",2,.Some(angles),mode,0)?
+        let plan = g.schedule([out])?
+        assert out.rows == 65 && out.cols == 256 && plan.release[g.ops.len()] == [out.index()]
+        let kernel = match precision {
+            .Fp16 => "mpp_sparse_attention_128"
+            .Fp32 => "attention_sparse_128"
+            .Int8Fp16 => "mpp_sparse_attention_int8_128"
+            .Bf16 => "mpp_sol_bf16_128"
+            .Int8Fp8 => "mpp_sol_int8_fp8_128"
+        }
+        assert count(g,kernel) == 1 && count(g,"from_bf16") == 1
+        let attended = std.u64.MAX
+        let exchanged = false
+        for op in g.ops {
+            if op is .Kernel { name,args,params, .. } {
+                if name == kernel {
+                    if native {
+                        assert params == [129,1,1,3,1.3f32.to_bits(),0,1,1,2]
+                        attended = args[1].index()
+                    } else {
+                        assert params[0] == 3 && params[1] == 1 && args[3].rows == 129 && args[3].cols == 128
+                    }
+                }
+            }
+            if op is .Scatter { sent,received } {
+                assert sent.bytes == 129*128*2 && received.bytes == 65*256*2
+                if native { assert sent.index() == attended }
+                exchanged = true
+            }
+        }
+        assert exchanged
+        mode.vsa = true
+        assert (try attend_block(mut g,.Plain(x),"b",2,.Some(angles),mode,0)).is_err()
+    }
+}
+
+test "only the main denoiser quantises CUDA attention" {
+    let options = h3cli.parse("image",["--prompt","boat","--out","boat.png","--attention-precision","int8-fp8"])?
+    let g = attention_graph()
+    let x = g.input("tokens", 130, 256)?
+    let precision = h3lead.denoiser_precision(options)?
+    let mode = Attention { precision, fused_qkv: true, windows: 2 }
+    let out = self_attention(mut g,.Plain(x),"b",2,.None,mode,0)?
+    assert out.rows == 130 && out.cols == 256
+    assert count(g,"mpp_attention_int8_fp8_128") == 1 && count(g,"mpp_qk_norm_rope_bf16") == 1
+    assert count(g,"mpp_attention_bf16_128") == 0 && count(g,"attention_inputs") == 0
+    let sparse = Attention { precision, vsa: true }
+    assert (try self_attention(mut g,.Plain(x),"b",2,.None,sparse,0)).is_err()
+
+    let r = named_attention("token_refiner.blocks.0")
+    tensor(mut r,"condition_proj.weight","F32",[256,256])
+    for name in ["blocks.0.norm1","blocks.0.norm2","final_norm"] {
+        tensor(mut r,"token_refiner.${name}.weight","F32",[256])
+    }
+    tensor(mut r,"token_refiner.blocks.0.mlp.fc1.weight","F32",[512,256])
+    tensor(mut r,"token_refiner.blocks.0.mlp.fc2.weight","F32",[256,256])
+    let m = h3lead.Model { heads: 2, head_dim: 128, width: 256, layers: 1, refiners: 1, rank: 1,
+        grid: 1, video_cols: 24, audio_cols: 0, text_cols: 256, table: [], freq: [], sigmas: [] }
+    let text = r.input("text",5,256)?
+    let y = refine(mut r,m,text,Attention { precision, fused_qkv: true })?
+    assert y.rows == 5 && y.cols == 256
+    assert count(r,"mpp_attention_bf16_128") == 1 && count(r,"mpp_attention_int8_fp8_128") == 0
+}
+
+test "CUDA BF16 and INT8 sparse denoising bypass the portable attention kernels" {
+    for vsa in [false,true] {
+        let g = attention_graph()
+        let x = g.input("tokens",130,256)?
+        let pass = if vsa {
+            tensor(mut g,"b.attn.to_gate_compress.weight","F32",[256,256])
+            h3attn.vsa_windows(mut g,2,[0,1],[1,64],1,1,2)?
+        } else { h3attn.sol_windows(mut g,65,2,1.3,(0,1),(1,2),2)? }
+        let mode = Attention { precision: .Bf16, windows: 2, sparse: .Some(move pass), vsa }
+        let out = self_attention(mut g,.Plain(x),"b",2,.None,mode,0)?
+        assert out.rows == 130 && out.cols == 256
+        let kind = if vsa { "mpp_vsa_bf16_128" } else { "mpp_sol_bf16_128" }
+        assert count(g,kind) == 1 && count(g,"mpp_qk_norm_rope_bf16") == 1
+        assert count(g,"sparse_pool") == 0 && count(g,"attention_inputs") == 0
+        assert count(g,"mpp_attention_bf16_128") == 0 && count(g,"mpp_sparse_attention_128") == 0
+        mode.precision = .Int8Fp8
+        let quantised = self_attention(mut g,.Plain(x),"b",2,.None,mode,0)?
+        assert quantised.rows == out.rows && quantised.cols == out.cols
+        let native = if vsa { "mpp_vsa_int8_fp8_128" } else { "mpp_sol_int8_fp8_128" }
+        assert count(g,native) == 1 && count(g,"mpp_attention_int8_fp8_128") == 0
+        let norms: u64 = if vsa { 1 } else { 2 }
+        assert count(g,"mpp_qk_norm_rope_bf16") == norms
+    }
+}
+
+test "a floating-point VSA gate keeps the unrounded input of the attention layer" {
+    for vsa in [true,false] {
+        let g = named_attention("blocks.0")
+        tensor(mut g,"blocks.0.attn.to_gate_compress.weight","F32",[256,256])
+        tensor(mut g,"blocks.0.adaln_proj.linear.weight","F32",[4608,256])
+        tensor(mut g,"blocks.0.norm1.weight","F32",[256])
+        tensor(mut g,"blocks.0.norm2.weight","F32",[256])
+        tensor(mut g,"blocks.0.mlp.fc1.weight","I8",[512,256])
+        tensor(mut g,"blocks.0.mlp.fc1.weight_scale","F32",[512,1])
+        tensor(mut g,"blocks.0.mlp.fc2.weight","F32",[256,256])
+        let m = h3lead.Model { heads: 2, head_dim: 128, width: 256, layers: 1, refiners: 0, rank: 1,
+            grid: 1, video_cols: 24, audio_cols: 0, text_cols: 256, table: [], freq: [], sigmas: [] }
+        let x = g.input("tokens",65,256)?
+        let time = g.input("time",1,256)?
+        let rows = Vec.filled<u32>(65,0)
+        let angles = g.input("angles",65,64)?
+        let pass = if vsa { h3attn.vsa_windows(mut g,2,[0,1],[1,64],1,1,1)? }
+            else { h3attn.sol_windows(mut g,65,2,1.3,(0,1),(1,2),1)? }
+        let mode = Attention { precision: .Bf16, sparse: .Some(move pass), vsa }
+        let output = layers(mut g,m,x,time,move rows,angles,mode,0)?
+        assert output.rows == 65 && output.cols == 256
+        let expected: u64 = if vsa { 0 } else { 2 }
+        assert count(g,"add_norm_pack") == expected
+    }
+}
+
+test "only the final output products lose complete conditioning tiles" {
+    let g = named_attention("blocks.0")
+    tensor(mut g,"blocks.0.adaln_proj.linear.weight","F32",[4608,256])
+    tensor(mut g,"blocks.0.norm1.weight","F32",[256])
+    tensor(mut g,"blocks.0.norm2.weight","F32",[256])
+    tensor(mut g,"blocks.0.mlp.fc1.weight","I8",[512,256])
+    tensor(mut g,"blocks.0.mlp.fc1.weight_scale","F32",[512,1])
+    tensor(mut g,"blocks.0.mlp.fc2.weight","I8",[256,256])
+    tensor(mut g,"blocks.0.mlp.fc2.weight_scale","F32",[256,1])
+    let m = h3lead.Model { heads: 2, head_dim: 128, width: 256, layers: 1, refiners: 0, rank: 1,
+        grid: 1, video_cols: 24, audio_cols: 0, text_cols: 256, table: [], freq: [], sigmas: [] }
+    let x = g.input("tokens",513,256)?
+    let time = g.input("time",1,256)?
+    let angles = g.input("angles",513,64)?
+    let mode = Attention { fused_qkv: true }
+    let indices = Vec.filled<u32>(513,0)
+    indices[384] = 1
+    indices[512] = 2
+    let output = layers(mut g,m,x,time,move indices,angles,mode,512)?
+    assert output.rows == 129 && output.cols == 256
+    let .Kernel { name, args, .. } = g.ops[g.ops.len()-1] else { assert false; return }
+    assert name == "modulation"
+    let matched = false
+    for op in g.ops {
+        if op is .Bind { buf, source } && buf.index() == args[2].index() && source is .Words(values) {
+            assert values.len() == 129 && values[0] == 1 && values[1] == 0 && values[128] == 2
+            matched = true
+        }
+    }
+    assert matched
+    assert count(g,"add_norm_pack") == 2
+    assert count(g,"mpp_int8_qkv_inside") == 1
+    assert count(g,"slice_rows") == 2
+    assert h3linear.discardable(127,640) == 0
+    assert h3linear.discardable(128,192) == 128
+    assert h3linear.discardable(128,191) == 0
+    assert h3linear.discardable(0,2) == 0
+    let span = h3wire.ShardSpan { tokens: [0,513], heads: [0,1] }
+    assert output_prefix(g,Attention { rank: .Some(span), fused_qkv: true },512,513,"blocks.0")? == 0
+    assert output_prefix(g,Attention {},512,513,"blocks.0")? == 0
+    assert output_prefix(g,Attention { windows: 2, fused_qkv: true },512,513,"blocks.0")? == 0
+    tensor(mut g,"blocks.0.mlp.fc2.weight","F32",[256,256])
+    assert output_prefix(g,mode,512,513,"blocks.0")? == 0
+}
+
+priv fn batch_denoiser() -> Denoiser {
+    let g = h3graph.Graph.new()
+    tensor(mut g, "blocks.0.attn.qkv_proj.weight", "I8", [21504,5376])
+    tensor(mut g, "blocks.0.attn.out_proj.weight", "I8", [5376,7168])
+    tensor(mut g, "blocks.0.mlp.fc1.weight", "I8", [28672,5376])
+    tensor(mut g, "blocks.0.mlp.fc2.weight", "I8", [5376,14336])
+    let model = h3lead.Model { heads: 56, head_dim: 128, width: 5376, layers: 1, refiners: 0, rank: 1,
+        grid: 1, video_cols: 96, audio_cols: 32, text_cols: 5120, table: [], freq: [], sigmas: [] }
+    Denoiser { base: move g, model, grid: h3sampler.Schedule { video: [1.0,0.5,0.0], audio: [] },
+        text: [], tokens: 47, gated: false }
+}
+
+test "dense steps and Sol warm-up respect the same projection limits as sparse steps" {
+    let dit = batch_denoiser()
+    let layout = h3layout.GenerationShape.new(1344,768,124)?.layout(dit.tokens)
+    assert layout.len() == 37757
+    for method in ["dense","sol"] {
+        let o = h3cli.Options { command: "generate", out: "", attention: method.clone(), sparse_start: 0.5 }
+        for i in 0..2 {
+            let cfg = h3lead.setting(o,dit.grid,i,layout.len(),false)?
+            assert cfg.sparse.is_some() == (method == "sol" && i == 1)
+            assert dit.window_count(layout,cfg,4,std.u64.MAX)? == 1
+        }
+    }
+}
+
+test "dense seeds share only packed projections within the available memory" {
+    let dit = batch_denoiser()
+    let layout = h3layout.GenerationShape.image(2048,2048)?.layout(dit.tokens)
+    let cfg = h3lead.Step { sigma: 1.0, next: 0.0 }
+    let bytes = layout.len() * (32*5376 + 30*7168 + 8*28672)
+    assert dit.window_count(layout,cfg,4,0)? == 1
+    assert dit.window_count(layout,cfg,4,bytes*2-1)? == 1
+    assert dit.window_count(layout,cfg,4,bytes*2)? == 2
+    assert dit.window_count(layout,cfg,4,bytes*4)? == 4
+    tensor(mut dit.base,"blocks.0.attn.to_gate_compress.weight","F32",[56,5376])
+    let vsa = h3lead.Step { sparse: .Some(.Vsa { sparsity: 0.9 }), ..cfg }
+    assert dit.window_count(layout,vsa,4,std.u64.MAX)? == 1
+    assert dit.window_count(layout,cfg,4,std.u64.MAX)? == 4
+    tensor(mut dit.base,"lora.blocks.0.attn.out_proj.down","F32",[131072,7168])
+    assert dit.window_count(layout,cfg,4,std.u64.MAX)? == 3
+    tensor(mut dit.base,"blocks.0.mlp.fc2.weight","F32",[5376,14336])
+    assert dit.window_count(layout,cfg,4,std.u64.MAX)? == 1
+}

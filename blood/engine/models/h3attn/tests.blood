@@ -1,0 +1,524 @@
+namespace h3attn
+
+priv fn kernel(g: h3graph.Graph, expected: str, words: [u32], size: u64, grouped: bool) -> Vec<h3graph.Buffer> {
+    for op in g.ops {
+        if op is .Kernel { name, args, params, count, groups } {
+            if name == expected {
+                assert count == size && groups == grouped
+                assert params.len() == words.len()
+                for j in 0..words.len() { assert params[j] == words[j] }
+                let result = Vec.with_capacity<h3graph.Buffer>(args.len())
+                for b in args { result.push(b) }
+                return move result
+            }
+        }
+    }
+    assert false
+    []
+}
+
+test "rectangular grouped queries pad and restore heads" {
+    let g = h3graph.Graph.new()
+    let q = g.empty(65, 640)?
+    let k = g.empty(31, 160)?
+    let v = g.empty(31, 160)?
+    let out = attention(mut g, q, k, v, 8, 2, false, true)?
+    let pack_args = kernel(g, "pad_heads_to_half", [49920, 80, 96, 1066153868], 49920, false)
+    let args = kernel(g, "mpp_attention_96", [31, 8, 2, 96, 0, 65], 16, true)
+    assert args[0] == pack_args[1] && args[1].bytes == 31 * 160 * 96 / 80 * 2
+    let restored = kernel(g, "unpad_heads", [41600, 80, 96], 41600, false)
+    assert restored[0] == args[3] && restored[1] == out
+    assert out.rows == 65 && out.cols == 640
+}
+
+test "Qwen causal grouped attention and wide float fallback" {
+    let g = h3graph.Graph.new()
+    let q = g.empty(129, 4096)?
+    let k = g.empty(129, 1024)?
+    let out = attention(mut g, q, k, k, 32, 8, true, true)?
+    let args = kernel(g, "mpp_attention_128", [129, 32, 8, 128, 1, 129], 96, true)
+    assert args[3] == out && args[0].bytes == q.len() * 2
+    let other = attention(mut g, q, k, k, 16, 4, false, true)?
+    let wide = kernel(g, "attention_256", [129, 16, 4, 256, 0, 129], 272, true)
+    assert wide[0] == q && wide[3] == other
+}
+
+test "INT8 windows use total rows for scales" {
+    let g = h3graph.Graph.new()
+    let qkv = g.empty(130, 768)?
+    let norm = g.empty(1, 128)?
+    let out = fused(mut g, qkv, 2, norm, norm, 1e-5, .None, true, false, true, 2)?
+    let a = kernel(g, "attention_inputs", [2, 0, 1, 925353388, 128, 0, 1, 130], 130, true)
+    let b = kernel(g, "mpp_attention_int8_128", [65, 2, 2, 128, 0, 65, 130], 8, true)
+    assert a[3] == norm && b[3] == out && b[6].bytes == 2080
+    for i in 0..3 { assert a[4 + i] == b[i] && a[7 + i] == b[4 + i] }
+}
+
+test "DWD rectangular windows gather and scatter by query" {
+    let g = h3graph.Graph.new()
+    let qkv = g.empty(6, 6144)?
+    let norm = g.empty(1, 64)?
+    let angles = g.empty(6, 24)?
+    let x = inputs(mut g, qkv, 32, norm, norm, 1e-5, .Some(angles), true, true, false)?
+    let output = g.empty(6, 2048)?
+    attend_windows(mut g, x, 2, [0, 2, 1, 3], 3, [0, 2, 4, 1, 3, 5], output)?
+    let a = kernel(g, "attention_inputs", [32, 24, 1, 925353388, 64, 1, 0, 6], 6, true)
+    assert a[3] == angles && a[9] == a[6]
+    let b = kernel(g, "gather_indexed_rows", [4, 256], 1024, false)
+    let c = kernel(g, "mpp_attention_unmasked_64", [3, 32, 32, 64, 0, 2], 64, true)
+    let d = kernel(g, "scatter_indexed_rows", [4, 512], 2048, false)
+    assert b[2] == c[0] && c[3] == d[0] && d[1] == b[1] && d[2] == output
+}
+
+test "SOL 640x384x73 with 47 text tokens" {
+    let g = h3graph.Graph.new()
+    let pass = sol(mut g, 5571, 56, 1.3, (0, 5), (0, 5))?
+    let qkv = g.empty(5571, 21504)?
+    let norm = g.empty(1, 128)?
+    let x = inputs(mut g, qkv, 56, norm, norm, 1e-5, .None, true, false, true)?
+    let out = sparse(mut g, pass, x, .None)?
+    let a = kernel(g, "sparse_pool", [88, 56, 1], 2464, true)
+    let b = kernel(g, "sparse_center_keys", [88, 56], 28, true)
+    let c = kernel(g, "sol_route", [88, 56, 1067869798, 1040356334, 0, 5, 0, 5], 4928, true)
+    let d = kernel(g, "mpp_sparse_attention_int8_128", [88, 56, 0, 0, 1040356334, 5571], 4928, true)
+    assert a[6] == b[0] && b[2] == c[3] && c[5] == d[6] && d[6].bytes == 4928 * 88 * 2
+    assert d.len() == 14 && d[9] == b[1] && d[10] == a[3] && d[3] == out
+    assert out.rows == 5571 && out.cols == 7168
+}
+
+test "VSA gated float with non-contiguous prefix and odd head count" {
+    let g = h3graph.Graph.new()
+    let pass = vsa(mut g, 3, [0, 67, 3], [3, 1, 64], 2, 1)?
+    let qkv = g.empty(68, 1152)?
+    let norm = g.empty(1, 128)?
+    let gate = g.empty(68, 384)?
+    let x = inputs(mut g, qkv, 3, norm, norm, 1e-5, .None, false, false, false)?
+    let out = sparse(mut g, pass, x, .Some(gate))?
+    let a = kernel(g, "sparse_pool", [3, 3, 0], 6, true)
+    let b = kernel(g, "vsa_select", [3, 3, 2, 1, 1035273459, 1], 9, true)
+    let c = kernel(g, "attention_sparse_128", [3, 3, 1, 1, 1040356334], 72, true)
+    assert a[5] == b[0] && b[6] == c[8] && c[10] == gate && c[3] == out
+}
+
+test "only large, full-width, unmasked float grids share keys across queries" {
+    let g = h3graph.Graph.new()
+    let q = g.empty(65, 32 * 128)?
+    let k = g.empty(17, 4 * 128)?
+    let out = attention(mut g, q, k, k, 32, 4, false, false)?
+    let shared = kernel(g, "attention_unmasked_128", [17, 32, 4, 128, 0, 65], 96, true)
+    assert shared[3] == out
+    let masked = attention(mut g, q, q, q, 32, 32, true, false)?
+    let causal = kernel(g, "attention_128", [65, 32, 32, 128, 1, 65], 288, true)
+    assert causal[3] == masked
+
+    let windows = h3graph.Graph.new()
+    let qkv = windows.empty(130, 16 * 384)?
+    let norm = windows.empty(1, 128)?
+    let split = fused(mut windows, qkv, 16, norm, norm, 1e-5, .None, false, false, false, 2)?
+    let grouped = kernel(windows, "attention_unmasked_128", [65, 16, 16, 128, 0, 65], 96, true)
+    assert grouped[3] == split
+}
+
+test "float key sharing leaves small grids, padded heads and half precision alone" {
+    for (rows, heads, dim, half, name, blocks) in [
+        (63u64, 64u64, 128u64, false, "attention_128", 8u64),
+        (64, 31, 128, false, "attention_128", 8),
+        (64, 32, 127, false, "attention_128", 8),
+        (64, 32, 128, true, "mpp_attention_unmasked_128", 1),
+        (64, 32, 128, false, "attention_unmasked_128", 2)
+    ] {
+        let g = h3graph.Graph.new()
+        let q = g.empty(rows, heads * dim)?
+        let k = g.empty(17, dim)?
+        let out = attention(mut g, q, k, k, heads, 1, false, half)?
+        let args = kernel(g, name, [17, heads.to_u32(), 1, dim.to_u32(), 0, rows.to_u32()], blocks * heads, true)
+        assert args[3] == out
+    }
+}
+
+test "dense windows stay separate in float and unmasked half" {
+    let g = h3graph.Graph.new()
+    let qkv = g.empty(27, 384)?
+    let norm = g.empty(1, 128)?
+    let full = fused(mut g, qkv, 1, norm, norm, 1e-5, .None, false, false, false, 3)?
+    let fast = fused(mut g, qkv, 1, norm, norm, 1e-5, .None, true, false, false, 3)?
+    let a = kernel(g, "attention_128", [9, 1, 1, 128, 0, 9], 6, true)
+    let b = kernel(g, "mpp_attention_unmasked_128", [9, 1, 1, 128, 0, 9], 3, true)
+    assert a[3] == full && b[3] == fast
+    assert full.rows == 27 && fast.cols == 128
+}
+
+test "SOL reuses tile tables across blocks with a short last tile" {
+    let g = h3graph.Graph.new()
+    let pass = sol(mut g, 65, 2, 1.3, (0, 0), (0, 0))?
+    let qkv = g.empty(65, 768)?
+    let norm = g.empty(1, 128)?
+    let x = inputs(mut g, qkv, 2, norm, norm, 1e-5, .None, true, false, false)?
+    let first = sparse(mut g, pass, x, .None)?
+    let second = sparse(mut g, pass, x, .None)?
+    let a = kernel(g, "mpp_sparse_attention_128", [2, 2, 0, 0, 1040356334], 4, true)
+    assert a.len() == 11 && a[3] == first && first != second
+    assert g.last[a[5].index()] == g.ops.len() - 1
+    let .Bind { source: .Words(lengths), .. } = g.ops[1] else { assert false; return }
+    assert lengths == [64, 1]
+}
+
+priv fn table_values(g: h3graph.Graph, table: h3graph.Buffer) -> Vec<u32> {
+    for op in g.ops {
+        if op is .Bind { buf, source: .Words(values) } && buf == table { return values.clone() }
+    }
+    assert false
+    []
+}
+
+test "SOL windows share routes but keep separate counters and joint INT8 scales" {
+    let g = h3graph.Graph.new()
+    let pass = sol_windows(mut g, 65, 2, 1.3, (0, 1), (0, 0), 3)?
+    let qkv = g.empty(195, 768)?
+    let norm = g.empty(1, 128)?
+    let x = inputs(mut g, qkv, 2, norm, norm, 1e-5, .None, true, false, true)?
+    let out = sparse(mut g, pass, x, .None)?
+    let first = kernel(g, "mpp_sparse_attention_int8_128", [2, 2, 0, 0, 1040356334, 195], 4, true)
+    let counters = Vec.new<h3graph.Buffer>()
+    let n: u32 = 0
+    for op in g.ops {
+        if op is .Kernel { name, args, params, .. } {
+            if name == "sparse_pool" {
+                assert table_values(g, args[3]) == [65 * n, 65 * n + 64]
+            } else if name == "sol_route" {
+                for counter in counters { assert args[8] != counter }
+                counters.push(args[8])
+            } else if name == "mpp_sparse_attention_int8_128" {
+                assert table_values(g, args[4]) == [65 * n, 65 * n + 64]
+                assert table_values(g, args[5]) == [64, 1]
+                assert args[3] == out && args[6] == first[6] && args[13] == first[13]
+                assert params[5] == 195
+                n += 1
+            }
+        }
+    }
+    assert n == 3 && counters.len() == 3 && out.rows == 195
+    let _ = g.schedule([out])?
+}
+
+test "VSA windows offset every tile and the kernel writes directly to the batch" {
+    let g = h3graph.Graph.new()
+    let pass = vsa_windows(mut g, 3, [0, 67, 3], [3, 1, 64], 2, 1, 2)?
+    let qkv = g.empty(136, 1152)?
+    let norm = g.empty(1, 128)?
+    let gate = g.empty(136, 384)?
+    let x = inputs(mut g, qkv, 3, norm, norm, 1e-5, .None, true, false, false)?
+    let out = sparse(mut g, pass, x, .Some(gate))?
+    let n: u32 = 0
+    for op in g.ops {
+        if op is .Kernel { name, args, .. } && name == "mpp_sparse_attention_128" {
+            let j = 68 * n
+            assert table_values(g, args[4]) == [j, 67 + j, 3 + j]
+            assert args[3] == out && args[10] == gate
+            n += 1
+        }
+    }
+    assert n == 2 && out.rows == 136
+    let _ = g.schedule([out])?
+}
+
+test "unsigned FP32 extents stay valid but half attention requires signed offsets" {
+    let g = h3graph.Graph.new()
+    let rows: u64 = 131072
+    let cols: u64 = 128 * 128
+    let pass = sol(mut g, rows, 128, 1.3, (0,1), (0,0))?
+    let q = g.empty(rows,cols)?
+    let full = Inputs { q, k: q, v: q, heads: 128, dim: 128, half: false, quant: .None }
+    let out = sparse(mut g, pass, full, .None)?
+    assert out.len() == 2147483648
+    let h = g.bind(rows,cols,rows * cols * 2,.Empty)?
+    let half = Inputs.from_half(h,h,h,128,128)?
+    assert (try sparse(mut g, pass, half, .None)).is_err()
+}
+
+test "invalid sparse window counts fail before binding the tables" {
+    let g = h3graph.Graph.new()
+    for count in [0u64, 4294967296u64] {
+        let rejected = try {
+            let _ = sol_windows(mut g, 65, 2, 1.3, (0, 0), (0, 0), count)?
+            false
+        } catch { h3graph.Problem { .. } => true }
+        assert rejected && g.ops.is_empty()
+    }
+}
+
+test "invalid shapes fail before dispatch" {
+    let g = h3graph.Graph.new()
+    let q = g.empty(3, 128)?
+    let k = g.empty(5, 128)?
+    let causal = try {
+        let _ = attention(mut g, q, k, k, 1, 1, true, true)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    let overlap = try {
+        let _ = vsa(mut g, 1, [0, 1], [2, 3], 1, 1)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    let bad_windows = try {
+        let _ = fused(mut g, q, 1, k, k, 1e-5, .None, false, false, false, 0)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert causal && overlap && bad_windows && g.ops.len() == 2
+}
+
+test "prepared half inputs attend without another preparation" {
+    let g = h3graph.Graph.new()
+    let q = g.bind(130, 256, 130 * 256 * 2, .Empty)?
+    let k = g.bind(130, 256, 130 * 256 * 2, .Empty)?
+    let v = g.bind(130, 256, 130 * 256 * 2, .Empty)?
+    let x = Inputs.from_half(q, k, v, 2, 128)?
+    assert x.quantised().is_none()
+    let out = attend_inputs(mut g, x, 2)?
+    let a = kernel(g, "mpp_attention_unmasked_128", [65, 2, 2, 128, 0, 65], 8, true)
+    assert a[0] == q && a[1] == k && a[2] == v && a[3] == out
+    let floats = g.empty(130, 256)?
+    let wrong = try {
+        let _ = Inputs.from_half(floats, k, v, 2, 128)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert wrong
+}
+
+test "dense BF16 preserves fused strides and separates seed windows" {
+    let g = h3graph.Graph.new()
+    let x = g.empty(258,768)?
+    let q = g.empty(1,128)?
+    let k = g.empty(1,128)?
+    let rope = g.empty(258,48)?
+    let eps: f32 = 0.00001
+    let out = dense_bf16(mut g,x,2,q,k,eps,.Some(rope),2)?
+    assert out.rows == 258 && out.cols == 256 && out.bytes == 4*out.len()
+    let packed = kernel(g,"to_bf16",[258*768,0],258*768,false)
+    let norm = kernel(g,"mpp_qk_norm_rope_bf16",[258,2,48,eps.to_bits()],129,true)
+    assert packed[0] == x && packed[1] == norm[0] && norm[0].bytes == 2*x.len()
+    assert norm.len() == 4 && norm[1].bytes == 256 && norm[2].bytes == 256 && norm[3] == rope
+    let args = kernel(g,"mpp_attention_bf16_128",[258,2,2],8,true)
+    assert args[0] == norm[0] && args[1].bytes == 2*out.len()
+    let unpacked = kernel(g,"from_bf16",[258*256,0],258*256,false)
+    assert unpacked[0] == args[1] && unpacked[1] == out
+}
+
+test "the BF16 refiner omits rotary embeddings and rejects incompatible inputs before binding" {
+    let g = h3graph.Graph.new()
+    let x = g.empty(5,384)?
+    let w = g.empty(1,128)?
+    let bad = g.empty(5,65)?
+    let eps: f32 = 0.00001
+    let start = g.ops.len()
+    for windows in [0u64,2,65536] {
+        assert (try dense_bf16(mut g,x,1,w,w,eps,.None,windows)).is_err()
+    }
+    assert (try dense_bf16(mut g,x,1,w,w,eps,.Some(bad),1)).is_err()
+    let oversized = x
+    oversized.rows = std.u64.MAX
+    assert (try dense_bf16(mut g,oversized,1,w,w,eps,.None,1)).is_err()
+    let zero = bad
+    zero.cols = 0
+    zero.bytes = 0
+    assert (try dense_bf16(mut g,x,1,w,w,eps,.Some(zero),1)).is_err()
+    assert (try dense_bf16(mut g,x,1,w,w,eps,.Some(w),1)).is_err()
+    assert (try dense_bf16(mut g,x,1,bad,w,eps,.None,1)).is_err()
+    assert (try dense_bf16(mut g,x,2,w,w,eps,.None,1)).is_err()
+    assert (try dense_bf16(mut g,x,1,w,w,0.0,.None,1)).is_err()
+    assert g.ops.len() == start
+    let _ = dense_bf16(mut g,x,1,w,w,eps,.None,1)?
+    let norm = kernel(g,"mpp_qk_norm_rope_bf16",[5,1,0,eps.to_bits()],2,true)
+    assert norm.len() == 3
+}
+
+test "quantised CUDA attention reuses scratch across windows and pads each V head independently" {
+    for tokens in [1u64,63,64,65,129] {
+        let g = h3graph.Graph.new()
+        let rows = 3 * tokens
+        let x = g.empty(rows,768)?
+        let w = g.empty(1,128)?
+        let rope = g.empty(rows,24)?
+        let eps: f32 = 0.00001
+        let out = dense_cuda(mut g,x,2,w,w,eps,.Some(rope),3,true)?
+        let blocks: u64 = if tokens <= 64 { 1 } else if tokens == 65 { 2 } else { 3 }
+        let norm = kernel(g,"mpp_qk_norm_rope_bf16",[rows.to_u32(),2,24,eps.to_bits()],(2*rows+3)/4,true)
+        let args = kernel(g,"mpp_attention_int8_fp8_128",[rows.to_u32(),2,3],6*blocks,true)
+        assert args.len() == 3 && args[0] == norm[0] && args[1].bytes == rows*256*2
+        assert args[2].bytes == 512*tokens+16384*blocks+8*(3*blocks+1)
+        assert args[2].index() != args[0].index() && args[2].index() != args[1].index()
+        let unpacked = kernel(g,"from_bf16",[(rows*256).to_u32(),0],rows*256,false)
+        assert unpacked[0] == args[1] && unpacked[1] == out
+    }
+}
+
+test "CUDA Sol binds one seed of scratch across three ragged BF16 windows" {
+    let g = h3graph.Graph.new()
+    let tau: f32 = 1.3
+    let pass = sol_windows(mut g,65,3,tau,(0,1),(1,2),3)?
+    let x = g.empty(195,1152)?
+    let norm = g.empty(1,128)?
+    let rope = g.empty(195,48)?
+    let out = sparse_bf16(mut g,pass,x,3,norm,norm,1e-5,.Some(rope),3,.None)?
+    let qkv = kernel(g,"mpp_qk_norm_rope_bf16",[195,3,48,1e-5f32.to_bits()],147,true)
+    let a = kernel(g,"mpp_sol_bf16_128",[195,3,3,2,tau.to_bits(),0,1,1,2],18,true)
+    assert a.len() == 11 && a[0] == qkv[0] && a[0].bytes == 195*1152*2 && a[1].bytes == 195*384*2
+    assert a[2].bytes == 6*128*4 && a[3].bytes == a[2].bytes && a[4].bytes == a[2].bytes
+    assert a[5].bytes == 3*128*4 && a[6].bytes == a[5].bytes && a[7].bytes == 3*65*4
+    assert a[8].bytes == 6*2*2 && a[9].bytes == 6*4 && a[10].bytes == 6*130*4
+    let unpack = kernel(g,"from_bf16",[195*384,0],195*384,false)
+    assert unpack[0] == a[1] && unpack[1] == out && out.bytes == 195*384*4
+}
+
+test "CUDA VSA keeps its local tile order and optional BF16 gate for each seed" {
+    for gated in [false,true] {
+        let g = h3graph.Graph.new()
+        let pass = vsa_windows(mut g,3,[0,67,3],[3,1,64],2,1,2)?
+        let x = g.empty(136,1152)?
+        let norm = g.empty(1,128)?
+        let gate: Option<h3graph.Buffer> = if gated { .Some(g.empty(136,384)?) } else { .None }
+        let out = sparse_bf16(mut g,pass,x,3,norm,norm,1e-5,.None,2,gate)?
+        let a = kernel(g,"mpp_vsa_bf16_128",[136,3,2,3,2,1],18,true)
+        assert a[0].bytes == 136*1152*2 && a[1].bytes == 136*384*2
+        assert a[2].bytes == 12 && a[3].bytes == 12
+        let starts = false
+        for op in g.ops {
+            if op is .Bind { buf, source: .Words(words) } {
+                if buf == a[2] { starts = words[0] == 0 && words[1] == 67 && words[2] == 3 }
+            }
+        }
+        assert starts
+        assert a[4].bytes == 9*128*4 && a[5].bytes == a[4].bytes && a[6].bytes == a[4].bytes
+        assert a[7].bytes == 9*3*2 && a[8].bytes == 9*4 && a[9].bytes == 9*130*4
+        if gated { assert a.len() == 11 && a[10].bytes == a[1].bytes }
+        else { assert a.len() == 10 }
+        assert out.rows == 136 && out.cols == 384 && out.bytes == 4*out.len()
+    }
+}
+
+test "CUDA sparse BF16 validates the plan and the gate before normalising QKV" {
+    let g = h3graph.Graph.new()
+    let x = g.empty(130,768)?
+    let w = g.empty(1,128)?
+    let gate = g.empty(130,256)?
+    let bad = g.empty(65,256)?
+    let sol_plan = sol_windows(mut g,65,2,1.3,(0,0),(1,2),2)?
+    let vsa_plan = vsa_windows(mut g,2,[0,1],[1,64],1,1,2)?
+    let none_kept = vsa_windows(mut g,2,[0,1],[1,64],1,0,2)?
+    let before = g.ops.len()
+    assert (try sparse_bf16(mut g,sol_plan,x,2,w,w,1e-5,.None,2,.Some(gate))).is_err()
+    assert (try sparse_bf16(mut g,sol_plan,x,1,w,w,1e-5,.None,2,.None)).is_err()
+    assert (try sparse_bf16(mut g,vsa_plan,x,2,w,w,1e-5,.None,1,.None)).is_err()
+    assert (try sparse_bf16(mut g,vsa_plan,x,2,w,w,1e-5,.None,2,.Some(bad))).is_err()
+    assert (try sparse_bf16(mut g,none_kept,x,2,w,w,1e-5,.None,2,.None)).is_err()
+    assert g.ops.len() == before
+}
+
+test "CUDA INT8 Sol normalises once and reuses one window of quantised scratch" {
+    let g = h3graph.Graph.new()
+    let pass = sol_windows(mut g,65,3,1.3,(0,1),(1,2),3)?
+    let x = g.empty(195,1152)?
+    let norm = g.empty(1,128)?
+    let out = sparse_cuda(mut g,pass,x,3,norm,norm,1e-5,.None,3,.None,true)?
+    let qkv = kernel(g,"mpp_qk_norm_rope_bf16",[195,3,0,1e-5f32.to_bits()],147,true)
+    let args = kernel(g,"mpp_sol_int8_fp8_128",[195,3,3,2,1.3f32.to_bits(),0,1,1,2],18,true)
+    assert args.len() == 12 && args[0] == qkv[0] && out.bytes == 195*384*4
+    assert args[11].bytes == (130+128)*384 + 4*3*7
+}
+
+test "CUDA INT8 VSA prepares raw rows in plan order with scales for every tile" {
+    let g = h3graph.Graph.new()
+    let pass = vsa_windows(mut g,3,[0,67,3],[3,1,64],2,1,2)?
+    let x = g.empty(136,1152)?
+    let norm = g.empty(1,128)?
+    let rope = g.empty(136,48)?
+    let gate = g.empty(136,384)?
+    let bad = g.empty(68,48)?
+    let before = g.ops.len()
+    assert (try sparse_cuda(mut g,pass,x,3,norm,norm,1e-5,.Some(bad),2,.None,true)).is_err()
+    assert (try sparse_cuda(mut g,pass,x,3,norm,norm,0.0,.None,2,.None,true)).is_err()
+    assert g.ops.len() == before
+    let out = sparse_cuda(mut g,pass,x,3,norm,norm,1e-5,.Some(rope),2,.Some(gate),true)?
+    let args = kernel(g,"mpp_vsa_int8_fp8_128",[136,3,2,3,2,1,48,1e-5f32.to_bits()],18,true)
+    assert args.len() == 15 && args[0].bytes == 136*1152*2 && out.bytes == 136*384*4
+    assert args[10].bytes == (136+192)*384 + 4*3*10
+    assert args[11].bytes == 256 && args[12].bytes == 256 && args[13] == rope && args[14].bytes == 136*384*2
+    let plan = g.schedule([out])?
+    let released: u64 = 0
+    for i in 0..g.ops.len() {
+        if g.ops[i] is .Kernel { name, .. } {
+            assert name != "mpp_qk_norm_rope_bf16"
+            if name == "mpp_vsa_int8_fp8_128" {
+                for id in plan.release[i] {
+                    if id == args[10].index() || id == rope.index() { released += 1 }
+                    assert id != args[1].index()
+                }
+            }
+        }
+    }
+    assert released == 2 && plan.scratch[args[10].index()]
+}
+
+test "picture prefix retains partial query lanes and complete grouped keys and values" {
+    let lengths: Vec<u64> = [63, 64, 65, 127, 128, 129]
+    for rows in lengths {
+        let tail = rows % 64
+        let stride = tail * 512 + rows * 512
+        for resume in [false, true] {
+            let g = h3graph.Graph.new()
+            let store = g.raw(2 * stride)?
+            let prefix = Prefix { store, rows, resume }
+            let n = if resume { 2 } else { rows + 2 }
+            let q = g.empty(n, 256)?
+            let k = g.empty(n, 128)?
+            let v = g.empty(n, 128)?
+            let result = prefix_attention(mut g, q, k, v, prefix, 1)?
+            assert result.rows == n && result.cols == 256
+            let queries = if resume { tail + 2 } else { n }
+            let args = kernel(g, "mpp_attention_128", [(rows + 2).to_u32(), 2, 1, 128, 1, queries.to_u32()], ((queries + 63) / 64) * 2, true)
+            assert args[0].bytes == queries * 512 && args[1].bytes == (rows + 2) * 256 && args[2].bytes == args[1].bytes
+            let cursor = stride
+            let copies: u64 = 0
+            for op in g.ops {
+                if op is .Kernel { name, args: buffers, params, count, .. } {
+                    if name != "copy_bytes" { continue }
+                    copies += 1
+                    if resume && buffers[0] != store {
+                        assert params[1] == 0 && params[2].to_u64() + count == buffers[1].bytes
+                        continue
+                    }
+                    let query = tail != 0 && cursor == stride
+                    assert count == (if query { tail * 512 } else { rows * 256 })
+                    if resume {
+                        assert params[1].to_u64() == cursor && params[2] == 0
+                    } else {
+                        assert buffers[1] == store && params[2].to_u64() == cursor
+                        assert params[1].to_u64() == (if query { (rows - tail) * 512 } else { 0 })
+                    }
+                    cursor += count
+                }
+            }
+            assert cursor == 2 * stride
+            assert copies == (if tail == 0 { 2 } else { 3 }) * (if resume { 2 } else { 1 })
+            if resume && tail != 0 {
+                let sliced = kernel(g, "slice_rows", [512, 256, 256, tail.to_u32(), 0], 512, false)
+                assert sliced[0] == args[3] && sliced[1] == result
+            } else { assert result == args[3] }
+        }
+    }
+}
+
+test "resuming checks the combined extent before any packing" {
+    for rows in [2u64,64] {
+        let g = h3graph.Graph.new()
+        let n: u64 = 2147483647 / 8192
+        let store = g.raw(prefix_layer_bytes(rows,8192,8192) ?? 0)?
+        let x = g.empty(n,8192)?
+        let before = g.ops.len()
+        let prefix = Prefix { store, rows, resume: true }
+        assert (try prefix_attention(mut g,x,x,x,prefix,0)).is_err()
+        assert g.ops.len() == before
+        let y = g.empty(n-rows,8192)?
+        let within = prefix_attention(mut g,y,y,y,prefix,0)?
+        assert within.rows == n-rows
+    }
+}

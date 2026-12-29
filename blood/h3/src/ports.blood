@@ -1,0 +1,210 @@
+namespace h3
+
+// The collective borrows the mesh through a layer. Keep mutable native handles
+// behind one lock per rank and never hold it across a socket barrier.
+linear struct RankPorts {
+    device: h3rdma.Device
+    links: Vec<Option<h3rdma.Link>>
+    regions: Vec<h3rdma.Region>
+    areas: Vec<h3shard.Region> = []
+    remote: Vec<Vec<h3wire.RemoteRegion>> = []
+}
+
+priv fn drop_port(move link: Option<h3rdma.Link>) needs { h3rdma.Native } {
+    if move link is .Some(l) { h3rdma.unlink(move l) }
+}
+
+fn release_ports(move ports: Option<std.sync.Shared<std.sync.Mutex<RankPorts>>>) needs { h3rdma.Native } {
+    if move ports is .Some(shared) {
+        std.sync.Shared.release_mutex_with(move shared,{ move p =>
+            let RankPorts { device, links, regions, .. } = move p
+            links.drain_with({ move l => drop_port(move l) })
+            regions.drain_with({ move r => h3rdma.unregister(move r) })
+            h3rdma.close(move device)
+        })
+    }
+}
+
+priv fn offer_port(device: h3rdma.Device, peer: u32, mut out: Vec<h3wire.PeerLink>)
+    -> Option<h3rdma.Link> needs { h3rdma.Native } {
+    let link = h3rdma.link(device) ?? return .None
+    let addresses = h3rdma.addresses(link) ?? {
+        h3rdma.unlink(move link)
+        return .None
+    }
+    out.push(h3wire.PeerLink { peer, addresses: move addresses })
+    .Some(move link)
+}
+
+fn offer_links(mut mesh: Mesh, enabled: bool, process: u64, processes: [u64]) -> Vec<h3wire.PeerLink> needs { h3rdma.Native } {
+    if !enabled || mesh.shard.is_whole() { return [] }
+    let ranks = mesh.shard.spans.len()
+    let eligible = Vec.filled<bool>(ranks,false)
+    let any_peer = false
+    for i in 0..ranks {
+        if i == mesh.shard.rank.to_u64() { continue }
+        if process != 0 && processes.len() == ranks && processes[i] == process { continue }
+        eligible[i] = true
+        any_peer = true
+    }
+    if !any_peer { return [] }
+    let device = h3rdma.open([],h3rdma.DEFAULT_GLOBAL_ID) ?? return []
+    let links = Vec.new_linear<Option<h3rdma.Link>>()
+    let offers = Vec.new<h3wire.PeerLink>()
+    for i in 0..ranks {
+        let port = if eligible[i] { offer_port(device,i.to_u32(),mut offers) } else { Option<h3rdma.Link>.None }
+        links.push_linear(move port)
+    }
+    let ports = RankPorts { device: move device, links: move links, regions: Vec.new_linear<h3rdma.Region>() }
+    let shared = std.sync.Shared.new_mutex<RankPorts>(move ports)
+    release_ports(std.mem.replace(mut mesh.ports,.Some(move shared)))
+    offers
+}
+
+priv fn RankPorts.pair(mut p: RankPorts, peers: [h3wire.PeerLink], mut offer: h3wire.SessionReady)
+    -> Vec<bool> needs { h3rdma.Native } fails { h3net.Remote } {
+    let linked = Vec.filled<bool>(p.links.len_linear(),false)
+    let any_peer = false
+    for i in 0..p.links.len_linear() {
+        let .Some(l) = p.links[i].take() else { continue }
+        errdefer h3rdma.unlink(move l)
+        for peer in peers {
+            if peer.peer.to_u64() != i { continue }
+            h3rdma.connect(mut l,peer.addresses) ?? fail invalid_work("cannot connect to rank $i over RDMA")
+            linked[i] = true
+            any_peer = true
+            break
+        }
+        if linked[i] {
+            drop_port(std.mem.replace(mut p.links[i],.Some(move l)))
+        } else { h3rdma.unlink(move l) }
+    }
+    if !any_peer { return [] }
+    for i in 0..offer.regions.len() {
+        let entry = offer.regions[i]
+        let area = h3shard.Region.from_code(entry.kind,entry.peer) ?? fail invalid_work("invalid local region")
+        let r = h3rdma.register(p.device,entry.bytes) ?? fail invalid_work("cannot register a rank buffer")
+        offer.regions[i].address = h3rdma.address(r)
+        offer.regions[i].keys = h3rdma.remote_keys(r)
+        p.areas.push(area)
+        p.regions.push_linear(move r)
+    }
+    linked
+}
+
+fn connect_mesh(mut mesh: Mesh, peers: [h3wire.PeerLink]) -> h3wire.SessionReady needs { h3rdma.Native } fails { h3net.Remote } {
+    let offer = mesh_offer(mesh)?
+    if mesh.ports is .Some(shared) {
+        let outcome: Result<Vec<bool>,h3net.Remote> = std.sync.Shared.with_mutex(shared,{ mut p =>
+            try p.pair(peers,mut offer)
+        })
+        mesh.linked = outcome?
+    }
+    if mesh.linked.is_empty() { release_ports(mesh.ports.take()) }
+    offer
+}
+
+priv fn remote_region(entries: [h3wire.RemoteRegion], window: h3shard.Window) -> u64 fails { h3net.Remote } {
+    let (kind,peer) = window.area.code()
+    for i in 0..entries.len() {
+        let r = entries[i]
+        if r.kind == kind && r.peer == peer {
+            window.check_size(r.bytes) ?? fail invalid_work("remote rank buffer is too short")
+            return i
+        }
+    }
+    fail invalid_work("missing remote rank buffer")
+}
+
+fn RankPorts.lookup_regions(mut p: RankPorts, exchange: h3shard.Exchange, rank: u32, linked: [bool], table: [h3wire.RemoteRegion])
+    fails { h3net.Remote } {
+    let remote = Vec.filled<Vec<h3wire.RemoteRegion>>(linked.len(),[])
+    for r in table {
+        let i = r.owner.to_u64()
+        if i >= linked.len() { fail invalid_work("invalid rank buffer owner") }
+        if !linked[i] { continue }
+        if r.address == 0 || r.bytes > std.u64.MAX-r.address || r.keys.len() != h3rdma.paths(p.device) {
+            fail invalid_work("invalid registered buffer for rank $i")
+        }
+        // This rank writes two projection windows and one head window per
+        // peer. Ignore the buffers intended for other senders.
+        if !(r.kind == 5 && r.peer == rank || (r.kind == 6 || r.kind == 7) && r.peer == 0) { continue }
+        for other in remote[i] {
+            if r.kind == other.kind && r.peer == other.peer { fail invalid_work("repeated rank buffer") }
+        }
+        remote[i].push(r.clone())
+    }
+    for i in 0..linked.len() {
+        if !linked[i] { continue }
+        for phase in [h3shard.Phase.Projection,h3shard.Phase.Attention] {
+            let batch = exchange.writes(i.to_u32(),phase) ?? fail invalid_work("invalid peer transfer")
+            for write in batch { let _ = remote_region(remote[i],write.destination)? }
+        }
+    }
+    p.remote = move remote
+}
+
+priv const EXCHANGE_TIMEOUT_MS: i32 = 60000
+
+priv fn RankPorts.local(p: RankPorts, area: h3shard.Region) -> u64 fails { h3net.Remote } {
+    for i in 0..p.areas.len() { if p.areas[i] == area { return i } }
+    fail invalid_work("missing local rank buffer")
+}
+
+priv fn RankPorts.write(mut p: RankPorts, peer: u64, x: h3shard.Transfer)
+    needs { h3rdma.Native } fails { h3net.Remote } {
+    if x.destination.bytes != x.source.bytes { fail invalid_work("invalid RDMA transfer") }
+    let remote = p.remote[peer]
+    let target = remote[remote_region(remote,x.destination)?]
+    let index = p.local(x.source.area)?
+    let .Some(link) = p.links[peer].take() else { fail invalid_work("rank $peer has no link") }
+    defer drop_port(std.mem.replace(mut p.links[peer],.Some(move link)))
+    h3rdma.write_out(mut link,p.regions[index],x.source.offset,target.address+x.destination.offset,target.keys,
+        x.source.bytes,EXCHANGE_TIMEOUT_MS) ?? fail invalid_work("RDMA write to rank $peer failed")
+}
+
+priv fn RankPorts.stage(mut p: RankPorts, src: h3shard.Window, data: [u8]) needs { h3rdma.Native } fails { h3net.Remote } {
+    if data.len() != src.bytes { fail invalid_work("wrong number of bytes for a rank buffer") }
+    let index = p.local(src.area)?
+    h3rdma.put(mut p.regions[index],src.offset,data) ?? fail invalid_work("cannot stage a rank buffer")
+}
+
+fn send_registered(ports: std.sync.Shared<std.sync.Mutex<RankPorts>>, exchange: h3shard.Exchange,
+    linked: [bool], phase: h3shard.Phase, first: [u8], second: [u8]) needs { h3rdma.Native } fails { h3net.Remote } {
+    let result: Result<(),h3net.Remote> = std.sync.Shared.with_mutex(ports,{ mut p =>
+        try {
+            if p.remote.len() != linked.len() { fail invalid_work("incomplete rank table") }
+            let staged = false
+            for peer in 0..linked.len() {
+                if !linked[peer] { continue }
+                let writes = exchange.writes(peer.to_u32(),phase) ?? fail invalid_work("invalid transfer to rank $peer")
+                // Every peer reads the same projection rows. Attention sends
+                // each peer a different slice of the attended heads.
+                if phase is .Projection && !staged {
+                    p.stage(writes[0].source,first)?
+                    p.stage(writes[1].source,second)?
+                    staged = true
+                } else if phase is .Attention {
+                    let src = writes[0].source
+                    src.check_size(first.len()) ?? fail invalid_work("too few attended bytes")
+                    p.stage(src,first[src.offset..src.offset+src.bytes])?
+                }
+                for x in writes { p.write(peer,x)? }
+            }
+        }
+    })
+    result?
+}
+
+fn receive_registered(ports: std.sync.Shared<std.sync.Mutex<RankPorts>>, area: h3shard.Region)
+    -> Vec<u8> needs { h3rdma.Native } fails { h3net.Remote } {
+    let result: Result<Vec<u8>,h3net.Remote> = std.sync.Shared.with_mutex(ports,{ mut p =>
+        try {
+            let i = p.local(area)?
+            let data = Vec.zeroed_u8(h3rdma.bytes(p.regions[i]))
+            h3rdma.get(p.regions[i],0,mut data) ?? fail invalid_work("cannot copy a rank buffer")
+            move data
+        }
+    })
+    result?
+}

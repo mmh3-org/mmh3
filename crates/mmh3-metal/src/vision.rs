@@ -78,7 +78,7 @@ impl MetalVisionEncoder {
         }
         let position_table = weights.host("pos_embed.weight")?;
         Ok(Self {
-            file: SafeTensors::open(file.path()).map_err(|error| Error::new(error.to_string()))?,
+            file: file.clone(),
             weights,
             half: HashMap::new(),
             position_table,

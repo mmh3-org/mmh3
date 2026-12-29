@@ -1,0 +1,130 @@
+namespace h3layout
+
+@derive(Copy, std.Eq)
+pub enum Modality { Video, Text, Audio }
+
+pub const MODALITY_COUNT: u64 = 3
+pub const VIDEO_CONDITION_TIMESTEP: f32 = 0.999
+pub const AUDIO_CONDITION_TIMESTEP: f32 = 1.0
+
+pub fn SegmentKind.modality(kind: SegmentKind) -> Modality {
+    match kind {
+        .Text => .Text,
+        .KeyframeAudio(_) | .ReferenceAudio(_) | .Audio => .Audio,
+        .KeyframeVideo(_) | .ReferenceVideo(_) | .Video => .Video,
+    }
+}
+
+pub struct StepTimesteps {
+    values: Vec<f32>
+    video: u64
+    audio: u64
+    conditions: Option<(u64, u64)>
+}
+
+priv fn locate(values: [f32], value: f32) -> u64 {
+    let i: u64 = 0
+    while i < values.len() && values[i] != value { i = i + 1 }
+    assert i < values.len()
+    i
+}
+
+priv fn add_time(mut values: Vec<f32>, value: f32) {
+    let i = values.len()
+    while i > 0 && values[i - 1] > value { i = i - 1 }
+    if i > 0 && values[i - 1] == value { return }
+    values.push(value)
+    let j = values.len() - 1
+    while j > i {
+        values[j] = values[j - 1]
+        j = j - 1
+    }
+    values[i] = value
+}
+
+priv fn StepTimesteps.build(sigma_video: f32, shift_video: f32, shift_audio: f32, conditioned: bool) -> StepTimesteps {
+    let sigma = sigma_video.max(0.000001)
+    let video_t = 1.0 - sigma
+    let audio_t = 1.0 - h3sampler.time_shift_sigma(sigma, shift_video, shift_audio)
+    let values = Vec.with_capacity<f32>(4)
+    add_time(mut values, video_t)
+    add_time(mut values, audio_t)
+    let conditions: Option<(u64, u64)> = .None
+    if conditioned {
+        let v = video_t.max(VIDEO_CONDITION_TIMESTEP)
+        let a = audio_t.max(AUDIO_CONDITION_TIMESTEP)
+        add_time(mut values, v)
+        add_time(mut values, a)
+        conditions = .Some((locate(values, v), locate(values, a)))
+    }
+    let video = locate(values, video_t)
+    let audio = locate(values, audio_t)
+    StepTimesteps { values, video, audio, conditions }
+}
+
+pub fn StepTimesteps.new(sigma_video: f32, shift_video: f32, shift_audio: f32) -> StepTimesteps {
+    StepTimesteps.build(sigma_video, shift_video, shift_audio, false)
+}
+
+pub fn StepTimesteps.with_conditions(sigma_video: f32, shift_video: f32, shift_audio: f32) -> StepTimesteps {
+    StepTimesteps.build(sigma_video, shift_video, shift_audio, true)
+}
+
+pub fn StepTimesteps.for_layout(layout: PackedLayout, sigma_video: f32, shift_video: f32, shift_audio: f32) -> StepTimesteps {
+    StepTimesteps.build(sigma_video, shift_video, shift_audio, layout.has_conditions())
+}
+
+pub fn StepTimesteps.index_of(steps: StepTimesteps, kind: SegmentKind) -> u64 {
+    match kind {
+        .Audio => steps.audio,
+        .Text | .Video => steps.video,
+        _ => {
+            assert steps.conditions is .Some(_)
+            let (v, a) = steps.conditions ?? (0, 0)
+            if kind.modality() == .Video { v } else { a }
+        },
+    }
+}
+
+pub fn StepTimesteps.modulation_row(steps: StepTimesteps, timestep_index: u64, modality: Modality) -> u64 {
+    assert timestep_index < steps.values.len()
+    let branch: u64 = match modality { .Video => 0, .Text => 1, .Audio => 2 }
+    timestep_index * MODALITY_COUNT + branch
+}
+
+pub fn PackedLayout.timestep_ids(layout: PackedLayout, steps: StepTimesteps) -> Vec<u32> {
+    let ids = Vec.with_capacity<u32>(layout.len())
+    for segment in layout.segments {
+        let id = steps.index_of(segment.kind).to_u32()
+        for _ in 0..segment.len() { ids.push(id) }
+    }
+    ids
+}
+
+pub fn PackedLayout.modulation_rows(layout: PackedLayout, steps: StepTimesteps) -> Vec<u32> {
+    let ids = Vec.with_capacity<u32>(layout.len())
+    for segment in layout.segments {
+        let t = steps.index_of(segment.kind)
+        for i in 0..segment.len() {
+            let m = if segment.kind == .Text { layout.text_modalities[i] } else { segment.kind.modality() }
+            ids.push(steps.modulation_row(t, m).to_u32())
+        }
+    }
+    ids
+}
+
+pub fn StepTimesteps.time_embedding(steps: StepTimesteps, table: [f32], grid: u64, rank: u64) -> Vec<f32> {
+    assert grid >= 2 && table.len() == grid * rank
+    let coords = Vec.with_capacity<f32>(steps.values.len() * rank)
+    for value in steps.values {
+        let position = value.max(0.0).min(1.0) * (grid - 1).to_f32()
+        let lower = std.num.min(position.floor().to_u64(), grid - 2)
+        let fraction = position - lower.to_f32()
+        for column in 0..rank {
+            let index = lower * rank + column
+            let low = table[index]
+            coords.push(low + fraction * (table[index + rank] - low))
+        }
+    }
+    coords
+}

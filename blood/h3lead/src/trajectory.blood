@@ -1,0 +1,44 @@
+namespace h3lead
+
+pub struct Trajectory {
+    seed: u64
+    rng: h3sampler.NormalSampler
+    samples: Samples
+}
+
+pub fn Trajectory.start(seed: u64, shape: h3layout.GenerationShape) -> Trajectory {
+    let rng = h3sampler.NormalSampler.new(seed)
+    let video = rng.samples(24 * shape.latent_frames * (shape.height / 16) * (shape.width / 16))
+    let audio = rng.samples(64 * shape.audio_frames)
+    Trajectory { seed, rng, samples: Samples { video: move video, audio: move audio, features: [] } }
+}
+
+pub fn Trajectory.apply_velocity(mut tr: Trajectory, o: h3cli.Options, shape: h3layout.GenerationShape,
+    cfg: Step, grid: h3sampler.Schedule, i: u64, video: [f32], audio: [f32],
+    resize: (h3layout.GenerationShape,move Vec<f32>) -> Result<Vec<f32>,h3graph.Problem> from { resize })
+    fails { h3graph.Problem } {
+    let rule: h3sampler.Sampler = if o.sampler == "renoise" { .Renoise } else { .Euler }
+    if (!cfg.dwd && video.len() != tr.samples.video.len()) || audio.len() != tr.samples.audio.len() {
+        fail h3graph.Problem { message: "velocity does not match the sampling grid" }
+    }
+    if !cfg.dwd {
+        if i + 1 == o.draft_steps {
+            tr.samples.video = redraw(shape,cfg,tr.samples.video,video,mut tr.rng,resize)?
+        } else {
+            h3sampler.advance(rule,i,grid.video,mut tr.samples.video,video,mut tr.rng)
+        }
+    }
+    if shape.audio_frames > 0 { h3sampler.advance(rule,i,grid.audio,mut tr.samples.audio,audio,mut tr.rng) }
+}
+
+fn redraw(shape: h3layout.GenerationShape, cfg: Step, latent: [f32], velocity: [f32],
+    mut rng: h3sampler.NormalSampler, resize: (h3layout.GenerationShape,move Vec<f32>) -> Result<Vec<f32>,h3graph.Problem> from { resize }) -> Vec<f32>
+    fails { h3graph.Problem } {
+    if latent.len() != velocity.len() { fail h3graph.Problem { message: "invalid draft velocity" } }
+    let clean = Vec.with_capacity<f32>(latent.len())
+    for i in 0..latent.len() { clean.push(latent[i] - cfg.sigma * velocity[i]) }
+    let pixels = resize(shape,move clean)?
+    let fresh = rng.samples(pixels.len())
+    for i in 0..pixels.len() { pixels[i] = (1.0 - cfg.next) * pixels[i] + cfg.next * fresh[i] }
+    pixels
+}
