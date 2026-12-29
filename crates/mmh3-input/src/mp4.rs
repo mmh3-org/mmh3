@@ -3,8 +3,8 @@
 //! Only what a reference clip needs: the track's size, its parameter sets and its samples in
 //! decoding order, handed out as Annex B access units for a hardware decoder, with where each is
 //! presented for a decoder that leaves the reordering of B-frames to its caller. Audio itself goes
-//! through Symphonia, which reads MP4, but the edit list that hides a codec's priming comes from
-//! here, since Symphonia reports the whole media instead.
+//! through Symphonia, which reads MP4, but the edit list or the iTunes tag that hides a codec's
+//! priming comes from here, since Symphonia reports the whole media instead.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -49,10 +49,10 @@ fn children(payload: &[u8]) -> impl Iterator<Item = (&[u8; 4], &[u8])> {
         // Size 1 means a 64-bit size follows the header, and 0 the rest of the container.
         let (header, size) = match size {
             0 => (8, payload.len() - offset),
-            1 => (16, u64_at(payload, offset + 8).ok()? as usize),
+            1 => (16, usize::try_from(u64_at(payload, offset + 8).ok()?).ok()?),
             size => (8, size),
         };
-        if size < header || offset + size > payload.len() {
+        if size < header || size > payload.len() - offset {
             return None;
         }
         let body = &payload[offset + header..offset + size];
@@ -212,6 +212,9 @@ fn read_top_level(file: &mut File, kind: &[u8; 4]) -> io::Result<Vec<u8>> {
         };
         if size < header_size {
             return Err(invalid("a box is shorter than its header"));
+        }
+        if size > end - offset {
+            return Err(invalid("a box runs past the end of the file"));
         }
         if found == kind {
             let mut payload = vec![0u8; usize::try_from(size - header_size).map_err(invalid_size)?];
@@ -438,16 +441,36 @@ fn sync_samples(table: &[u8]) -> io::Result<Option<std::collections::HashSet<usi
 
 /// What a player keeps of an audio track: the samples it skips at the start, which hide the
 /// codec's priming, and the samples it plays, both counted in the track's own sample rate. The
-/// edit list carries them, and a file without one keeps everything.
+/// edit list carries them, or the iTunSMPB tag in the files of Apple's encoders that have no edit
+/// list, and a file without either keeps everything.
 pub fn audio_trim(path: &Path) -> io::Result<Option<(u64, u64)>> {
     let mut file = File::open(path)?;
-    let movie = read_top_level(&mut file, b"moov")?;
-    let movie_header = child(&movie, b"mvhd")?;
-    let movie_timescale = u64::from(match movie_header[0] {
-        0 => u32_at(movie_header, 12)?,
-        _ => u32_at(movie_header, 20)?,
-    });
-    for (kind, track) in children(&movie) {
+    movie_audio_trim(&read_top_level(&mut file, b"moov")?)
+}
+
+/// Returns trim counts for the selected MP4 track in decoded PCM samples.
+/// A track may count media ticks at a different rate from its decoder.
+pub fn audio_trim_for(
+    path: &Path,
+    track_id: u32,
+    sample_rate: u32,
+) -> io::Result<Option<(u64, u64)>> {
+    let mut file = File::open(path)?;
+    track_audio_trim(
+        &read_top_level(&mut file, b"moov")?,
+        Some((track_id, sample_rate)),
+    )
+}
+
+fn movie_audio_trim(movie: &[u8]) -> io::Result<Option<(u64, u64)>> {
+    track_audio_trim(movie, None)
+}
+
+fn track_audio_trim(movie: &[u8], selected: Option<(u32, u32)>) -> io::Result<Option<(u64, u64)>> {
+    let movie_timescale = timescale(child(movie, b"mvhd")?)?;
+    let mut audio_tracks = 0;
+    let mut candidate = None;
+    for (kind, track) in children(movie) {
         if kind != b"trak" {
             continue;
         }
@@ -455,32 +478,142 @@ pub fn audio_trim(path: &Path) -> io::Result<Option<(u64, u64)>> {
         if at::<4>(child(media, b"hdlr")?, 8)? != *b"soun" {
             continue;
         }
-        let Ok(list) = child(track, b"edts").and_then(|edits| child(edits, b"elst")) else {
-            return Ok(None);
+        audio_tracks += 1;
+        if candidate.is_some() {
+            continue;
+        }
+        let media_timescale = timescale(child(media, b"mdhd")?)?;
+        let rate = if let Some((id, rate)) = selected {
+            let header = child(track, b"tkhd")?;
+            if u32_at(header, time_fields_end(header)?)? != id {
+                continue;
+            }
+            rate
+        } else {
+            media_timescale
         };
-        let header = child(media, b"mdhd")?;
-        let media_timescale = u64::from(match header[0] {
-            0 => u32_at(header, 12)?,
-            _ => u32_at(header, 20)?,
-        });
-        if movie_timescale == 0 || media_timescale == 0 || u32_at(list, 4)? == 0 {
+        if rate == 0 || media_timescale == 0 {
             return Ok(None);
         }
-        // The first entry of the list says where the media starts and how long it plays, the
-        // duration in the movie's timescale and the start in the media's own.
-        let (duration, start) = if list[0] == 0 {
-            (
-                u64::from(u32_at(list, 8)?),
-                i64::from(u32_at(list, 12)? as i32),
-            )
-        } else {
-            (u64_at(list, 8)?, u64_at(list, 16)? as i64)
-        };
-        let skip = start.max(0) as u64;
-        let length = duration * media_timescale / movie_timescale;
-        return Ok(Some((skip, length)));
+        if let Ok(list) = child(track, b"edts").and_then(|edits| child(edits, b"elst"))
+            && let Some(trim) = edit_trim(list, movie_timescale, media_timescale, rate)
+        {
+            return Ok(Some(trim));
+        }
+        candidate = Some((media, media_timescale, rate));
     }
-    Ok(None)
+    // A movie tag carries no track ID. Equal packet counts do not prove
+    // that two audio tracks share the same encoder delay.
+    let (1, Some((media, media_timescale, rate))) = (audio_tracks, candidate) else {
+        return Ok(None);
+    };
+    Ok(media_duration(media)
+        .ok()
+        .and_then(|ticks| samples_at(ticks, media_timescale, rate))
+        .and_then(|samples| itunes_trim(movie, samples)))
+}
+
+/// The ticks per second of a movie or media header, whose version decides the width of its times.
+fn timescale(header: &[u8]) -> io::Result<u32> {
+    u32_at(header, time_fields_end(header)?)
+}
+
+fn time_fields_end(header: &[u8]) -> io::Result<usize> {
+    match at::<1>(header, 0)? {
+        [0] => Ok(12),
+        [1] => Ok(20),
+        _ => Err(invalid("unknown movie header version")),
+    }
+}
+
+fn samples_at(ticks: u64, timescale: u32, rate: u32) -> Option<u64> {
+    let n = (u128::from(ticks) * u128::from(rate)).checked_div(u128::from(timescale))?;
+    u64::try_from(n).ok()
+}
+
+/// The trim of the first entry of an edit list that plays any of the media, past empty entries
+/// and ones without a duration. An entry says how long it plays in the movie's timescale and where
+/// the media starts in the media's own.
+fn edit_trim(
+    list: &[u8],
+    movie_timescale: u32,
+    media_timescale: u32,
+    rate: u32,
+) -> Option<(u64, u64)> {
+    if movie_timescale == 0 || media_timescale == 0 || rate == 0 {
+        return None;
+    }
+    let wide = at::<1>(list, 0).ok()? != [0];
+    (0..u32_at(list, 4).ok()? as usize)
+        .map_while(|entry| {
+            if wide {
+                let offset = 8 + entry * 20;
+                let start = u64_at(list, offset + 8).ok()? as i64;
+                Some((u64_at(list, offset).ok()?, start))
+            } else {
+                let offset = 8 + entry * 12;
+                let start = i64::from(u32_at(list, offset + 4).ok()? as i32);
+                Some((u64::from(u32_at(list, offset).ok()?), start))
+            }
+        })
+        .find_map(|(duration, start)| {
+            let skip = samples_at(u64::try_from(start).ok()?, media_timescale, rate)?;
+            let length = samples_at(duration, movie_timescale, rate)?;
+            (length > 0).then_some((skip, length))
+        })
+}
+
+/// Ticks of the media's timescale its samples last.
+fn media_duration(media: &[u8]) -> io::Result<u64> {
+    let durations = child(child(child(media, b"minf")?, b"stbl")?, b"stts")?;
+    (0..u32_at(durations, 4)? as usize).try_fold(0u64, |total, entry| {
+        let count = u64::from(u32_at(durations, 8 + entry * 8)?);
+        let delta = u64::from(u32_at(durations, 12 + entry * 8)?);
+        total
+            .checked_add(count * delta)
+            .ok_or_else(|| invalid("the sample durations overflow"))
+    })
+}
+
+/// The trim of the movie's iTunSMPB tag, if its counts add up to the media's `duration`. A tag
+/// can outlive the audio it described when a file is cut or encoded again, so one that disagrees
+/// is ignored.
+fn itunes_trim(movie: &[u8], duration: u64) -> Option<(u64, u64)> {
+    let metadata = child(child(movie, b"udta").ok()?, b"meta").ok()?;
+    // The metadata is a full box, whose version and flags precede its children.
+    let tags = child(metadata.get(4..)?, b"ilst").ok()?;
+    children(tags)
+        .filter(|(kind, _)| *kind == b"----")
+        .find_map(|(_, tag)| {
+            let field = |kind| child(tag, kind).ok()?.get(4..);
+            if field(b"mean")? != b"com.apple.iTunes" || field(b"name")? != b"iTunSMPB" {
+                return None;
+            }
+            // The type of the value comes before its locale, and 1 stands for UTF-8.
+            let value = child(tag, b"data").ok()?;
+            if u32_at(value, 0).ok()? != 1 {
+                return None;
+            }
+            let mut counts = value
+                .get(8..)?
+                .split(u8::is_ascii_whitespace)
+                .filter(|word| !word.is_empty())
+                .skip(1)
+                .map(hexadecimal);
+            let (priming, padding, played) = (counts.next()??, counts.next()??, counts.next()??);
+            let end = priming.checked_add(played)?;
+            // A muxer may leave the padding out of the last sample's duration.
+            let consistent = end == duration || end.checked_add(padding) == Some(duration);
+            (played > 0 && consistent).then_some((priming, played))
+        })
+}
+
+fn hexadecimal(word: &[u8]) -> Option<u64> {
+    // `from_str_radix` alone would take a sign.
+    if !word.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    u64::from_str_radix(std::str::from_utf8(word).ok()?, 16).ok()
 }
 
 #[cfg(test)]
@@ -640,5 +773,190 @@ mod tests {
         assert_eq!(&unit[10..15], &[0, 0, 0, 1, 0xbb]);
         assert_eq!(reader.access_unit(2).unwrap().len(), 4 + 7);
         assert!(reader.access_unit(3).is_err());
+    }
+
+    const APPLE_TAG: &[u8] = b" 00000000 00000840 00000253 000000000000716D 00000000 00000000";
+
+    /// An iTunes tag of the `ilst` box.
+    fn tag(mean: &[u8], name: &[u8], kind: u32, value: &[u8]) -> Vec<u8> {
+        let version = [0u8; 4];
+        let data = [&kind.to_be_bytes(), &version, value].concat();
+        let fields = [
+            atom(b"mean", &[&version, mean].concat()),
+            atom(b"name", &[&version, name].concat()),
+            atom(b"data", &data),
+        ];
+        atom(b"----", &fields.concat())
+    }
+
+    fn gapless_tag(value: &[u8]) -> Vec<u8> {
+        tag(b"com.apple.iTunes", b"iTunSMPB", 1, value)
+    }
+
+    /// The movie header of a 32 kHz audio track with the sample durations `stts`, laid out as
+    /// Apple's encoder does, and a movie timescale of 16 kHz to tell the two apart.
+    fn audio_movie(stts: &[u32], edits: Option<&[u32]>, tags: &[u8]) -> Vec<u8> {
+        audio_movie_at(stts, edits, tags, 32_000)
+    }
+
+    fn audio_movie_at(stts: &[u32], edits: Option<&[u32]>, tags: &[u8], scale: u32) -> Vec<u8> {
+        let header = |timescale: u32| {
+            let mut header = vec![0u8; 20];
+            header[12..16].copy_from_slice(&timescale.to_be_bytes());
+            header
+        };
+        let mut handler = vec![0u8; 12];
+        handler[8..].copy_from_slice(b"soun");
+        let media = [
+            atom(b"mdhd", &header(scale)),
+            atom(b"hdlr", &handler),
+            atom(b"minf", &atom(b"stbl", &table(b"stts", stts, 2))),
+        ]
+        .concat();
+        let mut track = atom(b"tkhd", &header(7));
+        if let Some(edits) = edits {
+            track.extend(atom(b"edts", &table(b"elst", edits, 3)));
+        }
+        track.extend(atom(b"mdia", &media));
+        let metadata = [vec![0u8; 4], atom(b"ilst", tags)].concat();
+        [
+            atom(b"mvhd", &header(16_000)),
+            atom(b"trak", &track),
+            atom(b"udta", &atom(b"meta", &metadata)),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn expresses_tag_and_edit_times_in_decoded_samples_on_the_selected_track() {
+        let tag = gapless_tag(APPLE_TAG);
+        let movie = audio_movie_at(&[31, 512], None, &tag, 16_000);
+        assert_eq!(
+            track_audio_trim(&movie, Some((7, 32_000))).unwrap(),
+            Some((2112, 29037))
+        );
+        assert_eq!(track_audio_trim(&movie, Some((6, 32_000))).unwrap(), None);
+        assert_eq!(track_audio_trim(&movie, Some((7, 0))).unwrap(), None);
+        let edits = [14_000, 512, 0x10000];
+        let movie = audio_movie_at(&[31, 512], Some(&edits), &tag, 16_000);
+        assert_eq!(
+            track_audio_trim(&movie, Some((7, 32_000))).unwrap(),
+            Some((1024, 28_000))
+        );
+    }
+
+    #[test]
+    fn does_not_guess_which_audio_track_owns_a_movie_tag() {
+        let apple = gapless_tag(APPLE_TAG);
+        for edits in [None, Some([14_000, 1024, 0x10000])] {
+            let mut movie = audio_movie(&[31, 1024], None, &apple);
+            let alternate = audio_movie(&[31, 1024], edits.as_ref().map(|v| &v[..]), &[]);
+            let mut track = child(&alternate, b"trak").unwrap().to_vec();
+            track[20..24].copy_from_slice(&8u32.to_be_bytes());
+            movie.extend(atom(b"trak", &track));
+            assert_eq!(movie_audio_trim(&movie).unwrap(), None);
+            assert_eq!(track_audio_trim(&movie, Some((7, 32_000))).unwrap(), None);
+            assert_eq!(
+                track_audio_trim(&movie, Some((8, 32_000))).unwrap(),
+                edits.map(|_| (1024, 28_000))
+            );
+        }
+    }
+
+    #[test]
+    fn trims_by_the_itunes_tag_without_an_edit_list() {
+        let trim =
+            |stts: &[u32], tags: &[u8]| movie_audio_trim(&audio_movie(stts, None, tags)).unwrap();
+        let apple = gapless_tag(APPLE_TAG);
+        assert_eq!(trim(&[31, 1024], &apple), Some((2112, 29037)));
+        // The last sample's duration may stop where the audio does.
+        assert_eq!(trim(&[30, 1024, 1, 429], &apple), Some((2112, 29037)));
+        // Other tags, and one that disagrees with the media, don't hide the one that fits.
+        let tags = [
+            tag(b"com.apple.iTunes", b"iTunNORM", 1, APPLE_TAG),
+            gapless_tag(b" 00000000 00000840 00000000 0000000000000001"),
+            apple,
+        ]
+        .concat();
+        assert_eq!(trim(&[31, 1024], &tags), Some((2112, 29037)));
+    }
+
+    #[test]
+    fn prefers_a_usable_edit_list_to_the_itunes_tag() {
+        let trim = |edits: &[u32], tags: &[u8]| {
+            movie_audio_trim(&audio_movie(&[31, 1024], Some(edits), tags)).unwrap()
+        };
+        let apple = gapless_tag(APPLE_TAG);
+        assert_eq!(trim(&[14_000, 1024, 0x10000], &apple), Some((1024, 28_000)));
+        assert_eq!(trim(&[14_000, 0, 0x10000], &apple), Some((0, 28_000)));
+        // An empty edit delays the track without hiding the entry that plays it.
+        let delayed = [500, u32::MAX, 0x10000, 14_000, 1024, 0x10000];
+        assert_eq!(trim(&delayed, &apple), Some((1024, 28_000)));
+        // No entry, an empty edit and a missing duration play none of the media.
+        for edits in [&[][..], &[500, u32::MAX, 0x10000], &[0, 1024, 0x10000]] {
+            assert_eq!(trim(edits, &apple), Some((2112, 29037)), "{edits:?}");
+            assert_eq!(trim(edits, &[]), None, "{edits:?}");
+        }
+    }
+
+    #[test]
+    fn ignores_an_itunes_tag_that_does_not_describe_the_media() {
+        let trim = |tags: &[u8]| movie_audio_trim(&audio_movie(&[31, 1024], None, tags)).unwrap();
+        for value in [
+            &b""[..],
+            b" 00000000 00000840 00000253",
+            b" 00000000 00000840 00000253 000000000000716E",
+            b" 00000000 00000840 00000253 000000000000716G",
+            b" 00000000 +0000840 00000253 000000000000716D",
+            b" 00000000 -0000840 00000253 000000000000716D",
+            b" 00000000 00000840 00000253 \xff\xfe",
+            // All padding, and counts whose sum wraps round to the duration.
+            b" 00000000 00000000 00007C00 0000000000000000",
+            b" 00000000 00007C01 00000000 FFFFFFFFFFFFFFFF",
+            b" 00000000 00000840 FFFFFFFFFFFFFFFF 00000000000073C1",
+            b" 00000000 00000840 00000253 1000000000000716D",
+        ] {
+            let text = String::from_utf8_lossy(value);
+            assert_eq!(trim(&gapless_tag(value)), None, "{text}");
+        }
+        assert_eq!(trim(&[]), None);
+        assert_eq!(trim(&tag(b"org.example", b"iTunSMPB", 1, APPLE_TAG)), None);
+        // A picture, say, is no text.
+        assert_eq!(
+            trim(&tag(b"com.apple.iTunes", b"iTunSMPB", 13, APPLE_TAG)),
+            None
+        );
+        // Without sample durations, as in a fragmented file, nothing vouches for the tag.
+        let fragmented = audio_movie(&[], None, &gapless_tag(APPLE_TAG));
+        assert_eq!(movie_audio_trim(&fragmented).unwrap(), None);
+    }
+
+    #[test]
+    fn survives_a_damaged_movie_header() {
+        let tags = gapless_tag(APPLE_TAG);
+        for edits in [None, Some(&[14_000, 1024, 0x10000][..])] {
+            let movie = audio_movie(&[31, 1024], edits, &tags);
+            for end in 0..movie.len() {
+                let _ = movie_audio_trim(&movie[..end]);
+            }
+            for index in 0..movie.len() {
+                for value in [0, 1, 0x7f, 0xff] {
+                    let mut damaged = movie.clone();
+                    damaged[index] = value;
+                    let _ = movie_audio_trim(&damaged);
+                }
+            }
+        }
+        // A 64-bit size that overflows once the box's offset is added.
+        let mut huge = 1u32.to_be_bytes().to_vec();
+        huge.extend(b"free");
+        huge.extend((u64::MAX - 7).to_be_bytes());
+        assert!(movie_audio_trim(&[atom(b"skip", &[]), huge.clone()].concat()).is_err());
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("damaged.m4a");
+        huge[4..8].copy_from_slice(b"moov");
+        std::fs::write(&path, [atom(b"ftyp", b"M4A "), huge].concat()).unwrap();
+        assert!(audio_trim(&path).is_err());
     }
 }
