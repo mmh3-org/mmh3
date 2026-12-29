@@ -13,20 +13,33 @@ pub fn Graph.gather(mut g: Graph, x: Buffer, scales: Buffer, tokens: u64) -> (Bu
 }
 
 pub fn Graph.scatter(mut g: Graph, attended: Buffer, row: u64, count: u64, col: u64, width: u64) -> Buffer fails { Problem } {
-    if attended.bytes != 4*attended.len() || count == 0 || row > attended.rows || count > attended.rows-row ||
-        col > width || attended.cols > width-col || width > 4294967295/count {
-        fail Problem { message: "invalid share of the attention result" }
-    }
+    check_share(attended,row,count,col,width,4)?
     let sent = g.to_bf16(attended)?
-    let received = g.bind(count,width,count*width*2,.Empty)?
-    g.touch(sent)?
-    g.touch(received)?
-    g.ops.push(.Scatter { sent,received })
-    let out = g.from_bf16(received)?
+    let out = g.exchange_heads(sent,count,width)?
     // Only neighbouring ranks round to BF16. Our own columns stay in FP32.
     let own = g.slice(attended,row,count,0,attended.cols)?
     g.run("copy_rows",[own,out],[own.len().to_u32(),own.cols.to_u32(),width.to_u32(),0,col.to_u32()],own.len(),false)?
     out
+}
+
+pub fn Graph.scatter_bf16(mut g: Graph, attended: Buffer, row: u64, count: u64, col: u64, width: u64) -> Buffer fails { Problem } {
+    check_share(attended,row,count,col,width,2)?
+    g.exchange_heads(attended,count,width)?
+}
+
+priv fn check_share(attended: Buffer, row: u64, count: u64, col: u64, width: u64, bytes: u64) fails { Problem } {
+    if attended.bytes != bytes*attended.len() || count == 0 || row > attended.rows || count > attended.rows-row ||
+        col > width || attended.cols > width-col || width > 4294967295/count {
+        fail Problem { message: "invalid share of the attention result" }
+    }
+}
+
+priv fn Graph.exchange_heads(mut g: Graph, sent: Buffer, count: u64, width: u64) -> Buffer fails { Problem } {
+    let received = g.bind(count,width,count*width*2,.Empty)?
+    g.touch(sent)?
+    g.touch(received)?
+    g.ops.push(.Scatter { sent,received })
+    g.from_bf16(received)?
 }
 
 test "the exchange retains the local attention result until the final copy" {
@@ -50,4 +63,23 @@ test "the exchange retains the local attention result until the final copy" {
     }
     assert (try g.scatter(a,7,3,256,384)) is .Err(_)
     assert (try g.scatter(a,6,3,257,384)) is .Err(_)
+}
+
+test "a BF16 rank sends its existing buffer without restoring local columns" {
+    let g = Graph.new()
+    let a = g.bind(9,128,9*128*2,.Empty)?
+    let start = g.ops.len()
+    let y = g.scatter_bf16(a,6,3,256,384)?
+    assert y.rows == 3 && y.cols == 384 && y.bytes == 3*384*4
+    assert g.ops.len() == start+4
+    let .Scatter { sent,received } = g.ops[start+1] else { assert false; return }
+    assert sent.index() == a.index() && received.bytes == 3*384*2
+    let .Kernel { name,args, .. } = g.ops[start+3] else { assert false; return }
+    assert name == "from_bf16" && args[0].index() == received.index() && args[1].index() == y.index()
+    let plan = g.schedule([y])?
+    assert g.last[a.index()] == start+1 && !plan.scratch[received.index()]
+    assert (try g.scatter_bf16(a,7,3,256,384)) is .Err(_)
+    assert (try g.scatter_bf16(a,6,3,257,384)) is .Err(_)
+    assert (try g.scatter_bf16(y,0,3,0,384)) is .Err(_)
+    assert (try g.scatter(a,6,3,256,384)) is .Err(_)
 }

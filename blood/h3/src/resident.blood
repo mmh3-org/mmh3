@@ -182,7 +182,7 @@ fn ResidentModel.sample(mut m: ResidentModel, mut weights: h3gpu.Weights, card: 
     fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     if !same_prompt(m.refined,prompt.identity) {
         m.refined = .None
-        m.dit.read_prompt(card,mut weights,o,prompt.context)?
+        m.dit.read_prompt(card,mut weights,h3lead.denoiser_precision(o)?,prompt.context)?
         m.refined = prompt.identity.clone()
     }
     let paths = m.dit.sample(card,mut weights,o,shape,seeds)?

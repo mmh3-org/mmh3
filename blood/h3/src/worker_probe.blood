@@ -32,7 +32,7 @@ priv fn worker_fixture(d: h3gpu.Device, path: str, ending: Ending, o: h3cli.Opti
         output: h3net.Output { value: h3wire.TextStates { tokens: 1,hidden: 5120 }, payload: [] } }
     let mesh = open_mesh(shard,8,"",std.sys.SocketAddr.localhost(0))?
     let active = ActiveStep { mesh: move mesh, span: shard.own(), whole: true, hits: 0, reads: 0, shape,
-        layout: move layout, sparse: sample_request(shape,3,[]).sparse, video_shift: 1.0,
+        layout: move layout, precision: .Fp16, sparse: sample_request(shape,3,[]).sparse, video_shift: 1.0,
         audio_shift: 1.0, steps: 2, reusable: !(ending is .Unused) }
     let m = ResidentModel { identity: identity.clone(), first: file, end: file+1, dit: move dit }
     let state = StepState { media: move media, session: .Some(move active), model: .Some(move m) }

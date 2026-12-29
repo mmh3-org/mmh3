@@ -1866,7 +1866,7 @@ fn session(
                         // A share of a step goes over the connection where the path has one and
                         // down the socket where it has not, so what it asks for is the weights.
                         | if models.join("diffusion_models").is_dir() {
-                            CAPABILITY_DIT_SHARD
+                            worker::step_capabilities(BACKEND)
                         } else {
                             0
                         },
@@ -3840,7 +3840,7 @@ fn session_conditions_of(
 /// How the attention of a shared step runs, which only one backend offers a choice about.
 #[cfg(feature = "cuda")]
 fn set_session_precision(dit: &mut Dit, precision: u8) -> Result<(), Box<dyn Error>> {
-    dit.set_attention_precision(if precision == 1 {
+    dit.set_attention_precision(if precision == worker::ATTENTION_INT8_FP8 {
         mmh3_cuda::attention::AttentionPrecision::Int8Fp8
     } else {
         mmh3_cuda::attention::AttentionPrecision::Bf16
@@ -3849,10 +3849,7 @@ fn set_session_precision(dit: &mut Dit, precision: u8) -> Result<(), Box<dyn Err
 }
 
 #[cfg(feature = "metal")]
-fn set_session_precision(dit: &mut Dit, precision: u8) -> Result<(), Box<dyn Error>> {
-    if precision == 1 {
-        return Err("this build attends in BF16 only".into());
-    }
+fn set_session_precision(dit: &mut Dit, _precision: u8) -> Result<(), Box<dyn Error>> {
     // A local request can leave this DiT set to its own precisions in the shared table.
     dit.set_linear_precision(crate::metal::default_linear_precision())?;
     dit.set_attention_precision(crate::metal::default_attention_precision())?;
@@ -4055,6 +4052,9 @@ fn session_dit<'a>(
     models: &Path,
     open: &OpenSession,
 ) -> Result<&'a mut Dit, Box<dyn Error>> {
+    if !worker::accepts_precision(BACKEND, worker::step_capabilities(BACKEND), open.precision) {
+        return Err(format!("unsupported worker attention precision {}", open.precision).into());
+    }
     let wanted = dit_key(open);
     let taken = kept.take_dit();
     let reusable = matches!(&taken, Some((key, _)) if wanted.builds_on(key));

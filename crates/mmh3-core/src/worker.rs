@@ -15,6 +15,8 @@ pub const CAPABILITY_DECODE_AUDIO: u32 = 1 << 2;
 pub const CAPABILITY_DIT_SHARD: u32 = 1 << 3;
 /// The peer listener, unlike a wildcard listener reached over loopback, can only take local calls.
 pub const PEER_LISTENER_LOOPBACK: u32 = 1 << 4;
+/// This rank can distinguish explicit BF16 from its historical attention default.
+pub const CAPABILITY_EXPLICIT_BF16: u32 = 1 << 5;
 pub const TRANSPORT_TCP: u32 = 1 << 0;
 pub const TRANSPORT_RDMA: u32 = 1 << 1;
 
@@ -29,6 +31,28 @@ pub const PROTOCOL: u32 = 5;
 
 pub const BACKEND_CUDA: u8 = 1;
 pub const BACKEND_METAL: u8 = 2;
+
+pub const ATTENTION_DEFAULT: u8 = 0;
+pub const ATTENTION_INT8_FP8: u8 = 1;
+pub const ATTENTION_BF16: u8 = 2;
+
+pub fn step_capabilities(backend: u8) -> u32 {
+    if backend == BACKEND_CUDA {
+        CAPABILITY_DIT_SHARD | CAPABILITY_EXPLICIT_BF16
+    } else {
+        CAPABILITY_DIT_SHARD
+    }
+}
+
+/// Older CUDA workers differ on what zero selects. Some also treat unknown bytes as zero.
+pub fn accepts_precision(backend: u8, capabilities: u32, precision: u8) -> bool {
+    match precision {
+        ATTENTION_DEFAULT => true,
+        ATTENTION_INT8_FP8 => backend == BACKEND_CUDA,
+        ATTENTION_BF16 => backend == BACKEND_CUDA && capabilities & CAPABILITY_EXPLICIT_BF16 != 0,
+        _ => false,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
@@ -592,7 +616,7 @@ pub struct OpenSession {
     pub conditions: Vec<Condition>,
     /// The LoRAs and patches, in the order they were added.
     pub adapters: Vec<Adapter>,
-    /// 0 for bf16 attention, 1 for INT8 QK with FP8 PV.
+    /// The rank default, INT8 QK with FP8 PV, or BF16 if every rank advertised it.
     pub precision: u8,
     /// What each rank carries, in rank order. Empty leaves every rank an equal share.
     pub shard: Vec<ShardSpan>,
@@ -1430,6 +1454,28 @@ pub fn receive(reader: &mut impl Read, limit: u64) -> io::Result<(Header, Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_bf16_requires_an_opt_in_from_each_cuda_rank() {
+        let old = CAPABILITY_DIT_SHARD | PEER_LISTENER_LOOPBACK;
+        let cuda = step_capabilities(BACKEND_CUDA);
+        let metal = step_capabilities(BACKEND_METAL);
+        assert_eq!(cuda, CAPABILITY_DIT_SHARD | CAPABILITY_EXPLICIT_BF16);
+        assert_eq!(metal, CAPABILITY_DIT_SHARD);
+        for (backend, flags, supported) in [
+            (BACKEND_CUDA, old, &[0, 1][..]),
+            (BACKEND_CUDA, cuda, &[0, 1, 2]),
+            (BACKEND_METAL, metal, &[0]),
+            (BACKEND_METAL, cuda, &[0]),
+        ] {
+            for value in 0..=u8::MAX {
+                assert_eq!(
+                    accepts_precision(backend, flags, value),
+                    supported.contains(&value)
+                );
+            }
+        }
+    }
 
     /// A machine built before the protocol was named says nothing about it, and both sides have to
     /// read that as zero rather than as a broken message: a refusal with a reason is the point, and

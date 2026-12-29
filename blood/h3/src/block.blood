@@ -85,8 +85,35 @@ fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Opt
 }
 
 fn attend_block(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
-    if mode.precision == .Bf16 || mode.precision == .Int8Fp8 {
-        if mode.rank.is_some() || mode.veda.is_some() || (mode.vsa && mode.sparse.is_none()) {
+    let native = mode.precision == .Bf16 || mode.precision == .Int8Fp8
+    if mode.rank is .Some(span) {
+        if mode.windows != 1 || mode.sparse.is_some() || mode.veda.is_some() || mode.vsa {
+            fail h3graph.Problem { message: "a shared step requires dense attention over one window" }
+        }
+        let .Plain(local) = x else { fail h3graph.Problem { message: "expected normalised local rows" } }
+        let .Some(rotation) = angles else { fail h3graph.Problem { message: "missing rotation for shared step" } }
+        let first = span.heads[0].to_u64()
+        let count = span.heads[1].to_u64()-first
+        let part = h3linear.project_heads(mut g,local,"${p}.attn.qkv_proj",rotation.rows,heads,first,count,mode.quantised_rank_adapter)?
+        let q = g.vector("${p}.attn.q_norm.weight")?
+        let k = g.vector("${p}.attn.k_norm.weight")?
+        let row = span.tokens[0].to_u64()
+        let col = first*h3shard.HEAD_DIM
+        let columns = heads*h3shard.HEAD_DIM
+        if native {
+            let packed = h3attn.dense_cuda_packed(mut g,part,count,q,k,0.00001,.Some(rotation),1,mode.precision == .Int8Fp8)?
+            return g.scatter_bf16(packed,row,local.rows,col,columns)?
+        }
+        let width = count * h3shard.HEAD_DIM
+        // Round normalisation and rotation at the same boundaries as a Rust peer before exchanging heads.
+        let queries = rotated_slice(mut g,part,q,count,0,rotation)?
+        let keys = rotated_slice(mut g,part,k,count,width,rotation)?
+        let values = g.slice(part,0,part.rows,2*width,width)?
+        let result = h3attn.attention(mut g,queries,keys,values,count,count,false,mode.precision != .Fp32)?
+        return g.scatter(result,row,local.rows,col,columns)?
+    }
+    if native {
+        if mode.veda.is_some() || (mode.vsa && mode.sparse.is_none()) {
             fail h3graph.Problem { message: "unsupported native CUDA attention mode" }
         }
         let q = g.vector("${p}.attn.q_norm.weight")?
@@ -99,23 +126,6 @@ fn attend_block(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Optio
             h3attn.dense_cuda(mut g,qkv,heads,q,k,0.00001,angles,mode.windows,mode.precision == .Int8Fp8)?
         }
         return result
-    }
-    if mode.rank is .Some(span) {
-        let .Plain(local) = x else { fail h3graph.Problem { message: "expected normalised local rows" } }
-        let .Some(rotation) = angles else { fail h3graph.Problem { message: "missing rotation for shared step" } }
-        let first = span.heads[0].to_u64()
-        let count = span.heads[1].to_u64()-first
-        let part = h3linear.project_heads(mut g,local,"${p}.attn.qkv_proj",rotation.rows,heads,first,count,mode.quantised_rank_adapter)?
-        let q = g.vector("${p}.attn.q_norm.weight")?
-        let k = g.vector("${p}.attn.k_norm.weight")?
-        let width = count * h3shard.HEAD_DIM
-        // Round normalisation and rotation at the same boundaries as a Rust peer before exchanging heads.
-        let queries = rotated_slice(mut g,part,q,count,0,rotation)?
-        let keys = rotated_slice(mut g,part,k,count,width,rotation)?
-        let values = g.slice(part,0,part.rows,2*width,width)?
-        let result = h3attn.attention(mut g,queries,keys,values,count,count,false,mode.precision != .Fp32)?
-        let whole = g.scatter(result,span.tokens[0].to_u64(),local.rows,first*h3shard.HEAD_DIM,heads*h3shard.HEAD_DIM)?
-        return whole
     }
     let prepared = attention_inputs(mut g, x, p, heads, angles, mode)?
     let attended = if mode.veda is .Some(pass) {

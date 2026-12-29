@@ -66,6 +66,37 @@ test "dense CUDA BF16 bypasses both FP16 preparation paths" {
     }
 }
 
+test "CUDA ranks attend to every row with just their own heads and exchange BF16 directly" {
+    for precision in [h3lead.AttentionPrecision.Bf16,h3lead.AttentionPrecision.Int8Fp8] {
+        let expected = if precision == .Bf16 { "mpp_attention_bf16_128" } else { "mpp_attention_int8_fp8_128" }
+        for rows in [63u64,64,65,127,128,129] {
+            let g = attention_graph()
+            let x = g.input("tokens",rows-30,256)?
+            let angles = g.input("angles",rows,48)?
+            let span = h3wire.ShardSpan { tokens: [30,rows.to_u32()], heads: [1,2] }
+            let mode = Attention { precision, rank: .Some(span), quantised_rank_adapter: true }
+            let out = attend_block(mut g,.Plain(x),"b",2,.Some(angles),mode,0)?
+            let plan = g.schedule([out])?
+            assert out.rows == rows-30 && out.cols == 256 && plan.release[g.ops.len()] == [out.index()]
+            assert count(g,expected) == 1 && count(g,"mpp_qk_norm_rope_bf16") == 1
+            assert count(g,"to_bf16") == 3 && count(g,"from_bf16") == 1
+            let attended = std.u64.MAX
+            for op in g.ops {
+                if op is .Kernel { name,args,params, .. } {
+                    if name == expected {
+                        assert params == [rows.to_u32(),1,1] && args[0].bytes == rows*384*2
+                        attended = args[1].index()
+                    }
+                }
+            }
+            let .Scatter { sent,received } = g.ops[g.ops.len()-3] else { assert false; return }
+            assert sent.index() == attended && sent.bytes == rows*128*2 && received.bytes == (rows-30)*256*2
+            mode.windows = 2
+            assert (try attend_block(mut g,.Plain(x),"b",2,.Some(angles),mode,0)).is_err()
+        }
+    }
+}
+
 test "only the main denoiser quantises CUDA attention" {
     let options = h3cli.parse("image",["--prompt","boat","--out","boat.png","--attention-precision","int8-fp8"])?
     let g = attention_graph()

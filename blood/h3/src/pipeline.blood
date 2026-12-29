@@ -104,12 +104,12 @@ fn Denoiser.plan(mut dit: Denoiser, o: h3cli.Options, shape: h3layout.Generation
     dit.grid = move grid
 }
 
-fn Denoiser.read_prompt(mut dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, prompt: Vec<f32>)
+fn Denoiser.read_prompt(mut dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, precision: h3lead.AttentionPrecision, prompt: Vec<f32>)
     needs { h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem } {
     let tokens = prompt.len() / dit.model.text_cols
     let g = dit.base.clone()
     let raw = g.floats(tokens, dit.model.text_cols, prompt.clone())?
-    let refined = refine(mut g, dit.model, raw, Attention { precision: h3lead.denoiser_precision(o)?, fused_qkv: d.fused_qkv })?
+    let refined = refine(mut g, dit.model, raw, Attention { precision, fused_qkv: d.fused_qkv })?
     dit.text = if dit.keep {
         let result = weights.prepare(d,g,Map.new(),[refined])?
         result.pop() ?? fail h3graph.Problem { message: "missing prompt projection" }
@@ -121,7 +121,7 @@ fn prepare_model(d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, 
     needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let dit = load_denoiser(mut weights, o)?
     dit.plan(o, shape, prompt)?
-    dit.read_prompt(d, mut weights, o, prompt)?
+    dit.read_prompt(d, mut weights, h3lead.denoiser_precision(o)?, prompt)?
     dit
 }
 
