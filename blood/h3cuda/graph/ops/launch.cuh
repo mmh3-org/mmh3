@@ -17,6 +17,8 @@ bool valid_shape(const Operation &op, const uint *p, uint64_t count) {
         return p[4] <= 256 && p[1] <= p[4] / 2;
     if (k == (const void *)op_add_norm_pack)
         return p[0] % 256 == 0 && p[0] <= PACK_BLOCKS * 8 * 256;
+    if (k == (const void *)op_rotate_pack_int8)
+        return p[0] % 256 == 0 && p[1] <= 2 && count * p[0] <= UINT32_MAX - p[2];
     if (k == (const void *)op_rotate_pack_linear_input)
         return p[0] % 256 == 0;
     if (k == (const void *)op_sol_route || k == (const void *)op_vsa_select)

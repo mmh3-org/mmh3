@@ -1499,6 +1499,79 @@ pub(crate) struct PackedRows {
 }
 
 impl PackedRows {
+    // One group per row underfills the GPU on small ranks. Above seven
+    // blocks per SIMD group the rotation would have to run twice.
+    pub(crate) fn direct_rotation(rows: usize, cols: usize) -> bool {
+        rows >= 64 && cols <= 7 * 8 * 256
+    }
+
+    pub(crate) fn from_down(
+        device: &Device,
+        input: &Buffer,
+        dtype: DType,
+        shape: [usize; 2],
+    ) -> Result<Self> {
+        let [rows, cols] = shape;
+        let buffer = device.scratch(size(rows, cols)? / 4)?;
+        let scales = Self::write_int8(device, input, dtype, shape, &buffer, 0)?;
+        Ok(Self {
+            buffer,
+            scales,
+            rows,
+            cols,
+            precision: LinearPrecision::Int8,
+        })
+    }
+
+    pub(crate) fn write_int8(
+        device: &Device,
+        input: &Buffer,
+        dtype: DType,
+        [rows, cols]: [usize; 2],
+        output: &Buffer,
+        offset: usize,
+    ) -> Result<Array> {
+        let count = size(rows, cols)? / 4;
+        if !cols.is_multiple_of(256)
+            || !matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
+            || count.checked_mul(dtype.size_in_bytes()) != Some(input.0.bytes)
+            || offset
+                .checked_add(count)
+                .is_none_or(|end| end > output.0.bytes || end > u32::MAX as usize)
+        {
+            return Err(Error::new("invalid rotated INT8 buffer range".into()));
+        }
+
+        let scales = Array::empty(device, rows, 1)?;
+        if Self::direct_rotation(rows, cols) {
+            device.run(
+                "rotate_pack_int8",
+                &[input, output, &scales.buffer],
+                &[cols as u32, dtype_code(dtype)?, offset as u32],
+                rows,
+                true,
+            )?;
+        } else {
+            let rotated = convert(device, input, rows, cols, dtype)?.rotate()?;
+            let staging = (offset != 0).then(|| device.scratch(count)).transpose()?;
+            device.run(
+                "pack_linear_input",
+                &[
+                    &rotated.buffer,
+                    staging.as_ref().unwrap_or(output),
+                    &scales.buffer,
+                ],
+                &[cols as u32, 1, 0],
+                rows,
+                true,
+            )?;
+            if let Some(staging) = staging {
+                output.copy_range(&staging, 0, offset, count)?;
+            }
+        }
+        Ok(scales)
+    }
+
     // Keep each remaining row in the same product lane and avoid switching
     // from the full INT8 product to its short variant.
     pub(crate) fn discardable(prefix: usize, rows: usize) -> usize {
@@ -2964,6 +3037,79 @@ mod tests {
                 .to_f32()
                 .unwrap();
             assert_eq!(first, fused, "{precision:?}");
+        }
+    }
+
+    #[test]
+    fn packing_stored_rows_preserves_scales_and_neighbouring_ranges() {
+        let device = Device::new().unwrap();
+        for (rows, cols, direct) in [
+            (63, 256, false),
+            (64, 256, true),
+            (65, 5376, true),
+            (64, 14336, true),
+            (64, 14592, false),
+        ] {
+            assert_eq!(PackedRows::direct_rotation(rows, cols), direct);
+            let values = (0..rows * cols)
+                .map(|i| {
+                    if i < cols {
+                        0.0
+                    } else {
+                        ((i * 41) % 173) as f32 / 37.0 - 2.0
+                    }
+                })
+                .collect::<Vec<_>>();
+            for dtype in [DType::F16, DType::BF16, DType::F32] {
+                let bytes: Vec<u8> = match dtype {
+                    DType::F16 => values
+                        .iter()
+                        .flat_map(|&v| f32_to_f16(v).to_ne_bytes())
+                        .collect(),
+                    DType::BF16 => values
+                        .iter()
+                        .flat_map(|&v| f32_to_bf16(v).to_ne_bytes())
+                        .collect(),
+                    _ => values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+                };
+                let input = device.alloc(bytes.len(), Some(&bytes)).unwrap();
+                let expected = convert(&device, &input, rows, cols, dtype)
+                    .unwrap()
+                    .rotate()
+                    .unwrap()
+                    .pack(Packing::Plain, LinearPrecision::Int8)
+                    .unwrap();
+                let packed = PackedRows::from_down(&device, &input, dtype, [rows, cols]).unwrap();
+                let payload = expected.buffer.to_bytes().unwrap();
+                let scales = expected.scales.buffer.to_bytes().unwrap();
+                assert_eq!(packed.buffer.to_bytes().unwrap(), payload);
+                assert_eq!(packed.scales.buffer.to_bytes().unwrap(), scales);
+                let mut sentinels = vec![0x71; payload.len() + 22];
+                let region = device.alloc(sentinels.len(), Some(&sentinels)).unwrap();
+                let factors =
+                    PackedRows::write_int8(&device, &input, dtype, [rows, cols], &region, 13)
+                        .unwrap();
+                sentinels[13..13 + payload.len()].copy_from_slice(&payload);
+                assert_eq!(region.to_bytes().unwrap(), sentinels);
+                assert_eq!(factors.buffer.to_bytes().unwrap(), scales);
+            }
+        }
+    }
+
+    #[test]
+    fn packing_requires_whole_blocks_and_valid_storage() {
+        let device = Device::new().unwrap();
+        let input = device.alloc(256 * 2, None).unwrap();
+        let out = device.alloc(256, None).unwrap();
+        for (dtype, shape, offset) in [
+            (DType::F16, [0, 256], 0),
+            (DType::F16, [2, 128], 0),
+            (DType::I8, [1, 512], 0),
+            (DType::F32, [1, 256], 0),
+            (DType::BF16, [1, 256], 1),
+            (DType::F16, [1, 256], usize::MAX),
+        ] {
+            assert!(PackedRows::write_int8(&device, &input, dtype, shape, &out, offset).is_err());
         }
     }
 

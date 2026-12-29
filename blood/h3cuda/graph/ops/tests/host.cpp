@@ -37,6 +37,8 @@ static void check(const char *name, const void *fn, size_t n, size_t np, bool gr
         p[4] = 0;
         p[5] = 257 * 32;
     }
+    if (!strcmp(name, "rotate_pack_int8"))
+        p[1] = 2;
     if (!strcmp(name, "attention_inputs"))
         p[1] = 64;
     const auto stream = &data;
@@ -85,6 +87,13 @@ int main() {
     invalid("fill_zero", 1, 1, UINT32_MAX, 1);
     invalid("hadamard", 2, 1, UINT32_MAX, 256, true);
     invalid("binary_op", 3, 3, 3, 256);
+    for (auto bad : {std::array<uint, 3>{0, 0, 0},
+                     {257, 1, 0},
+                     {256, 3, 0},
+                     {256, 2, UINT32_MAX - 511},
+                     {1u << 31, 0, 0}})
+        assert(launch_ops("rotate_pack_int8", b, 3, bad.data(), 3, 2, 256, true, nullptr) ==
+               cudaErrorInvalidValue);
     for (auto words : {std::array<uint, 6>{17, 32, 4, 127, 0, 65},
                        {17, 32, 4, 128, 1, 65},
                        {17, 32, 3, 128, 0, 65},

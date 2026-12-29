@@ -103,15 +103,26 @@ impl Adapter {
         let u = up.element_count();
         Self::check_sizes(d, u, half)?;
 
-        // Keep room for both FP32 matrices used by the rotation, its packed rows
-        // and scales, as well as the checkpoint and the final FP16 weights.
-        let rotation = if convrot { 9 * d + 4 * rank } else { 0 };
+        // Direct rotation reads the checkpoint in place. Only the split path
+        // also holds FP32 rows before and after the Hadamard transform.
+        let rotation = if convrot {
+            let extra = if PackedRows::direct_rotation(rank, down.shape[1]) {
+                0
+            } else {
+                8 * d
+            };
+            d + 4 * rank + extra
+        } else {
+            0
+        };
         let staging = down.byte_count() + up.byte_count() + (d + u) * 2 + rotation;
         if half && crate::streaming::fits(staging)? {
             let (down, rotated) = {
                 let raw = Weight::floating(device, file, down)?;
                 let rotated = convrot
-                    .then(|| Self::rotate(raw.array(device)?))
+                    .then(|| {
+                        PackedRows::from_down(device, &raw.buffer, raw.dtype, [rank, down.shape[1]])
+                    })
                     .transpose()?;
                 (raw.scaled_half(device, 1.0)?, rotated)
             };
@@ -151,10 +162,6 @@ impl Adapter {
         Ok(())
     }
 
-    fn rotate(down: Array) -> Result<PackedRows> {
-        down.rotate()?.pack(Packing::Plain, LinearPrecision::Int8)
-    }
-
     /// `down` is `rank × inputs` and `up` is `outputs × rank`, row-major.
     fn new(
         device: &Device,
@@ -178,7 +185,10 @@ impl Adapter {
         let down_bytes = halves(&mut down.0.iter().copied());
         let up_bytes = halves(&mut up.0.iter().map(|&v| v * scale));
         let rotated = convrot
-            .then(|| Self::rotate(Array::from_f32(device, down.1, down.2, down.0)?))
+            .then(|| {
+                let input = Array::from_f32(device, down.1, down.2, down.0)?;
+                PackedRows::from_down(device, &input.buffer, DType::F32, input.shape())
+            })
             .transpose()?;
         Ok(Self::Fp16 {
             down: device.alloc(down_bytes.len(), Some(&down_bytes))?,
