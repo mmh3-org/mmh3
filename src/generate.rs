@@ -474,7 +474,7 @@ mod tests {
         .map(str::to_owned);
         let dimensions = |args: &[String]| {
             let options = command_options(args, "usage").unwrap();
-            let settings = Settings::parse(&options, args).unwrap();
+            let settings = Settings::read_inputs(&options, args, &[], String::new()).unwrap();
             let shape = output_shape(&options, &settings).unwrap();
             (shape.width, shape.height, shape.frames)
         };

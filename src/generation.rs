@@ -520,6 +520,27 @@ impl Settings {
                 return Err("--dit-weights needs local Metal DiT steps".into());
             }
         }
+        let mut settings = Self::read_inputs(options, arguments, &machines, token)?;
+        let checked = before_lending(&settings)?;
+        settings.workers = machines
+            .into_iter()
+            .map(|(address, units)| {
+                let address = match address {
+                    Some(address) => address,
+                    None => Self::worker_here(options, &settings.token, &cards)?,
+                };
+                Ok(Machine { address, units })
+            })
+            .collect::<Result<_, Box<dyn Error>>>()?;
+        Ok((settings, checked))
+    }
+
+    pub(crate) fn read_inputs(
+        options: &HashMap<&str, &str>,
+        arguments: &[String],
+        machines: &[PlannedMachine],
+        token: String,
+    ) -> Result<Self, Box<dyn Error>> {
         let shift_video = option_float(options, "shift-video", 12.0)?;
         let shift_audio = option_float(options, "shift-audio", 3.0)?;
         if shift_video <= 0.0 || shift_audio <= 0.0 {
@@ -651,7 +672,7 @@ impl Settings {
             })
             .collect();
         let draft_steps = option_number(options, "draft-steps", 0)?;
-        let mut settings = Settings {
+        let settings = Settings {
             shape,
             keyframes,
             references,
@@ -677,18 +698,7 @@ impl Settings {
                 .any(|(_, units)| units & mmh3_core::worker::CAPABILITY_DIT_SHARD != 0),
         )?;
         checkpoint::validate(options, &settings)?;
-        let checked = before_lending(&settings)?;
-        settings.workers = machines
-            .into_iter()
-            .map(|(address, units)| {
-                let address = match address {
-                    Some(address) => address,
-                    None => Self::worker_here(options, &settings.token, &cards)?,
-                };
-                Ok(Machine { address, units })
-            })
-            .collect::<Result<_, Box<dyn Error>>>()?;
-        Ok((settings, checked))
+        Ok(settings)
     }
 }
 
@@ -2214,7 +2224,7 @@ mod tests {
     #[test]
     fn changing_the_step_count_recomputes_the_draft_grid() {
         let options = HashMap::from([("draft-steps", "1"), ("width", "128"), ("height", "64")]);
-        let mut settings = Settings::parse(&options, &[]).unwrap();
+        let mut settings = Settings::read_inputs(&options, &[], &[], String::new()).unwrap();
         assert!(settings.draft_grid(&options, false).unwrap().spatial);
         settings.draft_steps = 0;
         let grid = settings.draft_grid(&options, false).unwrap();
@@ -2260,7 +2270,10 @@ mod tests {
         let options = HashMap::from([("draft-mode", "temporal"), ("draft-steps", "1")]);
         let arguments =
             ["--worker", "localhost:7834", "--worker-units", "steps"].map(str::to_owned);
-        let error = Settings::parse(&options, &arguments).err().unwrap();
+        let (machines, _) = Settings::machines(&options, &arguments).unwrap();
+        let error = Settings::read_inputs(&options, &arguments, &machines, String::new())
+            .err()
+            .unwrap();
         assert!(
             error
                 .to_string()
