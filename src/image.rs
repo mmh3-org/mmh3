@@ -13,7 +13,7 @@ use std::error::Error;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use {
     crate::cli::{option_float, option_number, option_values, parse_options},
-    crate::models::{TEXT_ENCODER_FILE, option_path},
+    crate::models::{DitFiles, TEXT_ENCODER_FILE, option_path},
     mmh3_core::safetensors::SafeTensors,
     mmh3_core::tensor::Tensor,
     std::path::Path,
@@ -449,10 +449,14 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         }
         println!("wrote the context {:?} to {path}", context.shape);
     }
-    let references = encode_references(&options, seed, &references)?;
-    held.make_room(&options, canvas_width * canvas_height)?;
+    let vae_path = option_path(&options, "vae", IMAGE_VAE_FILE)?;
+    let vae = SafeTensors::open(Path::new(&vae_path))?;
+    let references = encode_references(&vae, seed, &references)?;
+    let files = DitFiles::open(&options, "dit", IMAGE_DIT_FILE)?;
+    held.make_room(&options, &files, &vae, canvas_width * canvas_height)?;
 
-    let (mut dit, dit_key) = held.dit(&options)?;
+    let (mut dit, dit_key) = held.dit(&options, &files)?;
+    drop(files);
     let config = dit.config();
     if config.has_audio() || config.step_sigmas.is_empty() {
         return Err(
@@ -488,11 +492,7 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "metal")]
     if let Some(batch) = batch {
         use crate::seeds::{Batch, Sampling};
-        let path = option_path(&options, "vae", IMAGE_VAE_FILE)?;
-        let decoder = load_decoder(
-            &SafeTensors::open(Path::new(&path))?,
-            decoder_precision(&options)?,
-        )?;
+        let decoder = load_decoder(&vae, decoder_precision(&options)?)?;
         let sampling = Sampling {
             full,
             draft,
@@ -537,8 +537,7 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     println!(
         "sampling {canvas_width}×{canvas_height} in {steps} steps, {draft_steps} at half size"
     );
-    let vae_path = option_path(&options, "vae", IMAGE_VAE_FILE)?;
-    let vae_ahead = held.read_decoder_ahead(&vae_path, &options)?;
+    let vae_ahead = held.read_decoder_ahead(&vae, &options)?;
     // Metal refines the prompt once for every step.
     #[cfg(feature = "metal")]
     let prepared = held.with_room(|| dit.prepare_text(&inputs.context))?;
@@ -601,7 +600,7 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     }
 
     let started = Instant::now();
-    let (pixels, timing) = held.decode(&vae_path, &options, &latent, vae_ahead)?;
+    let (pixels, timing) = held.decode(&vae, &options, &latent, vae_ahead)?;
     println!(
         "decoded the picture with {vae_path} in {:.1} s: {timing}",
         started.elapsed().as_secs_f64()
@@ -632,21 +631,21 @@ impl Held {
     fn make_room(
         &mut self,
         options: &std::collections::HashMap<&str, &str>,
+        files: &DitFiles,
+        vae: &SafeTensors,
         pixels: usize,
     ) -> Result<(), Box<dyn Error>> {
         let Held::Kept(table) = self else {
             return Ok(());
         };
-        let dit = SafeTensors::open(Path::new(&option_path(options, "dit", IMAGE_DIT_FILE)?))?;
-        let vae = SafeTensors::open(Path::new(&option_path(options, "vae", IMAGE_VAE_FILE)?))?;
-        let (dit_key, adapters) = crate::resident::dit_key(&dit, options)?;
-        let vae_key = decoder_key(&vae);
+        let (dit_key, adapters) = crate::resident::dit_key(files, options)?;
+        let vae_key = crate::resident::picture_decoder_key(vae);
         let mut models = table.borrow();
         let mut bytes = STEP_ROOM_BASE + STEP_ROOM_PER_PIXEL * pixels;
         let applied = match models.dit_key() {
             Some(kept) if dit_key.builds_on(kept) => kept.adapters.len(),
             _ => {
-                bytes += file_bytes(&dit);
+                bytes += file_bytes(&files.base);
                 0
             }
         };
@@ -654,7 +653,7 @@ impl Held {
             bytes += file_bytes(adapter);
         }
         if !models.has_picture_decoder(vae_key) {
-            bytes += file_bytes(&vae);
+            bytes += file_bytes(vae);
         }
         models.make_room(bytes, &dit_key, vae_key);
         Ok(())
@@ -666,10 +665,11 @@ impl Held {
     fn dit(
         &mut self,
         options: &std::collections::HashMap<&str, &str>,
+        files: &DitFiles,
     ) -> Result<(crate::resident::Dit, Option<crate::resident::DitKey>), Box<dyn Error>> {
         let table = match self {
             Held::Alone => {
-                let dit = crate::models::load_dit(options, "dit", IMAGE_DIT_FILE)?;
+                let dit = crate::models::load_dit_from(options, files)?;
                 return Ok((dit, None));
             }
             Held::Kept(table) => table,
@@ -681,7 +681,7 @@ impl Held {
         {
             return Err("a server keeps the DiT with INT8 linear layers".into());
         }
-        let (dit, key) = table.local_dit(options, IMAGE_DIT_FILE)?;
+        let (dit, key) = table.local_dit(options, files)?;
         Ok((dit, Some(key)))
     }
 
@@ -716,36 +716,30 @@ impl Held {
         }
     }
 
-    /// Starts reading the picture VAE of `path` on a thread of its own, so that the read hides
+    /// Starts reading the picture VAE of `file` on a thread of its own, so that the read hides
     /// behind the steps: it uploads the weights between the steps' calls on the device. A run alone
     /// gets the decoder back through the handle; a server's table keeps it, where the decode finds
     /// it. A read that fails says so and leaves the decode to read again, having cost the steps
     /// nothing.
     fn read_decoder_ahead(
         &mut self,
-        path: &str,
+        file: &SafeTensors,
         options: &std::collections::HashMap<&str, &str>,
     ) -> Result<DecoderAhead, Box<dyn Error>> {
         use crate::resident::Table;
 
         let device = crate::resident::current_device();
-        let path = path.to_owned();
+        let file = file.clone();
         let read: DecoderRead = match self {
             Held::Alone => {
                 let precision = decoder_precision(options)?;
-                Box::new(move || {
-                    let file = SafeTensors::open(Path::new(&path))?;
-                    Ok(Some(load_decoder(&file, precision)?))
-                })
+                Box::new(move || Ok(Some(load_decoder(&file, precision)?)))
             }
             Held::Kept(table) => {
                 let device = table.device();
                 Box::new(move || {
-                    let file = SafeTensors::open(Path::new(&path))?;
-                    let key = decoder_key(&file);
-                    Table::new(device).with_room(|models| {
-                        models.picture_decoder(Path::new(&path), key).map(|_| ())
-                    })?;
+                    Table::new(device)
+                        .with_room(|models| models.picture_decoder(&file).map(|_| ()))?;
                     Ok(None)
                 })
             }
@@ -766,11 +760,11 @@ impl Held {
         Ok(DecoderAhead { thread })
     }
 
-    /// Decodes a latent with the picture VAE of `path` into pixels `[3, 1, height, width]`, with
+    /// Decodes a latent with the picture VAE of `file` into pixels `[3, 1, height, width]`, with
     /// the decoder `ahead` read during the steps or one read here.
     fn decode(
         &mut self,
-        path: &str,
+        file: &SafeTensors,
         options: &std::collections::HashMap<&str, &str>,
         latent: &Tensor,
         ahead: DecoderAhead,
@@ -788,24 +782,20 @@ impl Held {
             Err(_) => (None, DecodeTiming::default()),
         };
         let read = Instant::now();
-        let file = SafeTensors::open(Path::new(path))?;
         let (pixels, decoded, read_back) = match self {
             Held::Alone => {
                 let decoder = match decoder {
                     Some(decoder) => decoder,
-                    None => load_decoder(&file, decoder_precision(options)?)?,
+                    None => load_decoder(file, decoder_precision(options)?)?,
                 };
                 timing.read += read.elapsed().as_secs_f64();
                 decode_timed(&decoder, latent)?
             }
-            Held::Kept(table) => {
-                let key = decoder_key(&file);
-                table.with_room(|models| {
-                    let decoder = models.picture_decoder(Path::new(path), key)?;
-                    timing.read += read.elapsed().as_secs_f64();
-                    decode_timed(decoder, latent)
-                })?
-            }
+            Held::Kept(table) => table.with_room(|models| {
+                let decoder = models.picture_decoder(file)?;
+                timing.read += read.elapsed().as_secs_f64();
+                decode_timed(decoder, latent)
+            })?,
         };
         timing.decoded = decoded;
         timing.read_back = read_back;
@@ -852,18 +842,6 @@ impl std::fmt::Display for DecodeTiming {
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn file_bytes(file: &SafeTensors) -> usize {
     file.tensors().iter().map(|info| info.byte_count()).sum()
-}
-
-/// What a kept picture VAE is: its checkpoint and the tile geometry a picture decodes in.
-#[cfg(any(feature = "cuda", feature = "metal"))]
-fn decoder_key(file: &SafeTensors) -> crate::resident::VideoDecoderKey {
-    use mmh3_core::vae::{DEFAULT_TILE_SIZE, PICTURE_TILE_OVERLAP_MIN};
-
-    (
-        file.local_identity(),
-        DEFAULT_TILE_SIZE,
-        PICTURE_TILE_OVERLAP_MIN,
-    )
 }
 
 /// The precisions a run alone decodes with, which on Metal follow `--attention-precision`.
@@ -929,7 +907,7 @@ fn decode_timed(
 /// with noise mixed in at the conditions' timestep.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 fn encode_references(
-    options: &std::collections::HashMap<&str, &str>,
+    vae: &SafeTensors,
     seed: u64,
     references: &[EditReference],
 ) -> Result<Vec<mmh3_core::dit::inputs::Reference>, Box<dyn Error>> {
@@ -940,12 +918,12 @@ fn encode_references(
         return Ok(Vec::new());
     }
     let started = Instant::now();
-    let path = option_path(options, "vae", IMAGE_VAE_FILE)?;
+    let path = vae.path().display();
     let pictures: Vec<_> = references
         .iter()
         .map(|reference| &reference.encoded)
         .collect();
-    let posteriors = crate::resident::picture_posteriors(Path::new(&path), &pictures)?;
+    let posteriors = crate::resident::picture_posteriors(vae, &pictures)?;
     let mut posterior_noise = NormalSampler::new(seed ^ REFERENCE_POSTERIOR_STREAM);
     let mut noise = NormalSampler::new(seed ^ REFERENCE_NOISE_STREAM);
     let latents: Vec<_> = posteriors

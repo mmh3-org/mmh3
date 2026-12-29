@@ -3,8 +3,10 @@
 use crate::cli::{option_float, option_number};
 #[cfg(feature = "metal")]
 pub use crate::metal::load_dit;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "metal")]
+pub(crate) use crate::metal::load_dit_from;
 use mmh3_core::safetensors::SafeTensors;
+use mmh3_core::worker::{Adapter, Checkpoint};
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -23,6 +25,109 @@ pub const VIDEO_VAE_FILE: &str = "vae/minimax_h3_video_vae_fp16.safetensors";
 pub const VIDEO_VAE_INT8_FILE: &str = "vae/minimax_h3_video_vae_int8_convrot.safetensors";
 pub const AUDIO_VAE_FILE: &str = "vae/minimax_h3_audio_vae_fp32.safetensors";
 pub const TEXT_ENCODER_FILE: &str = "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
+
+/// The model, patch and LoRA used for one generation. Keep the opened files so
+/// the shape, device weights and draft and worker identities always agree.
+pub(crate) struct DitFiles {
+    pub base: SafeTensors,
+    pub patch: Option<SafeTensors>,
+    pub lora: Option<SafeTensors>,
+}
+
+impl DitFiles {
+    #[cfg(any(feature = "cuda", feature = "metal", test))]
+    pub fn open(
+        options: &HashMap<&str, &str>,
+        name: &str,
+        default: &str,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::open_with_dwd(options, name, default, None)
+    }
+
+    pub fn open_with_dwd(
+        options: &HashMap<&str, &str>,
+        name: &str,
+        default: &str,
+        dwd: Option<&SafeTensors>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let open = |path: String| SafeTensors::open(Path::new(&path));
+        let base = open(option_path(options, name, default)?)?;
+        // The same DWD file supplies the DiT patch and the final decoder.
+        let patch = match dwd {
+            Some(file) => Some(file.clone()),
+            None => model_file(options, "patch", &["patches", "loras"])?
+                .map(open)
+                .transpose()?,
+        };
+        let lora = model_file(options, "lora", &["loras"])?
+            .map(open)
+            .transpose()?;
+        Ok(Self { base, patch, lora })
+    }
+
+    pub fn check_versions(&self) -> Result<(), Box<dyn Error>> {
+        self.base.check_version()?;
+        for file in self.patch.iter().chain(&self.lora) {
+            file.check_version()?;
+        }
+        Ok(())
+    }
+
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            role: "dit.h3".to_owned(),
+            digest: crate::worker::digest(&self.base),
+        }
+    }
+
+    pub fn adapters(
+        &self,
+        options: &HashMap<&str, &str>,
+        identify: fn(&SafeTensors) -> u64,
+    ) -> Result<Vec<(SafeTensors, Adapter)>, Box<dyn Error>> {
+        let mut adapters = Vec::new();
+        if let Some(file) = &self.patch {
+            adapters.push((
+                file.clone(),
+                Adapter {
+                    digest: identify(file),
+                    strength: 1.0,
+                    mode: Adapter::ADAPTER,
+                },
+            ));
+        }
+        if let Some(file) = &self.lora {
+            let mode = match options.get("lora-mode").copied().unwrap_or("adapter") {
+                "adapter" => Adapter::ADAPTER,
+                "merge" => Adapter::MERGE,
+                other => {
+                    return Err(format!("--lora-mode must be adapter or merge, not {other}").into());
+                }
+            };
+            let strength = option_float(options, "lora-strength", 1.0)?;
+            adapters.push((
+                file.clone(),
+                Adapter {
+                    digest: identify(file),
+                    strength,
+                    mode,
+                },
+            ));
+        }
+        Ok(adapters)
+    }
+
+    pub fn session_adapters(
+        &self,
+        options: &HashMap<&str, &str>,
+    ) -> Result<Vec<Adapter>, Box<dyn Error>> {
+        Ok(self
+            .adapters(options, crate::worker::digest)?
+            .into_iter()
+            .map(|(_, adapter)| adapter)
+            .collect())
+    }
+}
 
 /// Resolve this on the card that will run the steps, before taking or loading a DiT.
 #[cfg(feature = "cuda")]
@@ -63,22 +168,27 @@ pub fn load_dit(
     name: &str,
     file: &str,
 ) -> Result<mmh3_cuda::dit::CudaDit, Box<dyn Error>> {
+    load_dit_from(options, &DitFiles::open(options, name, file)?)
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn load_dit_from(
+    options: &HashMap<&str, &str>,
+    files: &DitFiles,
+) -> Result<mmh3_cuda::dit::CudaDit, Box<dyn Error>> {
     use std::time::Instant;
 
     let precision = cuda_attention_precision(options)?;
     let started = Instant::now();
-    let path = option_path(options, name, file)?;
-    let mut dit = mmh3_cuda::dit::CudaDit::load_fitting(&SafeTensors::open(Path::new(&path))?, "")?;
+    let path = files.base.path().display();
+    let mut dit = mmh3_cuda::dit::CudaDit::load_fitting(&files.base, "")?;
     dit.set_attention_precision(precision);
     println!("loaded {path} in {:.1} s", started.elapsed().as_secs_f64());
     // NOTE: a patch is a LoRA file whose other tensors replace or add checkpoint tensors, and it
     // applies as adapters at full strength.
-    if let Some(patch) = model_file(options, "patch", &["patches", "loras"])? {
-        let layers = dit.add_lora(
-            &SafeTensors::open(Path::new(&patch))?,
-            1.0,
-            mmh3_cuda::dit::LoraMode::Adapter,
-        )?;
+    if let Some(file) = &files.patch {
+        let patch = file.path().display();
+        let layers = dit.add_lora(file, 1.0, mmh3_cuda::dit::LoraMode::Adapter)?;
         println!("applied {patch} to {layers} layers and tensors");
     }
     if options.get("attention") == Some(&"veda") {
@@ -95,7 +205,8 @@ pub fn load_dit(
             predictor.keep_ratio
         );
     }
-    if let Some(lora) = model_file(options, "lora", &["loras"])? {
+    if let Some(file) = &files.lora {
+        let lora = file.path().display();
         let started = Instant::now();
         let strength = option_float(options, "lora-strength", 1.0)?;
         let mode = match options.get("lora-mode").copied().unwrap_or("adapter") {
@@ -105,7 +216,7 @@ pub fn load_dit(
                 return Err(format!("--lora-mode must be adapter or merge, not {other}").into());
             }
         };
-        let layers = dit.add_lora(&SafeTensors::open(Path::new(&lora))?, strength, mode)?;
+        let layers = dit.add_lora(file, strength, mode)?;
         println!(
             "added {lora} to {layers} layers at strength {strength} in {:.1} s",
             started.elapsed().as_secs_f64()

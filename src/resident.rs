@@ -57,6 +57,17 @@ pub const DEVICES: usize = 1;
 /// A request may ask for another geometry, which is another decoder.
 pub type VideoDecoderKey = (u64, usize, usize);
 
+/// What a kept picture VAE is: its checkpoint and the tile geometry a picture decodes in.
+pub(crate) fn picture_decoder_key(file: &SafeTensors) -> VideoDecoderKey {
+    use mmh3_core::vae::{DEFAULT_TILE_SIZE, PICTURE_TILE_OVERLAP_MIN};
+
+    (
+        file.local_identity(),
+        DEFAULT_TILE_SIZE,
+        PICTURE_TILE_OVERLAP_MIN,
+    )
+}
+
 /// One LoRA or patch a DiT has taken: the file, the strength as the bits of the number so that two
 /// of these compare, and whether it was merged into the weights or kept beside them.
 pub type AdapterKey = (u64, u32, u8);
@@ -77,13 +88,13 @@ impl DitKey {
     }
 }
 
-/// What the DiT of `file` with the adapters `options` asks for is kept under, with those adapters
-/// and the files they come from.
+/// The cache key and ordered adapters for the checkpoints selected for this run.
 pub(crate) fn dit_key(
-    file: &SafeTensors,
+    files: &crate::models::DitFiles,
     options: &HashMap<&str, &str>,
 ) -> Result<(DitKey, Adapters), Box<dyn Error>> {
-    let adapters = wanted_adapters(options)?;
+    let file = &files.base;
+    let adapters = files.adapters(options, SafeTensors::local_identity)?;
     let key = DitKey {
         checkpoint: file.local_identity(),
         adapters: adapters
@@ -96,50 +107,6 @@ pub(crate) fn dit_key(
 
 /// Adapters with the files they come from, in the order they apply.
 type Adapters = Vec<(SafeTensors, mmh3_core::worker::Adapter)>;
-
-/// The patch of `--patch` and the LoRA of `--lora` with the files they come from, in the order they
-/// apply, since they do not commute. A patch applies as adapters at full strength.
-fn wanted_adapters(options: &HashMap<&str, &str>) -> Result<Adapters, Box<dyn Error>> {
-    use crate::models::model_file;
-    use mmh3_core::worker::Adapter;
-
-    let wanted = [
-        (
-            model_file(options, "patch", &["patches", "loras"])?,
-            1.0,
-            "adapter",
-        ),
-        (
-            model_file(options, "lora", &["loras"])?,
-            crate::cli::option_float(options, "lora-strength", 1.0)?,
-            options.get("lora-mode").copied().unwrap_or("adapter"),
-        ),
-    ];
-    let mut adapters = Vec::new();
-    for (path, strength, mode) in wanted {
-        let Some(path) = path else {
-            continue;
-        };
-        let mode = match mode {
-            "adapter" => Adapter::ADAPTER,
-            "merge" => Adapter::MERGE,
-            other => {
-                return Err(format!("--lora-mode must be adapter or merge, not {other}").into());
-            }
-        };
-        let file = SafeTensors::open(Path::new(&path))?;
-        let digest = file.local_identity();
-        adapters.push((
-            file,
-            Adapter {
-                digest,
-                strength,
-                mode,
-            },
-        ));
-    }
-    Ok(adapters)
-}
 
 #[cfg(feature = "cuda")]
 use mmh3_cuda::video_encoder::{CudaVideoEncoder as VideoEncoder, Posterior, Temporal};
@@ -296,15 +263,14 @@ pub(crate) fn encode_prompt(
 
 /// The VAE produces a distribution. Only the caller knows which noise stream to sample it with.
 pub(crate) fn picture_posteriors(
-    path: &Path,
+    file: &SafeTensors,
     pictures: &[&mmh3_core::picture::Picture],
 ) -> Result<Arc<[Posterior]>, Box<dyn Error>> {
     use mmh3_core::vae::{DEFAULT_TILE_SIZE, PICTURE_TILE_OVERLAP_MIN};
 
-    let file = SafeTensors::open(path)?;
     let encode = || -> Result<Arc<[Posterior]>, Box<dyn Error>> {
         let encoder = VideoEncoder::load(
-            &file,
+            file,
             Temporal::Frame,
             DEFAULT_TILE_SIZE,
             PICTURE_TILE_OVERLAP_MIN,
@@ -571,22 +537,20 @@ impl Models {
     ) -> Result<&VideoDecoder, Box<dyn Error>> {
         if self.video_decoder.kept.as_ref().map(|(kept, _)| *kept) != Some(key) {
             self.video_decoder.kept = None;
-            let decoder = self.read_video_decoder(path, key)?;
+            let file = SafeTensors::open_version(path, key.0)?;
+            let decoder = self.read_video_decoder(&file, key)?;
             self.video_decoder.kept = Some((key, decoder));
         }
         self.video_decoder.used = self.touch();
         Ok(&self.video_decoder.kept.as_ref().expect("just loaded").1)
     }
 
-    /// The picture VAE of `path` for the tile geometry `key` names.
-    pub fn picture_decoder(
-        &mut self,
-        path: &Path,
-        key: VideoDecoderKey,
-    ) -> Result<&VideoDecoder, Box<dyn Error>> {
+    /// The picture VAE used by both the reference encoder and the decoder.
+    pub fn picture_decoder(&mut self, file: &SafeTensors) -> Result<&VideoDecoder, Box<dyn Error>> {
+        let key = picture_decoder_key(file);
         if !self.has_picture_decoder(key) {
             self.picture_decoder.kept = None;
-            let decoder = self.read_video_decoder(path, key)?;
+            let decoder = self.read_video_decoder(file, key)?;
             self.picture_decoder.kept = Some((key, decoder));
         }
         self.picture_decoder.used = self.touch();
@@ -598,18 +562,15 @@ impl Models {
         self.picture_decoder.kept.as_ref().map(|(kept, _)| *kept) == Some(key)
     }
 
-    /// Reads the video or picture VAE of `path` for the tile geometry `key` names.
     fn read_video_decoder(
         &mut self,
-        path: &Path,
-        key: VideoDecoderKey,
+        file: &SafeTensors,
+        (_, tile_size, tile_overlap): VideoDecoderKey,
     ) -> Result<VideoDecoder, Box<dyn Error>> {
-        let (identity, tile_size, tile_overlap) = key;
-        let file = SafeTensors::open_version(path, identity)?;
         self.read(|| {
-            load(path, || {
+            load(file.path(), || {
                 #[allow(unused_mut)]
-                let mut decoder = VideoDecoder::load(&file, "", tile_size, tile_overlap)?;
+                let mut decoder = VideoDecoder::load(file, "", tile_size, tile_overlap)?;
                 #[cfg(feature = "metal")]
                 decoder.set_precision(
                     crate::metal::default_linear_precision(),
@@ -1096,15 +1057,15 @@ impl Table {
     pub(crate) fn local_dit(
         &mut self,
         options: &HashMap<&str, &str>,
-        default_file: &str,
+        files: &crate::models::DitFiles,
     ) -> Result<(Dit, DitKey), Box<dyn Error>> {
         #[cfg(feature = "metal")]
         let (linear, attention) = crate::metal::step_precision(options)?;
         #[cfg(feature = "cuda")]
         let attention = crate::models::cuda_attention_precision(options)?;
-        let path = crate::models::option_path(options, "dit", default_file)?;
-        let file = SafeTensors::open(Path::new(&path))?;
-        let (key, adapters) = dit_key(&file, options)?;
+        let file = &files.base;
+        let path = file.path().display();
+        let (key, adapters) = dit_key(files, options)?;
         let mut models = self.borrow();
         // Adapters only ever add, so a kept DiT whose adapters begin this run's takes the rest.
         let (mut dit, applied) = match models.take_dit() {
@@ -1113,10 +1074,10 @@ impl Table {
                 drop(other);
                 let started = Instant::now();
                 #[cfg(feature = "cuda")]
-                let dit = models
-                    .read_fitting(|| Dit::load(&file, ""), || Dit::load_fitting(&file, ""))?;
+                let dit =
+                    models.read_fitting(|| Dit::load(file, ""), || Dit::load_fitting(file, ""))?;
                 #[cfg(feature = "metal")]
-                let dit = models.read(|| Dit::load_fitting(&file, ""))?;
+                let dit = models.read(|| Dit::load_fitting(file, ""))?;
                 println!("loaded {path} in {:.1} s", started.elapsed().as_secs_f64());
                 (dit, 0)
             }
@@ -1445,18 +1406,30 @@ mod tests {
         let write = |file: &std::path::Path, value| {
             write_f32(file, &[("block.alpha", &[1], &[value])], &[]).unwrap();
         };
-        let options = HashMap::from([("lora", path.to_str().unwrap())]);
-        let key = || {
-            let file = SafeTensors::open(&path).unwrap();
-            let (key, _) = super::dit_key(&file, &options).unwrap();
-            (crate::worker::digest(&file), key.adapters[0])
+        let options = HashMap::from([
+            ("dit", path.to_str().unwrap()),
+            ("lora", path.to_str().unwrap()),
+        ]);
+        let open = || crate::models::DitFiles::open(&options, "dit", "").unwrap();
+        let key = |files: &crate::models::DitFiles| {
+            let (key, _) = super::dit_key(files, &options).unwrap();
+            (crate::worker::digest(&files.base), key.adapters[0])
         };
         write(&path, 1.0);
-        let first = key();
-        assert_eq!(first, key());
+        let selected = open();
+        let first = key(&selected);
+        let vae = SafeTensors::open(&path).unwrap();
+        let planned = super::picture_decoder_key(&vae);
+        assert_eq!(first, key(&open()));
         write(&other, 2.0);
         std::fs::rename(&other, &path).unwrap();
-        let second = key();
+        assert_eq!(first, key(&selected));
+        assert_eq!(planned, super::picture_decoder_key(&vae));
+        assert_ne!(
+            planned,
+            super::picture_decoder_key(&SafeTensors::open(&path).unwrap())
+        );
+        let second = key(&open());
         assert_eq!(first.0, second.0);
         assert_ne!(first.1, second.1);
         let previous = std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -1467,7 +1440,7 @@ mod tests {
             .unwrap()
             .set_modified(previous + std::time::Duration::from_secs(1))
             .unwrap();
-        assert_ne!(second.1, key().1);
+        assert_ne!(second.1, key(&open()).1);
     }
 
     use super::{DEVICES, Table, cards, device_count, kept, shared};

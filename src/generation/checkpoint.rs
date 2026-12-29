@@ -1,12 +1,12 @@
 //! Pause before spatial enlargement and re-noising. The VAE sees the clean predictions.
 //! The next diffusion step needs the original noisy audio and its velocity instead.
 
-use super::{SamplingStep, Settings, session_adapters};
-use crate::models::{DIT_FILE, option_path};
+use super::{SamplingStep, Settings};
+use crate::models::DitFiles;
 use mmh3_core::{
     dit::sampler::euler_step,
     random::NormalSampler,
-    safetensors::{DType, SafeTensors, write_f32},
+    safetensors::{DType, SafeTensors, write_f32_with},
     tensor::Tensor,
 };
 use std::{collections::HashMap, error::Error, path::Path};
@@ -89,10 +89,12 @@ fn check_values(name: &str, data: &[f32]) -> Result<(), String> {
 fn metadata(
     options: &HashMap<&str, &str>,
     settings: &Settings,
+    files: &DitFiles,
 ) -> Result<Vec<(&'static str, String)>, Box<dyn Error>> {
-    let path = option_path(options, "dit", DIT_FILE)?;
-    let dit = crate::worker::digest(&SafeTensors::open(Path::new(&path))?);
-    let adapters = session_adapters(options)?
+    files.check_versions()?;
+    let dit = files.checkpoint().digest;
+    let adapters = files
+        .session_adapters(options)?
         .iter()
         .map(|a| format!("{}:{}:{}", a.digest, a.strength, a.mode))
         .collect::<Vec<_>>()
@@ -133,7 +135,7 @@ fn metadata(
         ),
         ("dit", dit.to_string()),
         ("adapters", adapters),
-        ("patch", options.contains_key("patch").to_string()),
+        ("patch", files.patch.is_some().to_string()),
         ("dwd", options.contains_key("dwd").to_string()),
     ])
 }
@@ -151,9 +153,11 @@ impl Draft {
         path: &Path,
         options: &HashMap<&str, &str>,
         settings: &Settings,
+        files: &DitFiles,
         context: &Tensor,
     ) -> Result<(), Box<dyn Error>> {
-        let mut fields = metadata(options, settings)?;
+        check_output(options, path)?;
+        let mut fields = metadata(options, settings, files)?;
         fields.push(("noise", self.noise.checkpoint()));
         let fields = fields
             .iter()
@@ -173,20 +177,25 @@ impl Draft {
             check_values(name, data)?;
         }
         let temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("invalid draft path")?)?;
-        write_f32(temp.path(), &tensors, &fields)?;
+        write_f32_with(|| Ok(temp.as_file()), &tensors, &fields)?;
+        files.check_versions()?;
         temp.persist_noclobber(path)?;
         // Case and Unicode aliases may only resolve to the same file once it exists.
-        if let Err(error) = check_output(options, path) {
-            std::fs::remove_file(path)?;
-            return Err(error);
-        }
-        Ok(())
+        // The path may already belong to someone else. Never unlink it after publication.
+        check_output(options, path).map_err(|error| {
+            format!(
+                "published draft at {} but cannot write preview: {error}",
+                path.display()
+            )
+            .into()
+        })
     }
 
     pub fn load(
         path: &Path,
         options: &HashMap<&str, &str>,
         settings: &Settings,
+        files: &DitFiles,
         text_dim: usize,
     ) -> Result<(Tensor, Self), Box<dyn Error>> {
         let file = SafeTensors::open(path)?;
@@ -196,7 +205,7 @@ impl Draft {
                 .find(|(name, _)| name == key)
                 .map(|(_, value)| value.as_str())
         };
-        for (name, expected) in metadata(options, settings)? {
+        for (name, expected) in metadata(options, settings, files)? {
             if field(name) != Some(&expected) {
                 return Err(format!("draft {name} does not match this generation").into());
             }
@@ -286,6 +295,88 @@ mod tests {
         ])
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_dwd_patch_stays_with_its_decoder_across_a_symlink_swap() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adapter");
+        for (name, value) in [("a", 1.0), ("b", 2.0)] {
+            mmh3_core::safetensors::write_f32(
+                &dir.path().join(name),
+                &[("weight", &[16], &[value; 16])],
+                &[],
+            )
+            .unwrap();
+        }
+        let mut options = options();
+        let settings = Settings::parse(&options, &[]).unwrap();
+        options.insert("dwd", path.to_str().unwrap());
+        symlink("a", &path).unwrap();
+        let decoder = SafeTensors::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink("b", &path).unwrap();
+        let files = DitFiles::open_with_dwd(&options, "dit", "", Some(&decoder)).unwrap();
+        assert!(files.check_versions().is_err());
+        std::fs::remove_file(&path).unwrap();
+        symlink("a", &path).unwrap();
+        files.check_versions().unwrap();
+        assert_eq!(
+            files.patch.as_ref().unwrap().local_identity(),
+            decoder.local_identity()
+        );
+        assert_eq!(
+            files.session_adapters(&options).unwrap()[0].digest,
+            crate::worker::digest(&decoder)
+        );
+        let header = metadata(&options, &settings, &files).unwrap();
+        assert!(header.contains(&("patch", "true".to_owned())));
+        assert!(header.contains(&("dwd", "true".to_owned())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_draft_and_a_worker_share_the_files_opened_for_this_generation() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, value) in [("a", 1.0), ("b", 2.0)] {
+            mmh3_core::safetensors::write_f32(
+                &dir.path().join(name),
+                &[("weight", &[16], &[value; 16])],
+                &[],
+            )
+            .unwrap();
+        }
+        let paths = ["dit", "patch", "lora"].map(|role| dir.path().join(role));
+        let mut options = options();
+        for (role, path) in ["dit", "patch", "lora"].into_iter().zip(&paths) {
+            symlink("a", path).unwrap();
+            options.insert(role, path.to_str().unwrap());
+        }
+        options.insert("lora-strength", "0.75");
+        let settings = Settings::parse(&options, &[]).unwrap();
+        let files = DitFiles::open(&options, "dit", "").unwrap();
+        let expected = metadata(&options, &settings, &files).unwrap();
+        let checkpoint = files.checkpoint();
+        let adapters = files.session_adapters(&options).unwrap();
+        assert_eq!(adapters.len(), 2);
+        assert_eq!(adapters[0].strength, 1.0);
+        assert_eq!(adapters[1].strength, 0.75);
+        for path in &paths {
+            std::fs::remove_file(path).unwrap();
+            symlink("b", path).unwrap();
+            assert!(metadata(&options, &settings, &files).is_err());
+            assert_eq!(files.checkpoint(), checkpoint);
+            assert_eq!(files.session_adapters(&options).unwrap(), adapters);
+            let changed = DitFiles::open(&options, "dit", "").unwrap();
+            assert_ne!(metadata(&options, &settings, &changed).unwrap(), expected);
+            std::fs::remove_file(path).unwrap();
+            symlink("a", path).unwrap();
+            assert!(changed.check_versions().is_err());
+            assert_eq!(metadata(&options, &settings, &files).unwrap(), expected);
+        }
+    }
+
     #[test]
     fn a_saved_draft_continues_the_video_audio_and_noise_exactly() {
         let dir = tempfile::tempdir().unwrap();
@@ -295,6 +386,7 @@ mod tests {
                 let mut options = options();
                 options.insert("draft-mode", mode);
                 options.insert("sampler", sampler);
+                let files = DitFiles::open(&options, "dit", "").unwrap();
                 let settings = Settings::parse(&options, &[]).unwrap();
                 let shape = settings.preview_shape(&options).unwrap();
                 let expected = if mode == "temporal" {
@@ -342,16 +434,43 @@ mod tests {
                 };
                 let finite = draft.audio_velocity[0];
                 draft.audio_velocity[0] = f32::INFINITY;
-                assert!(draft.save(&path, &options, &settings, &context).is_err());
+                assert!(
+                    draft
+                        .save(&path, &options, &settings, &files, &context)
+                        .is_err()
+                );
                 assert!(!path.exists());
                 draft.audio_velocity[0] = finite;
                 let mut alias = options.clone();
                 alias.insert("out", path.to_str().unwrap());
-                assert!(draft.save(&path, &alias, &settings, &context).is_err());
+                assert!(
+                    draft
+                        .save(&path, &alias, &settings, &files, &context)
+                        .is_err()
+                );
                 assert!(!path.exists());
-                draft.save(&path, &options, &settings, &context).unwrap();
-                assert!(draft.save(&path, &options, &settings, &context).is_err());
-                let (loaded, restored) = Draft::load(&path, &options, &settings, 4).unwrap();
+                #[cfg(unix)]
+                {
+                    let late = path.with_extension("late");
+                    let out = path.with_extension("video");
+                    std::os::unix::fs::symlink(&late, &out).unwrap();
+                    alias.insert("out", out.to_str().unwrap());
+                    let error = draft
+                        .save(&late, &alias, &settings, &files, &context)
+                        .unwrap_err();
+                    assert!(error.to_string().contains("published draft"));
+                    assert!(Draft::load(&late, &options, &settings, &files, 4).is_ok());
+                }
+                draft
+                    .save(&path, &options, &settings, &files, &context)
+                    .unwrap();
+                assert!(
+                    draft
+                        .save(&path, &options, &settings, &files, &context)
+                        .is_err()
+                );
+                let (loaded, restored) =
+                    Draft::load(&path, &options, &settings, &files, 4).unwrap();
                 assert_eq!(context, loaded);
                 let (video, audio, mut noise) = draft.finish(&options, &settings).unwrap();
                 let (actual_video, actual_audio, mut actual_noise) =
@@ -362,10 +481,10 @@ mod tests {
                 assert_eq!(actual_video, video);
                 assert_eq!(actual_audio, audio);
                 assert_eq!(actual_noise.samples(128), noise.samples(128));
-                assert!(Draft::load(&path, &options, &settings, 5).is_err());
+                assert!(Draft::load(&path, &options, &settings, &files, 5).is_err());
                 options.insert("seed", "8");
                 let other = Settings::parse(&options, &[]).unwrap();
-                assert!(Draft::load(&path, &options, &other, 4).is_err());
+                assert!(Draft::load(&path, &options, &other, &files, 4).is_err());
             }
         }
     }
