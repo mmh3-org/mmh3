@@ -786,8 +786,8 @@ func metalDispatch(
                     // Older libraries only have the original entry points. Keep the grid
                     // selected with the pipeline so both hosts can submit the same logical tiles.
                     let layout: GridSplit? = switch key {
-                    case "mpp_attention_unmasked_128", "mpp_sparse_attention_128": (2, 128)
-                    case "mpp_int8_inside", "mpp_int8_halves_inside": (4, 256)
+                    case "mpp_attention_unmasked_128", "mpp_attention_unmasked_64", "mpp_sparse_attention_128": (2, 128)
+                    case "mpp_int8_inside", "mpp_int8_halves_inside", "mpp_int8_qkv_per_head_64": (4, 256)
                     case "mpp_int8_qkv_inside": (2, 256)
                     default: nil
                     }
