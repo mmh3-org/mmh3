@@ -14,7 +14,7 @@ pub fn Buffer.reshape(b: Buffer, rows: u64, cols: u64) -> Buffer fails { Problem
 }
 
 pub struct Tensor {
-    shape: Vec<u64>, dtype: str, offset: u64, bytes: u64, file: u64 = 0
+    shape: Vec<u64>, dtype: str, offset: u64, bytes: u64, file: u64 = 0, scale: f32 = 1.0
 }
 
 pub enum Source {
@@ -35,14 +35,13 @@ pub enum Op {
 
 pub struct Graph {
     tensors: Map<str, Tensor>
-    scales: Map<str, f32>
     ops: Vec<Op>
     last: Vec<u64>
     priv bound: Map<str, Buffer>
 }
 
 pub fn Graph.new() -> Graph {
-    Graph { tensors: Map.new(), scales: Map.new(), ops: [], last: [], bound: Map.new() }
+    Graph { tensors: Map.new(), ops: [], last: [], bound: Map.new() }
 }
 
 pub fn Graph.has(g: Graph, name: str) -> bool { g.tensors.contains(name) }

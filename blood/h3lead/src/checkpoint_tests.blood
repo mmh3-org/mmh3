@@ -48,3 +48,19 @@ test "FastH3 supplies a new ConvRot gate with scales and no layout tensor" {
         assert rejected_patch(gate_base()?,wrong_shape)?
     }
 }
+
+test "LoRA coefficients follow the registered up tensor across replacements" {
+    provide { std.sys.MemFs } {
+        let source = r#"{"diffusion_model.blocks.0.attn.qkv_proj.alpha":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight":{"dtype":"F16","shape":[2,256],"data_offsets":[4,1028]},"diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight":{"dtype":"F16","shape":[1536,2],"data_offsets":[1028,7172]}}"#
+        let g = gate_base()?
+        let h = h3file.parse(source,0,7172)?
+        std.sys.Fs.write("patch",[0,0,128,63])?
+        let fd = std.sys.Fs.open("patch",.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for strength in [0.5f32,0.0,-1.0,2.0] {
+            adapter_from(mut g,h,1,fd,strength)?
+            assert g.spec("lora.blocks.0.attn.qkv_proj.down")?.scale == 1.0
+            assert g.spec("lora.blocks.0.attn.qkv_proj.up")?.scale == strength/2.0
+        }
+    }
+}

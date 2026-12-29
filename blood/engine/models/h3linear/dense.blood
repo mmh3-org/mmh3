@@ -29,7 +29,7 @@ fn slabs(mut g: h3graph.Graph, x: h3graph.Buffer, w: h3graph.Buffer, code: u32, 
 fn half_weight(mut g: h3graph.Graph, key: str) -> h3graph.Buffer fails { h3graph.Problem } {
     let x = g.weight(key)?
     let code = g.value_code(key)?
-    let scale = g.scales.lookup(key) ?? 1.0
+    let scale = g.spec(key)?.scale
     if code == 1 && scale == 1.0 { return x }
     let out = g.bind(x.rows, x.cols, x.len() * 2, .Empty)?
     g.run("scaled_half_weight", [x, out], [x.len().to_u32(), code, scale.to_bits()], x.len(), false)?

@@ -82,8 +82,12 @@ pub fn checkpoint_from(fd: std.os.Fd) -> h3file.Index needs { std.sys.Fs } fails
 }
 
 pub fn register(mut g: h3graph.Graph, name: str, t: h3file.Tensor, file: u64) fails { h3graph.Problem } {
+    register_scaled(mut g, name, t, file, 1.0)?
+}
+
+priv fn register_scaled(mut g: h3graph.Graph, name: str, t: h3file.Tensor, file: u64, scale: f32) fails { h3graph.Problem } {
     if g.has(name) && g.shape(name)? != t.shape { fail h3graph.Problem { message: "patch shape mismatch for $name" } }
-    g.tensors.insert(name.clone(), h3graph.Tensor { shape: t.shape.clone(), dtype: t.dtype.clone(), file, offset: t.offset, bytes: t.length })
+    g.tensors.insert(name.clone(), h3graph.Tensor { shape: t.shape.clone(), dtype: t.dtype.clone(), file, offset: t.offset, bytes: t.length, scale })
 }
 
 // fasth3_vsa_patch.py rotates the new gate like its block's QKV but writes only
@@ -127,8 +131,7 @@ fn adapter_from(mut g: h3graph.Graph, h: h3file.Index, id: u64, fd: std.os.Fd, s
             let scale = strength * alpha[0] / t.shape[0].to_f32()
             if !(scale.abs() <= std.f32.MAX) { fail h3graph.Problem { message: "invalid scale for $layer" } }
             register(mut g, "lora.${layer}.down", t, id)?
-            register(mut g, "lora.${layer}.up", up, id)?
-            if scale != 1.0 { g.scales.insert("lora.${layer}.up", scale) }
+            register_scaled(mut g, "lora.${layer}.up", up, id, scale)?
         } else {
             if t.dtype == "I8" && key.ends_with(".weight") {
                 let stem = key[0..key.len() - 7]

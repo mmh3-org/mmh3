@@ -58,7 +58,10 @@ fn addend(mut g: h3graph.Graph, x: h3graph.Buffer, down: str, up: str, mode: Pre
         let d = g.array(down)?
         let u = g.array(up)?
         let mid = g.matmul(x, d)?
-        return g.matmul(mid, u)?
+        let result = g.matmul(mid, u)?
+        let scale = g.spec(up)?.scale
+        if scale == 1.0 { return result }
+        return g.unary(result, 0, scale)?
     }
     let d = half_weight(mut g, down)?
     let u = half_weight(mut g, up)?

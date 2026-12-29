@@ -56,3 +56,28 @@ test "a rank reads only its columns of the three projections" {
     }
     assert (try project_heads(mut g,x,"qkv",9,4,2,3)) is .Err(_)
 }
+
+test "all three head ranges use the coefficient of the original up projection" {
+    let g = h3graph.Graph.new()
+    let n = 3*4*128u64
+    conv(mut g,"qkv",n,256)
+    tensor(mut g,"lora.qkv.down","F16",16,256)
+    let scale: f32 = -0.25
+    g.tensors.insert("lora.qkv.up",h3graph.Tensor { shape: [n,16], dtype: "F16", offset: 96, bytes: n*32, file: 7, scale })
+    let x = g.empty(5,256)?
+    let _ = project_heads(mut g,x,"qkv",9,4,1,2)?
+    for j in 0..3 {
+        let up = g.spec("lora.qkv.heads_$j.up")?
+        assert up.file == 7 && up.offset == 96+(j*4+1)*128*32 && up.bytes == 256*32 && up.scale == scale
+    }
+    let converted: u64 = 0
+    for op in g.ops {
+        if op is .Kernel { name, params, .. } {
+            if name == "scaled_half_weight" {
+                assert params == [4096u32,1u32,scale.to_bits()]
+                converted += 1
+            }
+        }
+    }
+    assert converted == 3
+}

@@ -108,8 +108,7 @@ test "narrow INT8 projections give each complete or partial 64 by 32 tile its ow
 
 test "scale and convert directly from checkpoint storage" {
     let g = h3graph.Graph.new()
-    tensor(mut g, "up", "BF16", 16, 32)
-    g.scales.insert("up", 0.5)
+    g.tensors.insert("up", h3graph.Tensor { shape: [16,32], dtype: "BF16", offset: 0, bytes: 1024, scale: 0.5 })
     let w = half_weight(mut g, "up")?
     assert w.rows == 16 && w.cols == 32 && w.bytes == 1024
     assert g.ops.len() == 3
@@ -353,4 +352,28 @@ test "ineligible QKV appends nothing" {
     let packed = g.ops.len()
     assert prepacked_qkv(mut g, p, "qkv", 2, norm, norm, 1e-5, .None)?.is_none()
     assert g.ops.len() == packed
+}
+
+test "FP32 adapter products apply their coefficient after both matrix products" {
+    for mode in [Precision.Fp32,Precision.MpsFp16] {
+        let g = h3graph.Graph.new()
+        conv(mut g,"q",64,256)
+        tensor(mut g,"lora.q.down","F16",8,256)
+        let scale: f32 = 0.5
+        g.tensors.insert("lora.q.up",h3graph.Tensor { shape: [64,8], dtype: "F16", offset: 0, bytes: 1024, scale })
+        let x = g.empty(3,256)?
+        let _ = project(mut g,x,"q",mode,false)?
+        let product: Option<h3graph.Buffer> = .None
+        let scaled: Option<h3graph.Buffer> = .None
+        for op in g.ops {
+            if op is .Product { w, out, .. } && w.rows == 64 && w.cols == 8 { product = .Some(out) }
+            if op is .Kernel { name, args, params, .. } && name == "unary_op" {
+                assert product == .Some(args[0]) && params == [192u32,0u32,scale.to_bits()]
+                scaled = .Some(args[1])
+            }
+        }
+        let .Kernel { name, args, .. } = g.ops[g.ops.len()-1] else { assert false; return }
+        if mode == .Fp32 { assert name == "binary_op" && scaled == .Some(args[1]) }
+        else { assert name == "finish_linear" && scaled == .Some(args[4]) }
+    }
 }
