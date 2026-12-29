@@ -405,13 +405,14 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
         _Pragma("clang loop unroll(full)") for (short part = 0; part < D / FRAGMENT; ++part)
             saved[part] = load_fragment<true>(queries + part * FRAGMENT, q_stride, mine, at);
     }
-    const int limit = causal ? min(count, (block + 1) * ATTENTION_QUERIES) : count;
+    const int prefix = count - rows;
+    const int limit = causal ? min(count, prefix + (block + 1) * ATTENTION_QUERIES) : count;
     AttentionState<D> state;
     for (int base = 0; base < limit; base += ATTENTION_KEYS) {
         device const half *keys = k + (base * kv_heads + kv_head) * D;
         device const half *values = v + (base * kv_heads + kv_head) * D;
         const int length = min(ATTENTION_KEYS, count - base);
-        auto seen = [&](int row, int key) { return !causal || base + key <= first + row; };
+        auto seen = [&](int row, int key) { return !causal || base + key <= prefix + first + row; };
         auto attend = [&](thread const auto &scores) {
             if (length == ATTENTION_KEYS && mine >= FRAGMENT)
                 state.template attend<false>(scores, mine, values, kv_stride, length, scale_log2,
@@ -823,31 +824,27 @@ INT8_PRODUCT(mpp_int8_short, false, false, true)
 INT8_PRODUCT(mpp_int8_halves_short, false, true, true)
 #undef INT8_PRODUCT
 
-// Fused INT8 qkv_proj + per-head Q/K RMSNorm + RoPE + FP16 packing for 128-dim heads.
-// Each 128 × 128 output tile is one complete attention head (`tensor = col_tile / heads`,
-// `head = col_tile % heads`), so V writes FP16 directly from registers and Q/K normalize and
-// rotate 16 rows at a time in 16 KB of threadgroup memory without writing the FP32 qkv matrix.
-[[kernel, max_total_threads_per_threadgroup(256)]] void mpp_int8_qkv_inside(
-    device int8_t *a [[buffer(0)]], device int8_t *b [[buffer(1)]],
-    device const float *scales [[buffer(2)]], device const float *outputs [[buffer(3)]],
-    device const float *bias [[buffer(4)]], device float *mid [[buffer(5)]],
-    device half *up [[buffer(6)]], device const float *q_norm [[buffer(7)]],
-    device const float *k_norm [[buffer(8)]], device const float *angles [[buffer(9)]],
-    device half *q [[buffer(10)]], device half *k [[buffer(11)]], device half *v [[buffer(12)]],
-    constant uint *p [[buffer(13)]], uint g [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+// DiT stores [3, heads, 128]. DWD stores [heads, 3, 64], so its 128-column
+// tiles contain adjacent pairs of the sequence Q0 K0 V0 Q1 K1 V1.
+template <bool PER_HEAD>
+void qkv_product(device int8_t *a, device int8_t *b, device const float *scales,
+                 device const float *outputs, device const float *bias, device float *mid,
+                 device half *up, device const float *q_norm, device const float *k_norm,
+                 device const float *angles, device half *q, device half *k, device half *v,
+                 constant uint *p, threadgroup float (&head_tile)[2][FRAGMENT][128], uint g,
+                 uint simd, uint lane) {
     constexpr int GROUP_COLUMNS = PRODUCT_TILE / PRODUCT_GROUP_COLS;
-    threadgroup float head_tile[2][FRAGMENT][128];
+    constexpr int DIM = PER_HEAD ? 64 : 128, PER_TILE = 128 / DIM;
 
-    const int M = int(p[0]), heads = int(p[1]), K = int(p[2]), rank = int(p[4]);
+    const int M = int(p[0]), columns = int(p[1]), K = int(p[2]), rank = int(p[4]);
     const uint flags = p[3];
-    const int N = 3 * heads * 128;
-    const int tiles = 3 * heads;
+    const int N = 3 * columns * 128;
+    const int tiles = 3 * columns;
     const int row_tiles = (M + PRODUCT_TILE - 1) / PRODUCT_TILE, BAND = max(int(p[5]), 1);
     const int band = int(g) / (BAND * tiles), in_band = int(g) % (BAND * tiles);
     const int band_rows = min(BAND, row_tiles - band * BAND);
     const int col_tile = in_band / band_rows;
-    const int tensor = col_tile / heads, head = col_tile % heads;
+    const int heads = columns * PER_TILE;
     const int row_group = int(simd / GROUP_COLUMNS), col_group = int(simd % GROUP_COLUMNS);
     const int own_row =
         (band * BAND + in_band % band_rows) * PRODUCT_TILE + row_group * PRODUCT_GROUP_ROWS;
@@ -891,7 +888,9 @@ INT8_PRODUCT(mpp_int8_halves_short, false, true, true)
             lora_up<true>(result, mid, up, rank, row, col, rows, cols, at, FRAGMENT);
     }
 
-    if (tensor == 2) {
+    // Only a planar tile can contain V alone and skip the exchange in threadgroup memory.
+    if (!PER_HEAD && col_tile >= 2 * columns) {
+        const int head = col_tile - 2 * columns;
         _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m) {
             _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n) {
                 _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
@@ -912,8 +911,6 @@ INT8_PRODUCT(mpp_int8_halves_short, false, true, true)
 
     const uint pairs = p[6];
     const float epsilon = as_type<float>(p[7]);
-    device const float *norm_w = tensor == 0 ? q_norm : k_norm;
-    device half *out = tensor == 0 ? q : k;
     for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m) {
         _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n) {
             _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
@@ -926,45 +923,72 @@ INT8_PRODUCT(mpp_int8_halves_short, false, true, true)
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int rr = 0; rr < 4; ++rr) {
-            const int local_r = col_group * 4 + rr;
+        for (int rr = 0; rr < 4 * PER_TILE; ++rr) {
+            const int local_r = col_group * 4 + rr / PER_TILE;
             const int r = row + m * FRAGMENT + local_r;
-            if (r >= own_row && r < M) {
-                float x[4], squares = 0.0f;
-                for (uint c = 0; c < 4; ++c) {
-                    const uint d = lane + c * 32;
-                    x[c] = head_tile[row_group][local_r][d];
-                    squares += x[c] * x[c];
-                }
-                const float inverse = rsqrt(simd_sum(squares) / 128.0f + epsilon);
-                for (uint c = 0; c < 4; ++c)
-                    x[c] *= inverse * norm_w[lane + c * 32];
+            if (r < own_row || r >= M)
+                continue;
+
+            const int part = rr % PER_TILE;
+            const int segment = col_tile * PER_TILE + part;
+            const int tensor = PER_HEAD ? segment % 3 : segment / heads;
+            const int head = PER_HEAD ? segment / 3 : segment % heads;
+            threadgroup float *values = head_tile[row_group][local_r] + part * DIM;
+            float x[DIM / 32], squares = 0.0f;
+            // Keep the accumulation order of attention_inputs. Reassociating the two
+            // squares of a 64-wide head can change an FP16 result at a rounding boundary.
+            for (uint c = 0; c < DIM / 32; ++c) {
+                x[c] = values[lane + c * 32];
+                squares += x[c] * x[c];
+            }
+            if (tensor != 2) {
+                const float inverse = rsqrt(simd_sum(squares) / float(DIM) + epsilon);
+                device const float *weight = tensor == 0 ? q_norm : k_norm;
+                for (uint c = 0; c < DIM / 32; ++c)
+                    x[c] *= inverse * weight[lane + c * 32];
                 if (pairs) {
-                    for (uint c = 0; c < 4; ++c)
-                        head_tile[row_group][local_r][lane + c * 32] = x[c];
+                    for (uint c = 0; c < DIM / 32; ++c)
+                        values[lane + c * 32] = x[c];
                     simdgroup_barrier(mem_flags::mem_threadgroup);
-                    for (uint c = 0; c < 4; ++c) {
+                    for (uint c = 0; c < DIM / 32; ++c) {
                         const uint d = lane + c * 32, pair = d % pairs;
                         if (d >= 2 * pairs)
                             continue;
                         const float angle = angles[size_t(r) * size_t(pairs) + pair];
-                        const float first = head_tile[row_group][local_r][pair];
-                        const float second = head_tile[row_group][local_r][pair + pairs];
+                        const float first = values[pair], second = values[pair + pairs];
                         x[c] = d < pairs ? first * cos(angle) - second * sin(angle)
                                          : first * sin(angle) + second * cos(angle);
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
-                const size_t base = (size_t(r) * size_t(heads) + size_t(head)) * 128;
-                for (uint c = 0; c < 4; ++c) {
-                    const uint d = lane + c * 32;
-                    out[base + d] = half(x[c]);
-                }
             }
+            device half *out = tensor == 0 ? q : tensor == 1 ? k : v;
+            const size_t base = (size_t(r) * size_t(heads) + size_t(head)) * DIM;
+            for (uint c = 0; c < DIM / 32; ++c)
+                out[base + lane + c * 32] = half(x[c]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+#define QKV_PRODUCT(NAME, PER_HEAD)                                                                \
+    [[kernel, max_total_threads_per_threadgroup(256)]] void NAME(                                  \
+        device int8_t *a [[buffer(0)]], device int8_t *b [[buffer(1)]],                            \
+        device const float *scales [[buffer(2)]], device const float *outputs [[buffer(3)]],       \
+        device const float *bias [[buffer(4)]], device float *mid [[buffer(5)]],                   \
+        device half *up [[buffer(6)]], device const float *q_norm [[buffer(7)]],                   \
+        device const float *k_norm [[buffer(8)]], device const float *angles [[buffer(9)]],        \
+        device half *q [[buffer(10)]], device half *k [[buffer(11)]],                              \
+        device half *v [[buffer(12)]], constant uint *p [[buffer(13)]],                            \
+        uint g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],     \
+        uint lane [[thread_index_in_simdgroup]]) {                                                 \
+        threadgroup float head_tile[2][FRAGMENT][128];                                             \
+        qkv_product<PER_HEAD>(a, b, scales, outputs, bias, mid, up, q_norm, k_norm, angles, q, k,  \
+                              v, p, head_tile, g, simd, lane);                                     \
+    }
+QKV_PRODUCT(mpp_int8_qkv_inside, false)
+QKV_PRODUCT(mpp_int8_qkv_per_head_64, true)
+#undef QKV_PRODUCT
 
 // A convolution of the video VAE's encoder as a product over im2col rows that are never written:
 // each SIMD group reads the taps of its output pixels straight from the FP16 activation

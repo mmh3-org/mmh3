@@ -1224,7 +1224,7 @@ fn encode_local_prompt(
     pictures: &[&mmh3_core::picture::Picture],
     clips: &[Vec<Tensor>],
 ) -> Result<(Tensor, Vec<mmh3_core::dit::timestep::Modality>), Box<dyn Error>> {
-    use crate::resident::{ContextKey, ContextPicture, encode_prompt};
+    use crate::resident::{ContextKey, ContextPicture, PromptInput, encode_prompt};
     use mmh3_core::tokenizer::Tokenizer;
     use mmh3_core::vision::vision_prompt;
     #[cfg(feature = "cuda")]
@@ -1250,36 +1250,27 @@ fn encode_local_prompt(
         attention,
         ..ContextKey::text(file.local_identity(), tokens.to_vec())
     });
-    encode_prompt(
-        &file,
-        key,
-        options,
-        || {
-            let mut embeddings = Vec::new();
-            if !pictures.is_empty() || !clips.is_empty() {
-                #[allow(unused_mut)]
-                let mut vision = VisionEncoder::load(&file)?;
-                #[cfg(feature = "metal")]
-                vision.set_precision(crate::metal::default_linear_precision(), attention)?;
-                for picture in pictures {
-                    embeddings.push(vision.encode(&picture.to_tensor())?);
-                }
-                for blocks in clips {
-                    for [first, second] in blocks.as_chunks::<2>().0 {
-                        embeddings.push(vision.encode_frames(first, second)?);
-                    }
+    let input = prompt
+        .as_ref()
+        .map_or(PromptInput::Text(tokens), PromptInput::Vision);
+    encode_prompt(&file, key, options, input, || {
+        let mut embeddings = Vec::new();
+        if !pictures.is_empty() || !clips.is_empty() {
+            #[allow(unused_mut)]
+            let mut vision = VisionEncoder::load(&file)?;
+            #[cfg(feature = "metal")]
+            vision.set_precision(crate::metal::default_linear_precision(), attention)?;
+            for picture in pictures {
+                embeddings.push(vision.encode(&picture.to_tensor())?);
+            }
+            for blocks in clips {
+                for [first, second] in blocks.as_chunks::<2>().0 {
+                    embeddings.push(vision.encode_frames(first, second)?);
                 }
             }
-            Ok(embeddings)
-        },
-        |encoder, embeddings| {
-            let Some(prompt) = &prompt else {
-                return Ok((encoder.encode(tokens, &[])?.context, Vec::new()));
-            };
-            let context = encoder.encode_prompt(prompt, embeddings, &[])?.context;
-            Ok((context, prompt.modalities.clone()))
-        },
-    )
+        }
+        Ok(embeddings)
+    })
 }
 
 /// Asks the first worker that holds the text encoder, or returns `None` so the caller encodes here.
@@ -1609,6 +1600,23 @@ fn prepare_after_prompt(
     }
 }
 
+// The first rank refines all the text. Only move boundaries that cross the prompt or
+// would leave a rank empty, keeping the independently measured head ranges intact.
+fn keep_prompt_together(shard: &mut mmh3_core::shard::Shard, text: usize) -> Option<()> {
+    let total = shard.tokens.last()?.end;
+    if total.checked_sub(text)? < shard.ranks() - 1
+        || shard.heads.iter().any(std::ops::Range::is_empty)
+    {
+        return None;
+    }
+    for rank in 1..shard.ranks() {
+        let boundary = shard.tokens[rank].start.max(text + (rank - 1));
+        shard.tokens[rank - 1].end = boundary;
+        shard.tokens[rank].start = boundary;
+    }
+    Some(())
+}
+
 /// The first worker that can take a share of the DiT, or `None` to keep the whole step here.
 #[allow(clippy::too_many_arguments)]
 fn shard_target(
@@ -1710,7 +1718,8 @@ fn shard_target(
         shift_video: settings.shift_video,
         shift_audio: settings.shift_audio,
     };
-    let tokens = PackedLayout::for_inputs(&inputs).len();
+    let layout = PackedLayout::for_inputs(&inputs);
+    let tokens = layout.len();
     let shape = |dimensions: &[usize]| -> Vec<u32> {
         dimensions.iter().map(|value| *value as u32).collect()
     };
@@ -1733,7 +1742,7 @@ fn shard_target(
             },
         )
         .collect();
-    let shard = if measured.iter().all(Option::is_some) && ranks > 0 {
+    let mut shard = if measured.iter().all(Option::is_some) && ranks > 0 {
         let say = |what: &str, weights: &[f64]| {
             format!(
                 "{what} {}",
@@ -1754,6 +1763,12 @@ fn shard_target(
         println!("every machine takes the same share, since none of them measures itself");
         Shard::even(0, ranks, tokens, config.heads, 1)
     };
+    keep_prompt_together(
+        &mut shard,
+        layout
+            .segment(mmh3_core::dit::layout::SegmentKind::Text)
+            .end,
+    )?;
     let spans: Vec<mmh3_core::worker::ShardSpan> = shard
         .tokens
         .iter()
@@ -1872,6 +1887,24 @@ fn attention_precision(_options: &HashMap<&str, &str>) -> u8 {
 mod sampling_tests {
     use super::*;
     use mmh3_core::random::NormalSampler;
+
+    #[test]
+    fn the_prompt_stays_on_rank_zero_without_rebalancing_heads() {
+        use mmh3_core::shard::Shard;
+
+        let mut split = Shard::weighted(0, &[1.0, 4.0], &[3.0, 1.0], 622, 56, 1);
+        assert_eq!(split.tokens[0], 0..124);
+        keep_prompt_together(&mut split, 128).unwrap();
+        assert_eq!(split.tokens, [0..128, 128..622]);
+        assert_eq!(split.heads, [0..42, 42..56]);
+
+        let mut equal = Shard::even(0, 3, 300, 56, 1);
+        keep_prompt_together(&mut equal, 64).unwrap();
+        assert_eq!(equal.tokens, [0..100, 100..200, 200..300]);
+        keep_prompt_together(&mut equal, 280).unwrap();
+        assert_eq!(equal.tokens, [0..280, 280..281, 281..300]);
+        assert!(keep_prompt_together(&mut equal, 299).is_none());
+    }
 
     #[test]
     fn the_draft_expands_before_audio_uses_the_next_random_values() {

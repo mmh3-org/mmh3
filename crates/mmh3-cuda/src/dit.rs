@@ -2464,6 +2464,13 @@ impl CudaDit {
         let text_tokens = inputs.context.shape[0];
         let layout = PackedLayout::for_inputs(inputs);
         let tokens = layout.len();
+        if let Some(context) = &context
+            && !context.shard.covers(tokens, config.heads)
+        {
+            return Err(Error::Model(
+                "a shard that does not cover the step".to_owned(),
+            ));
+        }
         // The rows this rank carries through the blocks. Without a shard that is every row, and the
         // block loop below does not know the difference.
         let rows = match &context {
@@ -2475,13 +2482,6 @@ impl CudaDit {
             None => 0..config.heads,
         };
         if let Some(context) = &context {
-            if context.shard.tokens.iter().map(Range::len).sum::<usize>() != tokens
-                || context.shard.heads.iter().map(Range::len).sum::<usize>() != config.heads
-            {
-                return Err(Error::Model(
-                    "a shard that does not cover the step".to_owned(),
-                ));
-            }
             if !capture.is_empty() {
                 return Err(Error::Model(
                     "a sharded step cannot capture blocks".to_owned(),

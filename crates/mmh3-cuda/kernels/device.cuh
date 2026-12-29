@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cuda_runtime.h>
+#include <map>
 #include <mutex>
 
 // What a launch has to know about the device it is going for. The opt-in shared memory a kernel
@@ -32,7 +33,8 @@ struct Mmh3SharedMemory {
     std::atomic<int> configured[MMH3_MAX_DEVICES];
 };
 
-// Gives `kernel` the shared memory it asks for, once per device.
+// Blood can select any visible CUDA ordinal. Beyond the Rust device table the
+// fixed-size request remains valid, but there is no slot to cache the result.
 //
 // NOTE: two threads reaching an unconfigured device set the same attribute to the same value, and
 // the driver takes it as many times as it is given, so the slot needs no lock.
@@ -40,15 +42,18 @@ template <typename Kernel>
 inline cudaError_t mmh3_configure_shared_memory(Mmh3SharedMemory &state, Kernel kernel,
                                                 int shared_bytes) {
     const int device = mmh3_current_device();
-    if (device < 0 || device >= MMH3_MAX_DEVICES) {
+    if (device < 0) {
         return cudaErrorInvalidDevice;
     }
-    if (const int kept = state.configured[device].load(std::memory_order_relaxed); kept != 0) {
+    auto *slot = device < MMH3_MAX_DEVICES ? &state.configured[device] : nullptr;
+    if (const int kept = slot ? slot->load(std::memory_order_relaxed) : 0; kept != 0) {
         return static_cast<cudaError_t>(kept - 1);
     }
     const cudaError_t status =
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
-    state.configured[device].store(static_cast<int>(status) + 1, std::memory_order_relaxed);
+    if (slot) {
+        slot->store(static_cast<int>(status) + 1, std::memory_order_relaxed);
+    }
     return status;
 }
 
@@ -57,7 +62,7 @@ inline cudaError_t mmh3_configure_shared_memory(Mmh3SharedMemory &state, Kernel 
 // smaller one another launch set, and the lock keeps two launches from setting it out of order.
 struct Mmh3SharedMemoryLimit {
     std::mutex mutex;
-    size_t configured[MMH3_MAX_DEVICES] = {};
+    std::map<int, size_t> configured;
 };
 
 // Raises `kernel`'s shared memory on this thread's device to `shared_bytes` where it is lower.
@@ -65,17 +70,30 @@ template <typename Kernel>
 inline cudaError_t mmh3_raise_shared_memory(Mmh3SharedMemoryLimit &state, Kernel kernel,
                                             size_t shared_bytes) {
     const int device = mmh3_current_device();
-    if (device < 0 || device >= MMH3_MAX_DEVICES) {
+    if (device < 0) {
         return cudaErrorInvalidDevice;
     }
     const std::lock_guard<std::mutex> lock(state.mutex);
-    if (shared_bytes <= state.configured[device]) {
+    auto entry = state.configured.find(device);
+    if (entry == state.configured.end()) {
+        // Static arrays share the default 48 KiB with the launch's dynamic allocation.
+        // Their size can differ between kernels and between device architectures.
+        cudaFuncAttributes attributes{};
+        const cudaError_t status = cudaFuncGetAttributes(&attributes, kernel);
+        if (status != cudaSuccess) {
+            return status;
+        }
+        constexpr size_t limit = 48 * 1024;
+        const size_t used = attributes.sharedSizeBytes;
+        entry = state.configured.emplace(device, used < limit ? limit - used : 0).first;
+    }
+    if (shared_bytes <= entry->second) {
         return cudaSuccess;
     }
     const cudaError_t status = cudaFuncSetAttribute(
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared_bytes));
     if (status == cudaSuccess) {
-        state.configured[device] = shared_bytes;
+        entry->second = shared_bytes;
     }
     return status;
 }

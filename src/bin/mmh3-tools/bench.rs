@@ -2,6 +2,7 @@
 
 use crate::USAGE;
 use mmh3::cli::{option_number, parse_options};
+use mmh3_cuda::bench::UNAVAILABLE;
 use std::error::Error;
 
 pub(crate) fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
@@ -14,6 +15,17 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         Some("encoder") => bench_encoder(&arguments[1..]),
         _ => Err(USAGE.into()),
     }
+}
+
+fn runs(
+    options: &std::collections::HashMap<&str, &str>,
+    default: usize,
+) -> Result<usize, Box<dyn Error>> {
+    let n = option_number(options, "iterations", default)?;
+    if !(1..=i32::MAX as usize).contains(&n) {
+        return Err(format!("--iterations must be between 1 and {}", i32::MAX).into());
+    }
+    Ok(n)
 }
 
 /// Output and input features of the four linear layers in every DiT block.
@@ -36,7 +48,7 @@ fn bench_gemm(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         USAGE,
     )?;
     let tokens = option_number(&options, "tokens", 38_710)?;
-    let iterations = option_number(&options, "iterations", 10)?;
+    let iterations = runs(&options, 10)?;
     mmh3_cuda::use_tma_on_this_thread(!options.contains_key("no-tma"));
     let kinds = match options.get("kinds") {
         Some(list) => list
@@ -76,10 +88,11 @@ fn bench_gemm(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                         *seconds += timing.milliseconds as f64 * DIT_BLOCK_COUNT as f64 / 1e3;
                     }
                 }
-                Err(error) => {
+                Err(error) if error.code == UNAVAILABLE => {
                     println!("{label} {}", error.message);
                     *total = None;
                 }
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -97,8 +110,12 @@ fn bench_gemm(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 fn bench_memory(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let options = parse_options(arguments, &["megabytes", "iterations"], &[], USAGE)?;
     let megabytes = option_number(&options, "megabytes", 2048)?;
-    let iterations = option_number(&options, "iterations", 20)?;
-    let bandwidth = mmh3_cuda::bench::memory_copy(megabytes << 20, iterations)?;
+    let iterations = runs(&options, 20)?;
+    let bytes = megabytes
+        .checked_mul(1 << 20)
+        .filter(|&bytes| bytes > 0 && bytes <= usize::MAX / 2)
+        .ok_or("invalid copy size for two buffers")?;
+    let bandwidth = mmh3_cuda::bench::memory_copy(bytes, iterations)?;
     println!("device copy of {megabytes} MiB, {iterations} runs (read + write)");
     println!(
         "  copy kernel  {:.1} GB/s",
@@ -115,13 +132,25 @@ fn bench_mma(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     use mmh3_cuda::bench::{MmaKind, mma_peak};
 
     let options = parse_options(arguments, &["iterations"], &[], USAGE)?;
-    let iterations = option_number(&options, "iterations", 4096)?;
+    let iterations = runs(&options, 4096)?;
     println!(
         "register-only mma.sync throughput, {iterations} iterations of 8 independent chains per warp"
     );
     for kind in MmaKind::ALL {
-        let throughput = mma_peak(kind, iterations)?;
-        println!("  {:<22} {throughput:>7.1} T/s", kind.instruction());
+        match mma_peak(kind, iterations) {
+            Ok(throughput) => println!("  {:<22} {throughput:>7.1} T/s", kind.instruction()),
+            Err(error)
+                if error.code == UNAVAILABLE
+                    && matches!(kind, MmaKind::Fp8AccumulateF32 | MmaKind::Fp8AccumulateF16) =>
+            {
+                println!(
+                    "  {:<22} unavailable ({})",
+                    kind.instruction(),
+                    error.message
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }
@@ -135,7 +164,7 @@ fn bench_attention(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     )?;
     let tokens = option_number(&options, "tokens", 38_710)?;
     let heads = option_number(&options, "heads", 56)?;
-    let iterations = option_number(&options, "iterations", 3)?;
+    let iterations = runs(&options, 3)?;
     mmh3_cuda::use_tma_on_this_thread(!options.contains_key("no-tma"));
     let milliseconds = mmh3_cuda::bench::attention(tokens, heads, iterations)?;
     let operations = 4.0 * (tokens as f64).powi(2) * 128.0 * heads as f64;
@@ -182,7 +211,7 @@ fn bench_vsa(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         option_number(&options, "frames", 124)?,
     )?;
     let heads = option_number(&options, "heads", 56)?;
-    let iterations = option_number(&options, "iterations", 10)?;
+    let iterations = runs(&options, 10)?;
     let precision = match options
         .get("attention-precision")
         .copied()
@@ -333,7 +362,7 @@ fn bench_encoder(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let height = option_number(&options, "height", 768)?;
     let frames = option_number(&options, "frames", 124)?;
     let tile_size = option_number(&options, "tile-size", DEFAULT_TILE_SIZE)?;
-    let iterations = option_number(&options, "iterations", 1)?;
+    let iterations = runs(&options, 1)?;
 
     let started = Instant::now();
     let encoder = CudaVideoEncoder::load(

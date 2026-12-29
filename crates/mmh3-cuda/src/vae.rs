@@ -500,6 +500,7 @@ pub struct CudaVideoDecoder {
     tile_overlap_min: usize,
     /// The checkpoint the weights come from, for the upload that may never happen.
     path: PathBuf,
+    identity: u64,
     prefix: String,
     weights: OnceCell<Weights>,
 }
@@ -689,6 +690,7 @@ impl CudaVideoDecoder {
             tile_size,
             tile_overlap_min,
             path: file.path().to_path_buf(),
+            identity: file.local_identity(),
             prefix: prefix.to_owned(),
             weights: OnceCell::new(),
         })
@@ -709,8 +711,8 @@ impl CudaVideoDecoder {
     /// and reads none of it, and a decoder that may never read the weights has no reason to hold a
     /// map of them until it is dropped.
     fn upload(&self) -> Result<Weights, Error> {
-        let file =
-            &SafeTensors::open(&self.path).map_err(|error| Error::Model(error.to_string()))?;
+        let file = &SafeTensors::open_version(&self.path, self.identity)
+            .map_err(|error| Error::Model(error.to_string()))?;
         let prefix = self.prefix.as_str();
         let mut tensors = DeviceTensors::default();
         let mut uploader = Uploader::new(file);

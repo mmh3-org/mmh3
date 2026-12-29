@@ -52,7 +52,12 @@ fn matrix_fits(a: usize, b: usize) -> bool {
         .is_some_and(|n| n > 0 && n <= i32::MAX as usize)
 }
 
-fn product_fits(rows: usize, outputs: usize, cols: usize, precision: LinearPrecision) -> bool {
+pub(crate) fn product_fits(
+    rows: usize,
+    outputs: usize,
+    cols: usize,
+    precision: LinearPrecision,
+) -> bool {
     matrix_fits(rows, cols)
         && matrix_fits(outputs, cols)
         && matrix_fits(rows, outputs)
@@ -65,7 +70,7 @@ fn depth_fits(cols: usize, precision: LinearPrecision) -> bool {
 }
 
 /// Queries one threadgroup of `flash_attention` answers.
-const TENSOR_ATTENTION_QUERIES: usize = 64;
+pub(crate) const TENSOR_ATTENTION_QUERIES: usize = 64;
 
 /// Output rows and columns one threadgroup of `mpp_int8` or `mpp_fp16` answers.
 const PRODUCT_TILE: (usize, usize) = (128, 64);
@@ -219,7 +224,7 @@ impl Array {
 
     pub(crate) fn empty(device: &Device, rows: usize, cols: usize) -> Result<Self> {
         Ok(Self {
-            buffer: device.alloc(size(rows, cols)?, None)?,
+            buffer: device.scratch(size(rows, cols)?)?,
             rows,
             cols,
         })
@@ -488,7 +493,7 @@ impl Array {
             let packed = if precision == LinearPrecision::Int8 {
                 input.clone()
             } else {
-                let halves = device.alloc(values * 2, None)?;
+                let halves = device.scratch(values * 2)?;
                 device.run(
                     "int8_to_half",
                     &[input, &halves],
@@ -575,7 +580,7 @@ impl Array {
         if precision == LinearPrecision::MpsFp16 {
             let out = Self::empty(device, rows, outputs)?;
             let slab_rows = (32 * 1024 * 1024 / 2 / cols).max(1);
-            let scratch = device.alloc(slab_rows.min(outputs) * cols * 2, None)?;
+            let scratch = device.scratch(slab_rows.min(outputs) * cols * 2)?;
             for first in (0..outputs).step_by(slab_rows) {
                 let count = slab_rows.min(outputs - first);
                 device.run(
@@ -1018,7 +1023,7 @@ impl Array {
     /// `padded` and multiplied by `scale`.
     fn pad_heads(&self, dim: usize, padded: usize, scale: f32) -> Result<Buffer> {
         let values = self.len() / dim * padded;
-        let copy = self.device().alloc(values * 2, None)?;
+        let copy = self.device().scratch(values * 2)?;
         self.device().run(
             "pad_heads_to_half",
             &[&self.buffer, &copy],
@@ -1063,16 +1068,16 @@ impl Array {
         let device = self.device();
         let bytes = self.rows * inner * if half { 2 } else { 4 };
         let (query, key, value) = (
-            device.alloc(bytes, None)?,
-            device.alloc(bytes, None)?,
-            device.alloc(bytes, None)?,
+            device.scratch(bytes)?,
+            device.scratch(bytes)?,
+            device.scratch(bytes)?,
         );
         let quantized = int8
             .then(|| -> Result<QuantizedQueryKeys> {
                 Ok(QuantizedQueryKeys {
-                    query: device.alloc(self.rows * inner, None)?,
-                    key: device.alloc(self.rows * inner, None)?,
-                    scales: device.alloc(2 * self.rows * heads * 4, None)?,
+                    query: device.scratch(self.rows * inner)?,
+                    key: device.scratch(self.rows * inner)?,
+                    scales: device.scratch(2 * self.rows * heads * 4)?,
                 })
             })
             .transpose()?;
@@ -1117,7 +1122,7 @@ impl Array {
 
     /// The FP16 copy of an input that the attention on the matrix units reads.
     pub(crate) fn to_half(&self) -> Result<Buffer> {
-        let copy = self.device().alloc(self.len() * 2, None)?;
+        let copy = self.device().scratch(self.len() * 2)?;
         self.device().run(
             "float_to_half",
             &[&self.buffer, &copy],
@@ -1204,7 +1209,7 @@ impl Array {
         let normed = keep
             .then(|| Self::empty(device, self.rows, self.cols))
             .transpose()?;
-        let packed = device.alloc(self.len() * if int8 { 1 } else { 2 }, None)?;
+        let packed = device.scratch(self.len() * if int8 { 1 } else { 2 })?;
         let scales = Self::empty(device, self.rows, 1)?;
         let (delta_buffer, gates, gate) = match delta {
             Some((delta, gates, gate)) => (&delta.buffer, gates, gate),
@@ -1269,7 +1274,7 @@ impl Array {
         let int8 = precision == LinearPrecision::Int8;
         let packed = self
             .device()
-            .alloc(self.rows * cols * if int8 { 1 } else { 2 }, None)?;
+            .scratch(self.rows * cols * if int8 { 1 } else { 2 })?;
         let scales = Self::empty(self.device(), self.rows, 1)?;
         self.device().run(
             if rotated {
@@ -1443,6 +1448,40 @@ fn product_band(rows: usize, outputs: usize, inputs: usize) -> u32 {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum QkvLayout {
+    Planar128(usize),
+    Interleaved64(usize),
+}
+
+impl QkvLayout {
+    fn shape(self) -> (usize, usize) {
+        match self {
+            Self::Planar128(heads) => (heads, 128),
+            Self::Interleaved64(heads) => (heads, 64),
+        }
+    }
+    pub(crate) fn fused_width(self, rows: usize, cols: usize) -> Option<usize> {
+        let (heads, dim) = self.shape();
+        let inner = heads.checked_mul(dim)?;
+        let outputs = inner.checked_mul(3)?;
+        // DiT already projects into three separate buffers. DWD's unfused product falls
+        // back to FP32 when its single output exceeds signed indexing. Keep that rounding.
+        let width = match self {
+            Self::Planar128(_) => inner,
+            Self::Interleaved64(_) => outputs,
+        };
+        (rows >= INT8_GROUP.0
+            && inner.is_multiple_of(INT8_PRODUCT_TILE)
+            && cols.is_multiple_of(INT8_PRODUCT_DEPTH)
+            && depth_fits(cols, LinearPrecision::Int8)
+            && matrix_fits(rows, cols)
+            && matrix_fits(outputs, cols)
+            && matrix_fits(rows, width))
+        .then_some(inner)
+    }
+}
+
 /// Rows rotated and packed for a ConvRot layer's product, INT8 or FP16 as its precision takes them,
 /// with one scale a row, which `add_norm_pack` makes.
 pub(crate) struct PackedRows {
@@ -1454,6 +1493,17 @@ pub(crate) struct PackedRows {
 }
 
 impl PackedRows {
+    // Keep each remaining row in the same product lane and avoid switching
+    // from the full INT8 product to its short variant.
+    pub(crate) fn discardable(prefix: usize, rows: usize) -> usize {
+        let limit = prefix.min(rows.saturating_sub(INT8_GROUP.0));
+        limit / INT8_PRODUCT_TILE * INT8_PRODUCT_TILE
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.buffer.0.reserved + self.scales.buffer.0.reserved
+    }
+
     /// Whether rows of `width` values at `precision` can be packed by `add_norm_pack`.
     pub(crate) fn fit(width: usize, precision: LinearPrecision) -> bool {
         precision != LinearPrecision::Fp32
@@ -1492,62 +1542,38 @@ impl PackedRows {
         self.cols
     }
 
-    /// Whether `qkv_attention_inputs` can run `mpp_int8_qkv_inside` for these rows and `heads`
-    /// 128-dim attention heads.
-    pub(crate) fn can_fuse_qkv(&self, heads: usize) -> bool {
-        let Some(inner) = heads.checked_mul(128) else {
-            return false;
-        };
-        let Some(outputs) = inner.checked_mul(3) else {
-            return false;
-        };
-        self.precision == LinearPrecision::Int8
-            && heads > 0
-            && self.scales.device().supports_tensor_ops()
-            && self.rows >= INT8_GROUP.0
-            && self.cols > 0
-            && self.cols.is_multiple_of(INT8_PRODUCT_DEPTH)
-            && self.cols <= i32::MAX as usize / 16256
-            && self
-                .rows
-                .checked_mul(self.cols)
-                .is_some_and(|n| n <= i32::MAX as usize)
-            && outputs
-                .checked_mul(self.cols)
-                .is_some_and(|n| n <= i32::MAX as usize)
-            && self
-                .rows
-                .checked_mul(inner)
-                .is_some_and(|n| n <= i32::MAX as usize)
+    pub(crate) fn fused_qkv_width(&self, layout: QkvLayout) -> Option<usize> {
+        if self.precision != LinearPrecision::Int8 || !self.scales.device().supports_tensor_ops() {
+            return None;
+        }
+        layout.fused_width(self.rows, self.cols)
     }
 
-    /// Fused INT8 qkv_proj + per-head Q/K RMSNorm + RoPE + FP16 packing for 128-dim heads.
-    /// Produces `AttentionInputs` directly without materializing the FP32 qkv projection matrix.
+    /// Fuses the INT8 projection, per-head RMSNorm, RoPE and FP16 conversion to avoid the
+    /// full FP32 projection, which can span several GiB in one decoder block.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn qkv_attention_inputs(
         &self,
         weight: &Buffer,
-        heads: usize,
+        layout: QkvLayout,
         (q_norm, k_norm): (&Array, &Array),
         epsilon: f32,
         angles: Option<&Array>,
         finish: Finish,
     ) -> Result<AttentionInputs> {
-        const HEAD_DIM: usize = 128;
-        let inner = heads
-            .checked_mul(HEAD_DIM)
-            .ok_or_else(|| Error::new("invalid fused QKV head count".into()))?;
-        let outputs = inner
-            .checked_mul(3)
-            .ok_or_else(|| Error::new("invalid fused QKV output width".into()))?;
+        let (heads, dim) = layout.shape();
+        let inner = self
+            .fused_qkv_width(layout)
+            .ok_or_else(|| Error::new("invalid fused QKV geometry".into()))?;
+        let outputs = inner * 3;
+        let tiles = inner / INT8_PRODUCT_TILE;
         let pairs = angles.map_or(0, |a| a.cols);
-        if !self.can_fuse_qkv(heads)
-            || outputs.checked_mul(self.cols) != Some(weight.0.bytes)
+        if outputs.checked_mul(self.cols) != Some(weight.0.bytes)
             || finish.addend.is_some()
             || finish.swiglu.is_some()
-            || q_norm.len() != HEAD_DIM
-            || k_norm.len() != HEAD_DIM
-            || angles.is_some_and(|a| a.rows != self.rows || 2 * pairs > HEAD_DIM)
+            || q_norm.len() != dim
+            || k_norm.len() != dim
+            || angles.is_some_and(|a| a.rows != self.rows || 2 * pairs > dim)
         {
             return Err(Error::new("invalid fused QKV attention shapes".into()));
         }
@@ -1555,9 +1581,9 @@ impl PackedRows {
         let device = self.scales.device();
         let bytes = self.rows * inner * 2;
         let (query, key, value) = (
-            device.alloc(bytes, None)?,
-            device.alloc(bytes, None)?,
-            device.alloc(bytes, None)?,
+            device.scratch(bytes)?,
+            device.scratch(bytes)?,
+            device.scratch(bytes)?,
         );
         let unused = &self.scales.buffer;
         let (mid, up, rank) = match &finish.lora {
@@ -1565,7 +1591,10 @@ impl PackedRows {
             None => (unused, unused, 0),
         };
         device.run(
-            "mpp_int8_qkv_inside",
+            match layout {
+                QkvLayout::Planar128(_) => "mpp_int8_qkv_inside",
+                QkvLayout::Interleaved64(_) => "mpp_int8_qkv_per_head_64",
+            },
             &[
                 &self.buffer,
                 weight,
@@ -1583,7 +1612,7 @@ impl PackedRows {
             ],
             &[
                 self.rows as u32,
-                heads as u32,
+                tiles as u32,
                 self.cols as u32,
                 finish.flags(),
                 rank as u32,
@@ -1591,7 +1620,7 @@ impl PackedRows {
                 pairs as u32,
                 epsilon.to_bits(),
             ],
-            self.rows.div_ceil(INT8_PRODUCT_TILE) * (3 * heads),
+            self.rows.div_ceil(INT8_PRODUCT_TILE) * (3 * tiles),
             true,
         )?;
         Ok(AttentionInputs {
@@ -1600,7 +1629,7 @@ impl PackedRows {
             value,
             rows: self.rows,
             heads,
-            dim: HEAD_DIM,
+            dim,
             half: true,
             quantized: None,
         })
@@ -1707,7 +1736,7 @@ fn float_attention(
 }
 
 /// `flash_attention` over independent windows in packed FP16 query, key and value buffers.
-fn half_attention(
+pub(crate) fn half_attention(
     device: &Device,
     [q, k, v]: [&Buffer; 3],
     [queries, keys, windows]: [usize; 3],
@@ -1716,6 +1745,9 @@ fn half_attention(
     dim: usize,
     causal: bool,
 ) -> Result<Array> {
+    if queries == 0 || keys == 0 || windows == 0 || (causal && queries > keys) {
+        return Err(Error::new("invalid attention window dimensions".into()));
+    }
     let out = Array::empty(device, queries * windows, heads * dim)?;
     let kernel = if !causal && (dim == 128 || dim == 64) {
         format!("mpp_attention_unmasked_{dim}")
@@ -1882,7 +1914,7 @@ impl AttentionInputs {
         let device = output.device();
         let gather = |input, indices: &RowMap| -> Result<Buffer> {
             size(indices.len, width)?;
-            let packed = device.alloc(indices.len * stride, None)?;
+            let packed = device.scratch(indices.len * stride)?;
             let vectors = stride / 16;
             device.run(
                 "gather_indexed_rows",
@@ -1999,16 +2031,48 @@ mod tests {
         }
     }
 
-    /// `mpp_int8_qkv_inside` matches separate `mpp_int8_inside` + `attention_inputs` bit-for-bit
-    /// across edge row counts (including `M == 64`, `64 < M < 128`, `band > 0`), `pairs == 64`,
-    /// bias, and FP16 LoRA (aligned and unaligned ranks).
+    #[test]
+    fn output_rows_keep_their_product_lanes_and_kernel() {
+        assert_eq!(PackedRows::discardable(127, 640), 0);
+        assert_eq!(PackedRows::discardable(128, 192), 128);
+        assert_eq!(PackedRows::discardable(128, 191), 0);
+        assert_eq!(PackedRows::discardable(513, 514), 384);
+        assert_eq!(PackedRows::discardable(0, 2), 0);
+    }
+
+    #[test]
+    fn fused_qkv_requires_whole_tiles_and_preserves_the_unfused_precision() {
+        for bad in [0, 1, 3, usize::MAX] {
+            assert_eq!(QkvLayout::Interleaved64(bad).fused_width(64, 256), None);
+        }
+        let layout = QkvLayout::Interleaved64(32);
+        assert_eq!(layout.fused_width(63, 2048), None);
+        assert_eq!(layout.fused_width(64, 2048), Some(2048));
+        let rows = i32::MAX as usize / (3 * 2048);
+        assert_eq!(layout.fused_width(rows, 2048), Some(2048));
+        assert_eq!(layout.fused_width(rows + 1, 2048), None);
+        assert_eq!(
+            QkvLayout::Planar128(16).fused_width(rows + 1, 2048),
+            Some(2048)
+        );
+    }
+
+    /// Check the overlapping last tile, the second band and aligned and unaligned LoRA ranks.
     #[test]
     fn fused_qkv_matches_unfused_projection_and_attention_inputs() {
         let device = Device::new().unwrap();
         if !device.supports_tensor_ops() {
             return;
         }
-        let (cols, heads, dim) = (512, 3, 128);
+        for layout in [QkvLayout::Planar128(3), QkvLayout::Interleaved64(6)] {
+            check_fused_qkv(&device, layout);
+        }
+    }
+
+    fn check_fused_qkv(device: &Device, layout: QkvLayout) {
+        let (heads, dim) = layout.shape();
+        let per_head = matches!(layout, QkvLayout::Interleaved64(_));
+        let cols = 512;
         let inner = heads * dim;
         let outputs = 3 * inner;
         let fill = |n: usize, seed: usize| -> Vec<f32> {
@@ -2022,24 +2086,24 @@ mod tests {
         let weight = device
             .alloc(weight_bytes.len(), Some(&weight_bytes))
             .unwrap();
-        let out_scales = Array::from_f32(&device, 1, outputs, &fill(outputs, 11)).unwrap();
-        let bias = Array::from_f32(&device, 1, outputs, &fill(outputs, 29)).unwrap();
-        let q_norm = Array::from_f32(&device, 1, dim, &fill(dim, 17)).unwrap();
-        let k_norm = Array::from_f32(&device, 1, dim, &fill(dim, 13)).unwrap();
+        let out_scales = Array::from_f32(device, 1, outputs, &fill(outputs, 11)).unwrap();
+        let bias = Array::from_f32(device, 1, outputs, &fill(outputs, 29)).unwrap();
+        let q_norm = Array::from_f32(device, 1, dim, &fill(dim, 17)).unwrap();
+        let k_norm = Array::from_f32(device, 1, dim, &fill(dim, 13)).unwrap();
         let read_bytes = |buf: &Buffer| -> Vec<u8> { buf.to_bytes().unwrap() };
 
         for (rows, pairs, use_bias, lora_rank) in [
             (64usize, 0usize, false, 0usize),
-            (100, 64, true, 0),
-            (150, 48, false, 0),
-            (150, 48, true, 16),
-            (150, 48, false, 12),
-            (1100, 48, true, 0),
+            (100, dim / 2, true, 0),
+            (150, dim * 3 / 8, false, 0),
+            (150, dim * 3 / 8, true, 16),
+            (150, dim * 3 / 8, false, 12),
+            (1100, dim * 3 / 8, true, 0),
         ] {
-            let x = Array::from_f32(&device, rows, cols, &fill(rows * cols, 23)).unwrap();
+            let x = Array::from_f32(device, rows, cols, &fill(rows * cols, 23)).unwrap();
             let packed = x.pack(Packing::Rotate, LinearPrecision::Int8).unwrap();
             let angles = (pairs > 0)
-                .then(|| Array::from_f32(&device, rows, pairs, &fill(rows * pairs, 7)).unwrap());
+                .then(|| Array::from_f32(device, rows, pairs, &fill(rows * pairs, 7)).unwrap());
             let (mid_a, mid_b, up_buf) = if lora_rank > 0 {
                 let mid_vals = fill(rows * lora_rank, 37);
                 let up_vals: Vec<u8> = fill(outputs * lora_rank, 41)
@@ -2047,8 +2111,8 @@ mod tests {
                     .flat_map(|v| f32_to_f16(v).to_le_bytes())
                     .collect();
                 (
-                    Some(Array::from_f32(&device, rows, lora_rank, &mid_vals).unwrap()),
-                    Some(Array::from_f32(&device, rows, lora_rank, &mid_vals).unwrap()),
+                    Some(Array::from_f32(device, rows, lora_rank, &mid_vals).unwrap()),
+                    Some(Array::from_f32(device, rows, lora_rank, &mid_vals).unwrap()),
                     Some(device.alloc(up_vals.len(), Some(&up_vals)).unwrap()),
                 )
             } else {
@@ -2077,14 +2141,14 @@ mod tests {
                     1e-5,
                     angles.as_ref(),
                     true,
-                    false,
+                    per_head,
                     false,
                 )
                 .unwrap();
             let got = packed
                 .qkv_attention_inputs(
                     &weight,
-                    heads,
+                    layout,
                     (&q_norm, &k_norm),
                     1e-5,
                     angles.as_ref(),
@@ -2100,20 +2164,21 @@ mod tests {
                     },
                 )
                 .unwrap();
+            assert_eq!((got.rows, got.heads, got.dim), (rows, heads, dim));
             assert_eq!(
                 read_bytes(&got.query),
                 read_bytes(&expected.query),
-                "query mismatch (rows={rows}, pairs={pairs}, bias={use_bias}, rank={lora_rank})"
+                "query mismatch (dim={dim}, rows={rows}, pairs={pairs}, bias={use_bias}, rank={lora_rank})"
             );
             assert_eq!(
                 read_bytes(&got.key),
                 read_bytes(&expected.key),
-                "key mismatch (rows={rows}, pairs={pairs}, bias={use_bias}, rank={lora_rank})"
+                "key mismatch (dim={dim}, rows={rows}, pairs={pairs}, bias={use_bias}, rank={lora_rank})"
             );
             assert_eq!(
                 read_bytes(&got.value),
                 read_bytes(&expected.value),
-                "value mismatch (rows={rows}, pairs={pairs}, bias={use_bias}, rank={lora_rank})"
+                "value mismatch (dim={dim}, rows={rows}, pairs={pairs}, bias={use_bias}, rank={lora_rank})"
             );
         }
     }

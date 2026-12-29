@@ -30,8 +30,15 @@ that is also somebody's desktop.
 A worker serves every GPU its machine has. The leader connects once per card, each connection
 computes on its own card and keeps its models there, and **each card takes a rank of its own**, so a
 worker with two cards is two ranks of a shared step and decodes two chunks at once. `--devices 1`
-lends card 1 alone instead, and `--devices 0,2` the two cards it names. Then on the machine the user
-runs:
+lends card 1 alone instead, and `--devices 0,2` the two cards it names.
+
+Metal exposes one GPU. To exercise a shared step on one Mac, `--devices 0,0` gives the Rust
+worker two slots on that GPU. They share one process budget. For example, with
+`--vram-budget 10` each slot plans for at most 5 GiB, including the weights that always stay
+loaded, working memory and headroom. A slot streams any blocks it cannot keep. The budget must
+still cover the memory needed to run both ranks together.
+
+On the machine that will lead the run:
 
 ```sh
 target/release/mmh3 generate --out out.mp4 --prompt "..." \
@@ -66,7 +73,9 @@ can actually do.
 
 **The prompt.** A worker holding the text encoder encodes the prompt and answers with the hidden
 states, so the leader never loads those 27 GB. This matters more on a 64 GB Mac than on a machine
-that had the memory anyway.
+that had the memory anyway. Workers keep one encoded prompt per device by default.
+Set [`MMH3_PROMPT_CACHE_ENTRIES`](server.md) on each worker to keep recent encodings
+across connections. The setting is local to the process that does the encoding.
 
 **The video and the audio.** The leader splits a decode by temporal chunk and hands every chunk
 out, evenly between the workers. The chunks are still asked for in order and the temporal tail
@@ -177,7 +186,21 @@ The exchange follows whatever path there is, and RDMA is an accelerator rather t
 
 A machine with no RoCE port, which is every Mac and most of what else could take a share, uses the
 socket path and is otherwise an ordinary rank. `mmh3 worker --transport socket` keeps a port to
-itself so that the socket path can be exercised between two machines that both have one.
+itself so that the socket path can be exercised between two machines that both have one. Pass
+`--transport socket` to `worker --probe` to run the same check on every slot without opening a
+local RoCE port.
+
+A registered video chunk or bandwidth probe reserves the worker buffer until the leader sends
+an empty release. The worker allows 60 seconds for the descriptor and the complete release
+together. If the exchange stalls, it closes the session and frees the buffer. This deadline
+does not apply to model loading or generation.
+
+A standalone worker binds its peer port on the interface selected by `--listen`. A listener on
+loopback accepts calls only from the same machine. If a remote rank would have to call it, the
+leader refuses the run before handing out the address table. Use a worker address reachable by
+all the ranks. The control socket of `--local-worker` stays on loopback and its peer port remains
+reachable over IPv4. The optional loopback flag in the protocol 5 welcome lets a leader tell
+the two bindings apart. Older workers do not report that flag.
 
 The barriers always go over the socket. A connection carries payloads and says nothing about when
 they arrive, so it cannot stand in for the thing that orders two ranks.

@@ -7,10 +7,54 @@ use std::path::Path;
 
 #[test]
 fn loading_with_room_only_for_the_final_weights() {
+    resident_defers_blocks_but_still_checks_the_whole_budget();
     load_adapter();
     if mmh3_metal::Device::shared().unwrap().supports_tensor_ops() {
         load_encoder();
     }
+}
+
+fn resident_defers_blocks_but_still_checks_the_whole_budget() {
+    let file = SafeTensors::open(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/dit_tiny.safetensors"
+    )))
+    .unwrap();
+    let eager = MetalDit::load(&file, "weight.").unwrap();
+    let full = allocated_bytes();
+    drop(eager);
+    let worker = MetalDit::load_resident(&file, "weight.").unwrap();
+    let initial = allocated_bytes();
+    assert!(initial < full);
+    worker
+        .prepare_worker(32, &mut || panic!("room available"))
+        .unwrap();
+    assert_eq!(allocated_bytes(), full);
+    worker
+        .prepare_worker(32, &mut || panic!("blocks already loaded"))
+        .unwrap();
+    assert_eq!(allocated_bytes(), full);
+    drop(worker);
+    set_allocation_limit(full);
+    assert!(MetalDit::load_resident(&file, "weight.").is_err_and(|e| e.is_out_of_memory()));
+    let worker = MetalDit::load_fitting(&file, "weight.").unwrap();
+    let mut asked = false;
+    worker
+        .prepare_worker(32, &mut || {
+            asked = true;
+            false
+        })
+        .unwrap();
+    assert!(asked);
+    assert_eq!(allocated_bytes(), initial);
+    worker
+        .prepare_worker(32, &mut || {
+            set_allocation_limit(0);
+            true
+        })
+        .unwrap();
+    assert_eq!(allocated_bytes(), full);
+    set_allocation_limit(0);
 }
 
 fn load_adapter() {

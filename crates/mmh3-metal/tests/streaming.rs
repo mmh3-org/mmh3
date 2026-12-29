@@ -26,6 +26,7 @@ fn input(file: &SafeTensors, name: &str) -> Tensor {
 fn streaming_keeps_only_the_weights_that_will_be_used_again() {
     one_prompt();
     repeated_steps();
+    sharing_a_warm_model();
 }
 
 fn one_prompt() {
@@ -82,5 +83,25 @@ fn repeated_steps() {
             assert_eq!(mmh3_metal::allocated_bytes(), before);
         }
     }
+    mmh3_metal::set_allocation_limit(0);
+}
+
+fn sharing_a_warm_model() {
+    let file = SafeTensors::open(Path::new(FIXTURE)).unwrap();
+    let dit = MetalDit::load_fitting(&file, "weight.").unwrap();
+    let heads = 0..dit.config().heads;
+    let fixed = mmh3_metal::allocated_bytes();
+
+    // Enough for one rank to keep the tiny model. Half is below the working headroom.
+    mmh3_metal::set_allocation_limit(1536 << 20);
+    dit.prepare_rank(1, heads.clone(), &mut || false).unwrap();
+    assert!(mmh3_metal::allocated_bytes() > fixed);
+    dit.prepare_shared_rank(1, heads.clone(), 2, &mut || {
+        panic!("evicting another model cannot increase this slot's share")
+    })
+    .unwrap();
+    assert_eq!(mmh3_metal::allocated_bytes(), fixed);
+    dit.prepare_rank(1, heads, &mut || false).unwrap();
+    assert!(mmh3_metal::allocated_bytes() > fixed);
     mmh3_metal::set_allocation_limit(0);
 }

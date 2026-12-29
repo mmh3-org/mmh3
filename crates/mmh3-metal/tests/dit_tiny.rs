@@ -133,6 +133,7 @@ fn one_worker_returns_the_same_video_and_audio_as_local_steps() {
 
     let file = SafeTensors::open(Path::new(FIXTURE)).unwrap();
     let dit = MetalDit::load(&file, "weight.").unwrap();
+    let worker = MetalDit::load_resident(&file, "weight.").unwrap();
     let mut video = unbatched(tensor(&file, "input.video"));
     // More than four columns of patches put neighbouring rows in different VSA cubes.
     video.shape[3] *= 2;
@@ -152,7 +153,7 @@ fn one_worker_returns_the_same_video_and_audio_as_local_steps() {
     let order = mmh3_core::dit::vsa::VsaPlan::for_layout(&layout).video_order;
     assert!(order.iter().copied().ne(0..order.len()));
     let tokens = layout.len();
-    let mut exchange = WholeExchange::new(dit.device());
+    let mut exchange = WholeExchange::new(worker.device());
     let mut rank = ShardContext {
         shard: Shard::even(0, 1, tokens, dit.config().heads, 1),
         exchange: &mut exchange,
@@ -163,7 +164,8 @@ fn one_worker_returns_the_same_video_and_audio_as_local_steps() {
         ..SparseAttention::default()
     };
     let vsa = SparseAttention::vsa(0.5);
-    let prepared = dit.prepare_text(&inputs.context).unwrap();
+    worker.prepare_worker(tokens, &mut || false).unwrap();
+    let prepared = worker.prepare_text(&inputs.context).unwrap();
     for sparse in [None, Some(&sol), Some(&vsa)] {
         let local = dit.forward(&inputs, &[], sparse).unwrap();
         let part = prepared.forward_shard(&inputs, sparse, &mut rank).unwrap();
@@ -174,10 +176,10 @@ fn one_worker_returns_the_same_video_and_audio_as_local_steps() {
         assert!(rank.timing.gather.is_zero() && rank.timing.attend.is_zero());
     }
     rank.shard.tokens[0].start = 1;
-    assert!(dit.forward_shard(&inputs, None, &mut rank).is_err());
+    assert!(worker.forward_shard(&inputs, None, &mut rank).is_err());
     rank.shard.tokens[0].start = 0;
     rank.shard.heads[0].end -= 1;
-    assert!(dit.forward_shard(&inputs, None, &mut rank).is_err());
+    assert!(worker.forward_shard(&inputs, None, &mut rank).is_err());
 }
 
 #[test]
@@ -736,6 +738,100 @@ fn packed_image_checkpoint() -> Checkpoint {
 }
 
 #[test]
+fn a_worker_reads_its_heads_and_can_switch_to_the_other_half_or_all_heads() {
+    use mmh3_core::safetensors::DType;
+    use mmh3_metal::{ops::Array, shard::Memory};
+
+    let checkpoint = packed_image_checkpoint();
+    let mut whole = MetalDit::load(&checkpoint.file, "").unwrap();
+    let mut worker = MetalDit::load_resident(&checkpoint.file, "").unwrap();
+    let (cols, outputs) = (worker.config().hidden, 3 * worker.config().inner());
+    assert_eq!(worker.config().heads, 2);
+    let tokens = 7;
+    let values = (0..tokens * cols)
+        .map(|i| (i % 43) as f32 / 43.0 - 0.5)
+        .collect::<Vec<_>>();
+    let input = Memory::zeroed(worker.device(), tokens * cols).unwrap();
+    let x = Array::from_f32(worker.device(), tokens, cols, &values).unwrap();
+    let scales = input.write_quantized(0, &x).unwrap();
+    let project = |dit: &MetalDit, heads| {
+        dit.project_exchanged_inputs("blocks.0", &input, &scales, tokens, heads)
+            .and_then(|a| a.to_f32())
+    };
+
+    let tensor = |name: &str, shape: Vec<usize>| Stored {
+        name: format!("diffusion_model.blocks.0.attn.qkv_proj.{name}"),
+        dtype: DType::F32,
+        bytes: (0..shape.iter().product::<usize>())
+            .flat_map(|i| (((i * 13 + 1) % 31) as f32 * 0.0002).to_le_bytes())
+            .collect(),
+        shape,
+    };
+    let patch = write_checkpoint(
+        &[
+            Stored {
+                name: "diffusion_model.blocks.0.attn.qkv_proj.weight".into(),
+                dtype: DType::I8,
+                shape: vec![outputs, cols],
+                bytes: (0..outputs * cols)
+                    .map(|i| ((i * 41 + i / 23) % 251) as u8)
+                    .collect(),
+            },
+            tensor("weight_scale", vec![outputs]),
+            tensor("bias", vec![outputs]),
+            tensor("lora_A.weight", vec![16, cols]),
+            tensor("lora_B.weight", vec![outputs, 16]),
+            Stored {
+                bytes: 16.0_f32.to_le_bytes().to_vec(),
+                ..tensor("alpha", vec![1])
+            },
+        ],
+        &[],
+    );
+    let before = project(&whole, 0..1).unwrap();
+    for apply in [false, true] {
+        if apply {
+            whole.add_lora(&patch.file, 1.0).unwrap();
+            worker.add_lora(&patch.file, 1.0).unwrap();
+            assert_ne!(project(&whole, 0..1).unwrap(), before);
+        }
+        for (own, other) in [(0..1, 1..2), (1..2, 0..1), (1..2, 0..1), (0..1, 1..2)] {
+            worker
+                .prepare_rank(tokens, own.clone(), &mut || false)
+                .unwrap();
+            assert!(project(&worker, other).is_err());
+            assert_eq!(
+                project(&worker, own.clone()).unwrap(),
+                project(&whole, own).unwrap()
+            );
+        }
+        for bad in [0..0, 1..3] {
+            assert!(
+                worker
+                    .prepare_rank(tokens, bad.clone(), &mut || false)
+                    .is_err()
+            );
+            assert!(whole.prepare_rank(tokens, bad, &mut || false).is_err());
+        }
+        assert_eq!(
+            project(&worker, 0..1).unwrap(),
+            project(&whole, 0..1).unwrap()
+        );
+        let inputs = image_inputs(0.75);
+        let local = worker.forward(&inputs, &[], None).unwrap();
+        assert_eq!(
+            local.video,
+            whole.forward(&inputs, &[], None).unwrap().video
+        );
+        worker.prepare_worker(tokens, &mut || false).unwrap();
+        assert_eq!(
+            project(&worker, 0..2).unwrap(),
+            project(&whole, 0..2).unwrap()
+        );
+    }
+}
+
+#[test]
 fn packed_image_steps_match_both_seeds_at_each_attention_precision() {
     use mmh3_metal::{AttentionPrecision, Device, LinearPrecision};
 
@@ -755,11 +851,29 @@ fn packed_image_steps_match_both_seeds_at_each_attention_precision() {
         ] {
             dit.set_attention_precision(attention).unwrap();
             let prepared = dit.prepare_text(&pair[0].context).unwrap();
-            let results = prepared.forward_batch(&pair, None, false).unwrap();
-            assert_ne!(results[0].0.video, results[1].0.video);
-            for ((out, _), input) in results.iter().zip(&pair) {
-                let alone = prepared.forward(input, &[], None).unwrap();
-                assert_eq!(out.video, alone.video, "{linear:?} {attention:?}");
+            use mmh3_core::dit::sparse::{SparseAttention, SparseMethod};
+            for method in [
+                None,
+                Some(SparseMethod::Sol { tau: 1.3 }),
+                Some(SparseMethod::Vsa { sparsity: 0.5 }),
+            ] {
+                let sparse = method.map(|method| SparseAttention {
+                    method,
+                    min_tokens: 0,
+                    start_fraction: 0.0,
+                });
+                let results = prepared
+                    .forward_batch(&pair, sparse.as_ref(), false)
+                    .unwrap();
+                assert_ne!(results[0].0.video, results[1].0.video);
+                for ((out, _), input) in results.iter().zip(&pair) {
+                    let alone = prepared.forward(input, &[], sparse.as_ref()).unwrap();
+                    assert_eq!(
+                        out.video, alone.video,
+                        "{linear:?} {attention:?} {method:?}"
+                    );
+                    assert_eq!(out.routed_fraction, alone.routed_fraction);
+                }
             }
         }
     }

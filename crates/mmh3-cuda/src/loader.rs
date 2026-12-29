@@ -145,6 +145,7 @@ impl Drop for CopyQueue {
 /// Collects tensors of one file to upload and streams them in file order.
 pub(crate) struct Uploader {
     path: PathBuf,
+    identity: u64,
     uploads: Vec<Upload>,
 }
 
@@ -152,6 +153,7 @@ impl Uploader {
     pub(crate) fn new(file: &SafeTensors) -> Self {
         Uploader {
             path: file.path().to_owned(),
+            identity: file.local_identity(),
             uploads: Vec::new(),
         }
     }
@@ -165,7 +167,7 @@ impl Uploader {
         offset: usize,
     ) {
         assert!(
-            file.path() == self.path,
+            file.path() == self.path && file.local_identity() == self.identity,
             "the tensor comes from another file"
         );
         assert!(
@@ -195,7 +197,7 @@ impl Uploader {
     /// Streams every queued tensor and returns the bytes uploaded.
     pub(crate) fn run(mut self) -> Result<usize, LoadError> {
         self.uploads.sort_by_key(|upload| upload.file_offset);
-        let file = DirectFile::open(&self.path)?;
+        let file = DirectFile::open_version(&self.path, self.identity)?;
         let mut staging = [
             PinnedBuffer::new(STAGING_BYTES)?,
             PinnedBuffer::new(STAGING_BYTES)?,

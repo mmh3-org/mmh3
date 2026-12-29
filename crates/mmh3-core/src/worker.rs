@@ -13,6 +13,8 @@ pub const CAPABILITY_ENCODE_TEXT: u32 = 1 << 0;
 pub const CAPABILITY_DECODE_VIDEO: u32 = 1 << 1;
 pub const CAPABILITY_DECODE_AUDIO: u32 = 1 << 2;
 pub const CAPABILITY_DIT_SHARD: u32 = 1 << 3;
+/// The peer listener, unlike a wildcard listener reached over loopback, can only take local calls.
+pub const PEER_LISTENER_LOOPBACK: u32 = 1 << 4;
 pub const TRANSPORT_TCP: u32 = 1 << 0;
 pub const TRANSPORT_RDMA: u32 = 1 << 1;
 
@@ -115,6 +117,20 @@ impl Header {
         bytes[8..16].copy_from_slice(&self.request.to_le_bytes());
         bytes[16..24].copy_from_slice(&self.length.to_le_bytes());
         writer.write_all(&bytes)
+    }
+
+    fn read_limited(reader: &mut impl Read, limit: u64) -> io::Result<Self> {
+        let header = Self::read(reader)?;
+        if header.length > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "a {:?} message of {} bytes passes the limit",
+                    header.kind, header.length
+                ),
+            ));
+        }
+        Ok(header)
     }
 
     pub fn read(reader: &mut impl Read) -> io::Result<Self> {
@@ -240,6 +256,16 @@ impl<'a> Decoder<'a> {
         let bytes = self.take(length)?;
         String::from_utf8(bytes.to_vec())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a string is not UTF-8"))
+    }
+
+    fn finish(self) -> io::Result<()> {
+        if self.position != self.bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected trailing bytes",
+            ));
+        }
+        Ok(())
     }
 
     pub fn rest(&mut self) -> &'a [u8] {
@@ -593,9 +619,7 @@ pub struct ShardSpan {
 /// everything a peer meant to send, including when that is nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShardWrite {
-    /// The rank the bytes are for, which is not always the rank they arrive from: two workers have
-    /// no socket to each other, so what one owes the other goes to the leader and the leader
-    /// passes it on.
+    /// The receiving rank on the direct peer connection.
     pub to: u32,
     /// The region the bytes land in, as `Region::code` names it.
     pub kind: u32,
@@ -606,6 +630,36 @@ pub struct ShardWrite {
 }
 
 impl ShardWrite {
+    const BYTES: usize = 3 * 4 + 2 * 8 + 1;
+
+    /// Reads a peer frame up to its payload. The caller must consume exactly
+    /// `bytes` more bytes or abandon the session on error.
+    pub fn read(reader: &mut impl Read, limit: u64) -> io::Result<Self> {
+        let header = Header::read_limited(reader, limit)?;
+        if header.kind != Kind::ShardWrite
+            || header.request != 0
+            || header.length < Self::BYTES as u64
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a shard write",
+            ));
+        }
+        let mut descriptor = [0u8; Self::BYTES];
+        reader.read_exact(&mut descriptor)?;
+        let (write, position) = Self::decode(&descriptor)?;
+        if position != Self::BYTES
+            || write.bytes != header.length - Self::BYTES as u64
+            || write.last > 1
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid shard write descriptor",
+            ));
+        }
+        Ok(write)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut encoder = Encoder::default();
         encoder
@@ -663,10 +717,8 @@ impl PeerLink {
         let mut encoder = Encoder::default();
         encoder.u32(links.len() as u32);
         for link in links {
-            encoder.u32(link.peer).u8(link.addresses.len() as u8);
-            for address in &link.addresses {
-                encoder.bytes(address);
-            }
+            encoder.u32(link.peer);
+            encode_rdma(&mut encoder, &link.addresses);
         }
         encoder.finish()
     }
@@ -677,15 +729,10 @@ impl PeerLink {
         let mut links = Vec::with_capacity(count.min(64));
         for _ in 0..count {
             let peer = decoder.u32()?;
-            let paths = decoder.u8()? as usize;
-            let mut addresses = Vec::with_capacity(paths.min(RDMA_PATHS));
-            for _ in 0..paths.min(RDMA_PATHS) {
-                let mut address = [0u8; RDMA_ADDRESS_BYTES];
-                address.copy_from_slice(decoder.take(RDMA_ADDRESS_BYTES)?);
-                addresses.push(address);
-            }
+            let addresses = decode_rdma(&mut decoder)?.unwrap_or_default();
             links.push(PeerLink { peer, addresses });
         }
+        decoder.finish()?;
         Ok(links)
     }
 }
@@ -740,14 +787,21 @@ pub struct SessionTable {
     pub regions: Vec<RemoteRegion>,
 }
 
-impl SessionTable {
-    pub fn encode(&self) -> Vec<u8> {
+impl PeerListen {
+    /// The prefix of a session table, followed on the wire by the encoded regions.
+    pub fn encode_all(listens: &[PeerListen]) -> Vec<u8> {
         let mut encoder = Encoder::default();
-        encoder.u32(self.listens.len() as u32);
-        for listen in &self.listens {
+        encoder.u32(listens.len() as u32);
+        for listen in listens {
             encoder.u32(listen.rank).string(&listen.address);
         }
-        let mut bytes = encoder.finish();
+        encoder.finish()
+    }
+}
+
+impl SessionTable {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = PeerListen::encode_all(&self.listens);
         bytes.extend(RemoteRegion::encode_all(&self.regions));
         bytes
     }
@@ -981,7 +1035,7 @@ impl RemoteRegion {
     pub fn decode_all(bytes: &[u8]) -> io::Result<Vec<RemoteRegion>> {
         let mut decoder = Decoder::new(bytes);
         let count = decoder.u32()? as usize;
-        (0..count)
+        let regions = (0..count)
             .map(|_| {
                 Ok(RemoteRegion {
                     owner: decoder.u32()?,
@@ -992,7 +1046,9 @@ impl RemoteRegion {
                     keys: decode_keys(&mut decoder)?,
                 })
             })
-            .collect()
+            .collect::<io::Result<_>>()?;
+        decoder.finish()?;
+        Ok(regions)
     }
 }
 
@@ -1045,27 +1101,31 @@ pub struct TextStates {
     pub hidden: usize,
 }
 
-fn encode_rdma(encoder: &mut Encoder, addresses: &RdmaAddresses) {
-    match addresses {
-        Some(addresses) => {
-            encoder.u8(addresses.len().min(RDMA_PATHS) as u8);
-            for address in addresses.iter().take(RDMA_PATHS) {
-                encoder.bytes(address);
-            }
-        }
-        None => {
-            encoder.u8(0);
-        }
+fn encode_rdma(encoder: &mut Encoder, addresses: &[[u8; RDMA_ADDRESS_BYTES]]) {
+    encoder.u8(addresses.len().min(RDMA_PATHS) as u8);
+    for address in addresses.iter().take(RDMA_PATHS) {
+        encoder.bytes(address);
     }
 }
 
-fn decode_rdma(decoder: &mut Decoder<'_>) -> io::Result<RdmaAddresses> {
+fn path_count(decoder: &mut Decoder<'_>) -> io::Result<usize> {
     let count = decoder.u8()? as usize;
+    if count > RDMA_PATHS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many RDMA paths",
+        ));
+    }
+    Ok(count)
+}
+
+fn decode_rdma(decoder: &mut Decoder<'_>) -> io::Result<RdmaAddresses> {
+    let count = path_count(decoder)?;
     if count == 0 {
         return Ok(None);
     }
-    let mut addresses = Vec::with_capacity(count.min(RDMA_PATHS));
-    for _ in 0..count.min(RDMA_PATHS) {
+    let mut addresses = Vec::with_capacity(count);
+    for _ in 0..count {
         let mut address = [0u8; RDMA_ADDRESS_BYTES];
         address.copy_from_slice(decoder.take(RDMA_ADDRESS_BYTES)?);
         addresses.push(address);
@@ -1082,9 +1142,9 @@ fn encode_keys(encoder: &mut Encoder, keys: &[u32]) {
 }
 
 fn decode_keys(decoder: &mut Decoder<'_>) -> io::Result<Vec<u32>> {
-    let count = decoder.u8()? as usize;
-    let mut keys = Vec::with_capacity(count.min(RDMA_PATHS));
-    for _ in 0..count.min(RDMA_PATHS) {
+    let count = path_count(decoder)?;
+    let mut keys = Vec::with_capacity(count);
+    for _ in 0..count {
         keys.push(decoder.u32()?);
     }
     Ok(keys)
@@ -1094,7 +1154,7 @@ impl Hello {
     pub fn encode(&self) -> Vec<u8> {
         let mut encoder = Encoder::default();
         encoder.string(&self.leader).string(&self.token);
-        encode_rdma(&mut encoder, &self.rdma);
+        encode_rdma(&mut encoder, self.rdma.as_deref().unwrap_or_default());
         // After everything an older build reads, so that one reads its fields and ignores the rest,
         // which is what turns a version difference into a refusal instead of a hang. What came
         // after it came with a later protocol, so a build that meets it has already refused.
@@ -1146,7 +1206,7 @@ impl Welcome {
         for checkpoint in &self.checkpoints {
             encoder.string(&checkpoint.role).u64(checkpoint.digest);
         }
-        encode_rdma(&mut encoder, &self.rdma);
+        encode_rdma(&mut encoder, self.rdma.as_deref().unwrap_or_default());
         encoder
             .u32(self.protocol)
             .u32(self.devices)
@@ -1304,7 +1364,9 @@ impl Canvas {
     pub fn decode(bytes: &[u8]) -> io::Result<(Self, usize)> {
         let mut decoder = Decoder::new(bytes);
         let canvas = Canvas {
-            chunk: decoder.u64()? as u32,
+            chunk: u32::try_from(decoder.u64()?).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "canvas chunk exceeds u32")
+            })?,
             bytes: decoder.u64()?,
             remote_address: decoder.u64()?,
             remote_keys: decode_keys(&mut decoder)?,
@@ -1359,16 +1421,7 @@ pub fn send(
 
 /// Reads a header and its body. `limit` refuses a body larger than the caller expects.
 pub fn receive(reader: &mut impl Read, limit: u64) -> io::Result<(Header, Vec<u8>)> {
-    let header = Header::read(reader)?;
-    if header.length > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "a {:?} message of {} bytes passes the limit",
-                header.kind, header.length
-            ),
-        ));
-    }
+    let header = Header::read_limited(reader, limit)?;
     let mut body = vec![0u8; header.length as usize];
     reader.read_exact(&mut body)?;
     Ok((header, body))
@@ -1403,6 +1456,41 @@ mod tests {
         assert_eq!(current.protocol, PROTOCOL);
         assert!(current.consistent);
         assert_eq!(current.device, 1);
+    }
+
+    #[test]
+    fn peer_paths_use_the_same_limit_in_every_message() {
+        let valid = [PeerLink {
+            peer: 2,
+            addresses: vec![[0xf0; RDMA_ADDRESS_BYTES]; RDMA_PATHS],
+        }];
+        let mut encoded = PeerLink::encode_all(&valid);
+        assert_eq!(PeerLink::decode_all(&encoded).unwrap(), valid);
+        let mut over = valid.clone();
+        over[0].addresses.push([1; RDMA_ADDRESS_BYTES]);
+        assert_eq!(PeerLink::encode_all(&over), encoded);
+        assert!(PeerLink::decode_all(&encoded[..encoded.len() - 1]).is_err());
+        encoded[8] += 1;
+        assert!(PeerLink::decode_all(&encoded).is_err());
+        assert!(decode_rdma(&mut Decoder::new(&encoded[8..])).is_err());
+        assert!(decode_keys(&mut Decoder::new(&encoded[8..])).is_err());
+        assert!(PeerLink::decode_all(&[0, 0, 0, 0, 1]).is_err());
+        assert!(RemoteRegion::decode_all(&[0, 0, 0, 0, 1]).is_err());
+    }
+
+    #[test]
+    fn a_wide_chunk_number_cannot_alias_another_canvas() {
+        let mut wire = Canvas {
+            chunk: u32::MAX,
+            bytes: 4,
+            remote_address: 0,
+            remote_keys: Vec::new(),
+            handed: 0,
+        }
+        .encode();
+        assert_eq!(Canvas::decode(&wire).unwrap().0.chunk, u32::MAX);
+        wire[4] = 1;
+        assert!(Canvas::decode(&wire).is_err());
     }
 
     #[test]
@@ -1471,6 +1559,66 @@ mod tests {
         let decoded = TextStates::decode(&body[..TextStates::BYTES]).unwrap();
         assert_eq!((decoded.tokens, decoded.hidden), (2, 3));
         assert_eq!(body.len(), TextStates::BYTES + 24);
+    }
+
+    #[test]
+    fn a_shard_write_leaves_its_payload_in_the_stream() {
+        let write = ShardWrite {
+            to: 2,
+            kind: 6,
+            peer: 0,
+            offset: 7,
+            bytes: 3,
+            last: 1,
+        };
+        let mut bytes = Vec::new();
+        let desc = write.encode();
+        assert_eq!(desc.len(), ShardWrite::BYTES);
+        send(&mut bytes, Kind::ShardWrite, 0, &desc, &[3, 4, 5]).unwrap();
+        let mut input = bytes.as_slice();
+        let limit = (desc.len() + 3) as u64;
+        assert_eq!(ShardWrite::read(&mut input, limit).unwrap(), write);
+        assert_eq!(input, &[3, 4, 5]);
+        assert!(ShardWrite::read(&mut bytes.as_slice(), limit - 1).is_err());
+        for n in 0..Header::BYTES + desc.len() {
+            assert!(ShardWrite::read(&mut &bytes[..n], limit).is_err());
+        }
+    }
+
+    #[test]
+    fn a_shard_write_refuses_inconsistent_metadata_before_reading_the_payload() {
+        let mut bytes = Vec::new();
+        let empty = ShardWrite {
+            last: 1,
+            ..ShardWrite::default()
+        };
+        for (kind, request, desc) in [
+            (Kind::SessionReady, 0, empty.encode()),
+            (Kind::ShardWrite, 1, empty.encode()),
+            (Kind::ShardWrite, 0, vec![0; ShardWrite::BYTES - 1]),
+            (
+                Kind::ShardWrite,
+                0,
+                ShardWrite { last: 2, ..empty }.encode(),
+            ),
+            (
+                Kind::ShardWrite,
+                0,
+                ShardWrite { bytes: 1, ..empty }.encode(),
+            ),
+        ] {
+            bytes.clear();
+            send(&mut bytes, kind, request, &desc, &[]).unwrap();
+            bytes.extend_from_slice(&[7; 16]);
+            let mut input = bytes.as_slice();
+            assert!(ShardWrite::read(&mut input, 4096).is_err());
+            assert!(input.len() >= 16);
+        }
+        bytes.clear();
+        send(&mut bytes, Kind::ShardWrite, 0, &empty.encode(), &[1]).unwrap();
+        let mut input = bytes.as_slice();
+        assert!(ShardWrite::read(&mut input, 4096).is_err());
+        assert_eq!(input, &[1]);
     }
 
     #[test]

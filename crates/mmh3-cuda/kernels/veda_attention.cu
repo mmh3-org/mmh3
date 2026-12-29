@@ -526,11 +526,9 @@ extern "C" int mmh3_veda_attention(const void *query, const void *key, const voi
     }
     const size_t select_shared = static_cast<size_t>(shape->video) * (sizeof(float) + 1);
     static Mmh3SharedMemoryLimit limit;
-    if (select_shared > 32 * 1024) {
-        const cudaError_t status = mmh3_raise_shared_memory(limit, select_kernel, select_shared);
-        if (status != cudaSuccess) {
-            return static_cast<int>(status);
-        }
+    const cudaError_t status = mmh3_raise_shared_memory(limit, select_kernel, select_shared);
+    if (status != cudaSuccess) {
+        return static_cast<int>(status);
     }
     select_kernel<<<dim3(shape->tiles, members), THREADS, select_shared, stream>>>(
         *shape, *workspace, scale);

@@ -249,6 +249,24 @@ impl Shard {
         }
     }
 
+    /// The total length alone cannot detect a gap offset by an overlap.
+    /// A local exchange may include a coordinator with no token rows.
+    pub fn covers(&self, tokens: usize, heads: usize) -> bool {
+        let partitions = |spans: &[Range<usize>], total| {
+            let mut end = 0;
+            spans.iter().all(|span| {
+                let valid = span.start == end && span.end >= span.start;
+                end = span.end;
+                valid
+            }) && end == total
+        };
+        self.rank < self.ranks()
+            && self.heads.len() == self.ranks()
+            && partitions(&self.tokens, tokens)
+            && self.heads.iter().all(|span| !span.is_empty())
+            && partitions(&self.heads, heads)
+    }
+
     pub fn ranks(&self) -> usize {
         self.tokens.len()
     }
@@ -509,4 +527,30 @@ pub struct ShardContext<'a, M> {
     pub shard: Shard,
     pub exchange: &'a mut dyn Exchange<Memory = M>,
     pub timing: ShardTiming,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Shard;
+
+    #[test]
+    fn partitions_cover_each_axis_once_and_include_the_current_rank() {
+        let shard = Shard::even(2, 3, 19, 8, 1);
+        assert!(shard.covers(19, 8));
+        assert!(Shard::weighted(0, &[1.0, 16.0], &[3.0, 1.0], 19, 8, 1).covers(19, 8));
+        assert!(!Shard::even(3, 3, 19, 8, 1).covers(19, 8));
+        assert!(!Shard::even(0, 3, 19, 2, 1).covers(19, 2));
+        assert!(!shard.covers(19, 7));
+        let mut idle = shard.clone();
+        idle.tokens = vec![0..0, 0..3, 3..19];
+        assert!(idle.covers(19, 8));
+        let mut bad = shard.clone();
+        bad.tokens[1] = 5..11;
+        assert!(!bad.covers(19, 8));
+        let mut bad = shard;
+        bad.heads[1] = 1..3;
+        assert!(!bad.covers(19, 8));
+        bad.heads = vec![0..4, 4..8];
+        assert!(!bad.covers(19, 8));
+    }
 }

@@ -30,6 +30,13 @@ pub struct VedaWeights {
 }
 
 impl VedaWeights {
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.query.0.reserved
+            + self.key.0.reserved
+            + self.query_scales.0.reserved
+            + self.key_scales.0.reserved
+    }
+
     pub fn new(device: &Device, predictor: &VedaPredictor) -> Result<Self> {
         if predictor.head_dim != HEAD {
             return Err(Error::new(format!(

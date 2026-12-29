@@ -4,7 +4,7 @@ use super::MetalVideoFrames;
 use crate::{
     AttentionPrecision, Device, Error, LinearPrecision, Result,
     model::Weights,
-    ops::{Array, Packing, RowMap, attends_in_half},
+    ops::{Array, AttentionInputs, Packing, QkvLayout, RowMap, attends_in_half},
 };
 use mmh3_core::{
     dwd::{
@@ -58,17 +58,8 @@ impl Attention {
         })
     }
 
-    fn forward(&self, qkv: &Array, norm: &Array, half: bool) -> Result<Array> {
-        let inputs = qkv.attention_inputs(
-            HEADS,
-            (norm, norm),
-            NORM_EPSILON,
-            Some(&self.angles),
-            half,
-            true,
-            false,
-        )?;
-        let output = Array::empty(qkv.device(), qkv.rows, DIM)?;
+    fn forward(&self, inputs: AttentionInputs) -> Result<Array> {
+        let output = Array::empty(self.angles.device(), self.angles.rows, DIM)?;
         for batch in &self.batches {
             inputs.attend_windows(
                 (batch.queries, &batch.query),
@@ -121,6 +112,45 @@ impl MetalDwdDecoder {
         w.linear(input, name)
     }
 
+    fn attention_inputs(
+        &self,
+        x: &Array,
+        name: &str,
+        norm: &Array,
+        angles: &Array,
+        half: bool,
+    ) -> Result<AttentionInputs> {
+        let w = &self.weights;
+        let layout = QkvLayout::Interleaved64(HEADS);
+        if half
+            && w.linear_precision == LinearPrecision::Int8
+            && w.is_int8(name)
+            && layout.fused_width(x.rows, x.cols).is_some()
+        {
+            let packed = x.pack(Packing::Rotate, w.linear_precision)?;
+            if let Some(inputs) = w.qkv_prepacked(
+                &packed,
+                None,
+                name,
+                layout,
+                (norm, norm),
+                NORM_EPSILON,
+                Some(angles),
+            )? {
+                return Ok(inputs);
+            }
+        }
+        self.linear(x, name)?.attention_inputs(
+            HEADS,
+            (norm, norm),
+            NORM_EPSILON,
+            Some(angles),
+            half,
+            true,
+            false,
+        )
+    }
+
     /// Expands and refines the final DiT features and returns planar RGB on the GPU.
     pub fn decode(&self, features: &DwdFeatures) -> Result<MetalVideoFrames> {
         let [time, height, width] = features.grid;
@@ -164,10 +194,15 @@ impl MetalDwdDecoder {
         for index in 0..LAYERS {
             let block = format!("blocks.{index}");
             {
-                let normalized = w.norm(&hidden, &format!("{block}.norm1"), NORM_EPSILON)?;
-                let qkv = self.linear(&normalized, &format!("{block}.attn.to_qkv"))?;
-                let attended = attention[index % 2].forward(&qkv, &norm, half)?;
-                let delta = self.linear(&attended, &format!("{block}.attn.to_out"))?;
+                let plan = &attention[index % 2];
+                let inputs = self.attention_inputs(
+                    &w.norm(&hidden, &format!("{block}.norm1"), NORM_EPSILON)?,
+                    &format!("{block}.attn.to_qkv"),
+                    &norm,
+                    &plan.angles,
+                    half,
+                )?;
+                let delta = self.linear(&plan.forward(inputs)?, &format!("{block}.attn.to_out"))?;
                 hidden = hidden.add_scaled(&delta, &w.vector(&format!("{block}.scale1"))?)?;
             }
 
@@ -175,16 +210,20 @@ impl MetalDwdDecoder {
             let w1 = format!("{block}.ff.w1");
             let activated = if w.linear_precision == LinearPrecision::Int8 && w.is_int8(&w1) {
                 let packed = normalized.pack(Packing::Rotate, w.linear_precision)?;
+                drop(normalized);
                 w.linear_swiglu_prepacked(&packed, None, &w1)?
             } else {
                 self.linear(&normalized, &w1)?.swiglu()?
             };
             let delta = self.linear(&activated, &format!("{block}.ff.w2"))?;
+            drop(activated);
             hidden = hidden.add_scaled(&delta, &w.vector(&format!("{block}.scale2"))?)?;
         }
 
         let video = hidden.slice(0, grid.video_rows(), 0, DIM)?;
+        drop(hidden);
         let normalized = w.norm(&video, "norm_out", NORM_EPSILON)?;
+        drop(video);
         let frames = grid.output_frames();
         let (height, width) = (grid.height * PATCH, grid.width * PATCH);
         let pixels = Array::empty(device, 3, frames * height * width)?;

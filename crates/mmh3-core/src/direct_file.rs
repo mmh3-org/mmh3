@@ -59,6 +59,19 @@ impl DirectFile {
         Self::open_buffered(path)
     }
 
+    /// Checks the descriptor used for the reads, since an atomic replacement can
+    /// change which checkpoint a path names after the layout was planned.
+    pub fn open_version(path: &Path, identity: u64) -> io::Result<Self> {
+        let reader = Self::open(path)?;
+        if crate::mapped_file::identity_of(&reader.file.metadata()?) != identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint changed after selection",
+            ));
+        }
+        Ok(reader)
+    }
+
     /// Opens `path` for buffered reads at any offset, which still leave the page cache as
     /// [`DirectFile::open`]'s do where the platform lets them.
     pub fn open_buffered(path: &Path) -> io::Result<Self> {

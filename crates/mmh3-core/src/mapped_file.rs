@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr;
@@ -17,11 +18,13 @@ unsafe extern "C" {
         descriptor: i32,
         offset: i64,
     ) -> *mut c_void;
+    fn pread(descriptor: i32, target: *mut c_void, length: usize, offset: i64) -> isize;
     fn munmap(address: *mut c_void, length: usize) -> i32;
 }
 
 /// A read-only memory mapping of a whole file.
 pub struct MappedFile {
+    file: File,
     address: *mut c_void,
     length: usize,
     identity: u64,
@@ -31,28 +34,33 @@ pub struct MappedFile {
 unsafe impl Send for MappedFile {}
 unsafe impl Sync for MappedFile {}
 
+pub(crate) fn identity_of(info: &std::fs::Metadata) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::os::unix::fs::MetadataExt;
+    let mut version = DefaultHasher::new();
+    (
+        info.dev(),
+        info.ino(),
+        info.len(),
+        info.ctime(),
+        info.ctime_nsec(),
+        info.mtime(),
+        info.mtime_nsec(),
+    )
+        .hash(&mut version);
+    version.finish()
+}
+
 impl MappedFile {
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        use std::os::unix::fs::MetadataExt;
         let info = file.metadata()?;
-        let mut version = DefaultHasher::new();
-        (
-            info.dev(),
-            info.ino(),
-            info.len(),
-            info.ctime(),
-            info.ctime_nsec(),
-            info.mtime(),
-            info.mtime_nsec(),
-        )
-            .hash(&mut version);
-        let identity = version.finish();
+        let identity = identity_of(&info);
         let length = usize::try_from(info.len())
             .map_err(|_| io::Error::other("file is too large to map"))?;
         if length == 0 {
             return Ok(Self {
+                file,
                 address: ptr::null_mut(),
                 length: 0,
                 identity,
@@ -73,10 +81,53 @@ impl MappedFile {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
+            file,
             address,
             length,
             identity,
         })
+    }
+
+    pub(crate) fn reader(&self) -> &File {
+        &self.file
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.length
+    }
+
+    pub(crate) fn read_into<'a>(
+        &self,
+        offset: usize,
+        target: &'a mut [MaybeUninit<u8>],
+    ) -> io::Result<&'a mut [u8]> {
+        let mut filled = 0;
+        while filled < target.len() {
+            let rest = &mut target[filled..];
+            // SAFETY: pread only writes to the destination. FileExt::read_exact_at
+            // would require the entire GPU allocation to be initialised first.
+            let n = unsafe {
+                pread(
+                    self.file.as_raw_fd(),
+                    rest.as_mut_ptr().cast(),
+                    rest.len().min(i32::MAX as usize),
+                    (offset + filled) as i64,
+                )
+            };
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            filled += n as usize;
+        }
+        // SAFETY: successful reads above covered the entire destination.
+        Ok(unsafe { std::slice::from_raw_parts_mut(target.as_mut_ptr().cast(), target.len()) })
     }
 
     pub(crate) fn identity(&self) -> u64 {

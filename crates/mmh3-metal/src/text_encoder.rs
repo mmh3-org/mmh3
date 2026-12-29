@@ -20,6 +20,10 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
+mod prefix;
+use prefix::Pass;
+pub use prefix::PicturePrefix;
+
 const PREFIX: &str = "model.";
 const EMBEDDING: &str = "embed_tokens.weight";
 const HEAD_DIM: usize = 128;
@@ -71,6 +75,7 @@ fn layer_count(file: &SafeTensors) -> Result<usize> {
 }
 
 pub struct MetalTextEncoder {
+    identity: u64,
     weights: Weights,
     hidden: usize,
     layers: usize,
@@ -102,7 +107,7 @@ fn embedding(file: &SafeTensors) -> Result<(File, u64, DType)> {
         .get(&format!("{PREFIX}{EMBEDDING}"))
         .ok_or_else(|| Error::new(format!("missing tensor {PREFIX}{EMBEDDING}")))?;
     Ok((
-        File::open(file.path())?,
+        file.reader().try_clone()?,
         file.file_offset(embedding),
         embedding.dtype,
     ))
@@ -241,6 +246,7 @@ impl MetalTextEncoder {
         }
 
         Ok(Self {
+            identity: file.local_identity(),
             weights,
             hidden,
             layers,
@@ -319,7 +325,7 @@ impl MetalTextEncoder {
     /// states after the listed layers.
     pub fn encode(&self, ids: &[u32], capture: &[usize]) -> Result<TextEncoding> {
         let positions: Vec<[usize; 3]> = (0..ids.len()).map(|position| [position; 3]).collect();
-        self.encode_positions(ids, &positions, &[], capture)
+        self.encode_positions(ids, &positions, &[], capture, Pass::Full)
     }
 
     /// Encodes a prompt with the embeddings of its pictures, in order: the pictures' rows take
@@ -330,6 +336,16 @@ impl MetalTextEncoder {
         prompt: &VisionPrompt,
         pictures: &[VisionEmbeddings],
         capture: &[usize],
+    ) -> Result<TextEncoding> {
+        self.encode_pictures(prompt, pictures, capture, Pass::Full)
+    }
+
+    fn encode_pictures(
+        &self,
+        prompt: &VisionPrompt,
+        pictures: &[VisionEmbeddings],
+        capture: &[usize],
+        pass: Pass<'_>,
     ) -> Result<TextEncoding> {
         if pictures.len() != prompt.picture_starts.len() {
             return Err(Error::new(format!(
@@ -344,7 +360,7 @@ impl MetalTextEncoder {
             .copied()
             .zip(pictures)
             .collect();
-        self.encode_positions(&prompt.ids, &prompt.positions, &pictures, capture)
+        self.encode_positions(&prompt.ids, &prompt.positions, &pictures, capture, pass)
     }
 
     fn encode_positions(
@@ -353,6 +369,7 @@ impl MetalTextEncoder {
         positions: &[[usize; 3]],
         pictures: &[(usize, &VisionEmbeddings)],
         capture: &[usize],
+        mut prefix: Pass<'_>,
     ) -> Result<TextEncoding> {
         let w = &self.weights;
         let vocabulary = w.shape(EMBEDDING)?[0];
@@ -368,7 +385,9 @@ impl MetalTextEncoder {
         for &(start, picture) in pictures {
             let fits = |rows: &Array| rows.shape() == [picture.tokens, self.hidden];
             if start < end
-                || start + picture.tokens > ids.len()
+                || start
+                    .checked_add(picture.tokens)
+                    .is_none_or(|end| end > ids.len())
                 || !fits(&picture.merged)
                 || !picture.deepstack.iter().all(fits)
             {
@@ -383,7 +402,10 @@ impl MetalTextEncoder {
         if let Some(stream) = &mut stream {
             // FP32 rows of the residual, the projections and the MLP, several of each alive at once.
             let ffn = w.shape("layers.0.mlp.gate_up_proj.weight")?[0] / 2;
-            stream.settle(w, ids.len() * (self.hidden * 64 + ffn * 16))?;
+            stream.settle(
+                w,
+                ids.len() * (self.hidden * 64 + ffn * 16) + prefix.workspace(),
+            )?;
         }
         let mut hidden = self.embed(ids)?;
         if !pictures.is_empty() {
@@ -425,14 +447,7 @@ impl MetalTextEncoder {
             let k = project("k", q_width, self.kv_heads)?;
             let v = qkv.slice(0, ids.len(), q_width + kv_width, kv_width)?;
             hidden = hidden.add(&w.linear(
-                &q.attention_at(
-                    &k,
-                    &v,
-                    self.heads,
-                    self.kv_heads,
-                    true,
-                    w.attention_precision,
-                )?,
+                &prefix.attend(self, layer, &q, &k, &v)?,
                 &format!("{p}.self_attn.o_proj"),
             )?)?;
             let normalized = w.norm(&hidden, &format!("{p}.post_attention_layernorm"), 1e-6)?;
@@ -440,7 +455,7 @@ impl MetalTextEncoder {
             let gate_up = w.linear(&normalized, &format!("{p}.mlp.gate_up_proj"))?;
             hidden = hidden.add(&w.linear_gated(&gate_up, &format!("{p}.mlp.down_proj"))?)?;
             if let Some(pass) = &mut pass {
-                pass.leave(layer);
+                pass.leave();
             }
 
             if capture.contains(&layer) {
@@ -451,7 +466,9 @@ impl MetalTextEncoder {
             }
             // The pictures' DeepStack features for this layer, with zeros in the other rows,
             // which leave them as they are.
-            if pictures
+            if prefix.adds_zeros(layer) {
+                hidden = hidden.add(&Array::zeros(&w.device, ids.len(), self.hidden)?)?;
+            } else if pictures
                 .iter()
                 .any(|(_, picture)| picture.deepstack.len() > layer)
             {

@@ -25,10 +25,37 @@ blocks on the device and reading the rest as they run` reports that choice. The 
 the DiT excludes the block reads during sampling. A 24 GB Mac generates the clip of `make generate`
 this way within 18 GB.
 
+Metal workers apply the session's patches before reading the blocks. This avoids
+reading tensors that a patch replaces. If the patched blocks fit beside the
+session's working memory, the worker reads them before accepting the first step.
+Otherwise it reads blocks as it runs. Keep the checkpoint and its patches
+available while the worker is running.
+
+When several ranks share a step, a worker can read just its range of rows from
+each of the three stacked attention projections. Those weights live separately
+from the rest of the block, so assigning a different range on the next request
+only replaces the projection. A complete block kept from a previous request
+can supply any range on the device. Once evicted, it too reads only the rows
+the current rank needs.
+
 A worker or [server](server.md) can keep several models for subsequent runs. It lets go of
 the model used least recently when the device needs more memory. `--vram-budget GB` holds it to
 less than the device would give, and `--idle-unload SECONDS` gives the memory back when nothing
 is asking.
+
+The budget limits live buffers. Before allocating a different size, Metal releases
+idle buffers and can wait for queued work to return more space. Driver allocations,
+page rounding and buffers held by other contexts can still raise the reported peak
+above the budget.
+
+When several Metal processes share one Mac, each sees its own working-set allowance.
+Together the text encoders and DiTs can force macOS to compress or swap memory.
+Start a Rust worker or server with `MMH3_STREAM_TEXT_ENCODER=1` to release each
+encoder layer after use. A [cached prompt](server.md) skips those reads even if
+the seed changes. Set `MMH3_PROMPT_CACHE_ENTRIES=2` to alternate two prompts.
+Leave `MMH3_STREAM_TEXT_ENCODER` unset
+when the models fit together and prompts change frequently. One-off `image` and
+`generate` commands already stream the encoder.
 
 MP4 output needs nothing further, since VideoToolbox is part of the system. ffmpeg is optional and
 only for the explicit `--ffmpeg` path. A machine that only hands work out to others needs none of
@@ -75,6 +102,12 @@ takes FP16 products with FP32 softmax and accumulation. A LoRA adapter's two pro
 copies of its weights. On an older macOS the defaults are FP16 products through MPS and FP32
 attention.
 
+For video VAE decoding with packed INT8 layers and FP16 attention, several spatial
+tiles can share each transformer projection. Each tile attends only to itself. The
+decoder keeps the input and output projections separate to preserve MPS rounding.
+It reduces the group size to fit the available working memory. This does not affect
+DWD or the picture VAE.
+
 `--linear-precision` selects the product of the DiT's INT8-weight layers:
 
 | Value | Mode |
@@ -111,6 +144,18 @@ the same encoder. INT8/FP8 attention, NVFP4 and LoRA merge mode are not yet supp
 The Metal CLI supports `generate`, `image`, `latent`, `device` and checkpoint inspection. The
 `bench` and `check` are not yet available. See [Usage](usage.md) for general command options.
 
+## Checkpoint reads
+
+The Rust loader uses up to eight threads per reader, including the calling thread. Set
+`MMH3_READ_WORKERS` to a number from 1 to 64 to change that limit. The loader also caps
+it at the available CPU parallelism and the number of read requests. Use
+`MMH3_READ_WORKERS=1` to read on the calling thread alone when other jobs are busy.
+This setting applies to weights read straight into place. Aligned reads through a staging
+buffer still run in sequence.
+
+By default, Rust asks macOS to bypass the page cache. Set `MMH3_USE_PAGE_CACHE=1` to
+use it.
+
 ## Multiple seeds
 
 Generate several candidates for one text prompt with a single model load. Give each output
@@ -126,9 +171,10 @@ target/release/mmh3 generate --models models --prompt 'A boat drifts past a jett
 ```
 
 `--batch-size` defaults to 2. Each seed has its own random stream, including the fresh
-noise after a draft. The group shares one refined prompt. Dense steps with packed INT8
-weights stack rows for the linear layers and attend within each seed. Sparse routing and
-MPS products run separately because changing matrix sizes can change how MPS rounds a sum.
+noise after a draft. The group shares one refined prompt. With packed INT8 weights the
+linear layers can process several seeds together for dense attention, Sol-Attn and VSA.
+Each seed routes and attends only to its own rows. Veda runs one seed at a time. Products
+that use MPS also stay separate because changing matrix sizes can change how MPS rounds a sum.
 A final group may be smaller. The model can also reduce a group to fit the estimated
 working memory for the full canvas. Other applications can still cause paging. Use
 `--batch-size 1` to process one seed at a time while still reusing the prompt and weights.

@@ -378,40 +378,30 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 Held::Alone => crate::metal::attention_precision(&options)?,
                 Held::Kept(_) => crate::metal::default_attention_precision(),
             };
-            let states = crate::resident::encode_prompt(
-                &file,
-                key,
-                &options,
-                || {
-                    if references.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    #[allow(unused_mut)]
-                    let mut vision = VisionEncoder::load(&file)?;
-                    #[cfg(feature = "metal")]
-                    vision.set_precision(
-                        crate::metal::default_linear_precision(),
-                        vision_precision,
-                    )?;
-                    Ok(references
-                        .iter()
-                        .map(|reference| vision.encode(&reference.vision.to_tensor()))
-                        .collect::<Result<Vec<_>, _>>()?)
-                },
-                |encoder, embeddings| {
-                    if references.is_empty() {
-                        return Ok((encoder.encode(&ids, &[])?.context, Vec::new()));
-                    }
-                    let grids: Vec<VisionGrid> = references
-                        .iter()
-                        .map(|r| VisionGrid::for_picture(r.vision.height, r.vision.width))
-                        .collect();
-                    let prompt =
-                        picture_prompt(&Tokenizer::h3(), &prompt, &grids, MAX_PROMPT_TOKENS);
-                    let context = encoder.encode_prompt(&prompt, embeddings, &[])?.context;
-                    Ok((context, prompt.modalities))
-                },
-            )?;
+            use crate::resident::PromptInput;
+            let vision = (!references.is_empty()).then(|| {
+                let grids: Vec<VisionGrid> = references
+                    .iter()
+                    .map(|r| VisionGrid::for_picture(r.vision.height, r.vision.width))
+                    .collect();
+                picture_prompt(&Tokenizer::h3(), &prompt, &grids, MAX_PROMPT_TOKENS)
+            });
+            let input = vision
+                .as_ref()
+                .map_or(PromptInput::Text(&ids), PromptInput::Vision);
+            let states = crate::resident::encode_prompt(&file, key, &options, input, || {
+                if references.is_empty() {
+                    return Ok(Vec::new());
+                }
+                #[allow(unused_mut)]
+                let mut vision = VisionEncoder::load(&file)?;
+                #[cfg(feature = "metal")]
+                vision.set_precision(crate::metal::default_linear_precision(), vision_precision)?;
+                Ok(references
+                    .iter()
+                    .map(|reference| vision.encode(&reference.vision.to_tensor()))
+                    .collect::<Result<Vec<_>, _>>()?)
+            })?;
             println!(
                 "prepared {} prompt tokens with {} pictures in {:.1} s",
                 states.0.shape[0],
