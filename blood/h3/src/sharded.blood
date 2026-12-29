@@ -157,28 +157,54 @@ test "worker precision preserves defaults and rejects unsupported explicit reque
     assert worker_precision(h3wire.ATTENTION_INT8_FP8,true,true)? == .Int8Fp8
 }
 
-fn check_rank_attention(s: h3wire.SparseSettings, steps: u32, tokens: u64) fails { h3net.Remote } {
-    if steps == 0 || (s.method != h3wire.DENSE && s.method != h3wire.SOL) {
-        fail invalid_work("multiple ranks require dense or Sol attention")
+fn check_rank_attention(s: h3wire.SparseSettings, steps: u32, layout: h3layout.PackedLayout) -> bool fails { h3net.Remote } {
+    if steps == 0 || (s.method != h3wire.DENSE && s.method != h3wire.SOL && s.method != h3wire.VSA) {
+        fail invalid_work("multiple ranks require dense, Sol or VSA attention")
     }
     // The last step is sparse whenever any earlier step can be sparse.
-    if h3lead.session_attention(s,steps-1,steps,tokens)? is .Some(.Sol { .. }) {
-        try {
-            h3attn.check_sol_tokens(tokens)?
-        } catch {
-            h3graph.Problem { message } => fail invalid_work(message)
+    let active = h3lead.session_attention(s,steps-1,steps,layout.len())?
+    try {
+        if active is .Some(.Sol { .. }) { h3attn.check_sol_tokens(layout.len())? }
+        if active is .Some(.Vsa { .. }) {
+            let plan = h3layout.VsaPlan.for_layout(layout)
+            h3attn.check_vsa_tiles(plan.tiles())?
+        }
+    } catch {
+        h3graph.Problem { message } => fail invalid_work(message)
+    }
+    active is .Some(.Vsa { .. })
+}
+
+fn check_rank_projection(g: h3graph.Graph, name: str, inputs: u64, outputs: u64) fails { h3graph.Problem } {
+    let key = "${name}.weight"
+    let (rows,cols) = h3lead.matrix_shape(g,key)?
+    if g.kind(key)? != "I8" || rows != outputs || cols != inputs || inputs % 256 != 0 {
+        fail h3graph.Problem { message: "invalid INT8 projection for $name" }
+    }
+    for field in ["weight_scale","bias"] {
+        let vector = "${name}.$field"
+        if field == "bias" && !g.has(vector) { continue }
+        let dtype = g.kind(vector)?
+        let shape = g.shape(vector)?
+        if (dtype != "F32" && (field == "weight_scale" || (dtype != "BF16" && dtype != "F16"))) ||
+            shape.is_empty() || shape[0] != outputs {
+            fail h3graph.Problem { message: "expected one value per output row for $vector" }
+        }
+        for dimension in shape[1..] {
+            if dimension != 1 { fail h3graph.Problem { message: "invalid projection vector for $vector" } }
         }
     }
 }
 
-fn check_rank_weights(g: h3graph.Graph, layers: u64, head_dim: u64) fails { h3graph.Problem } {
+fn check_rank_weights(g: h3graph.Graph, layers: u64, head_dim: u64, heads: u64, width: u64, vsa: bool) fails { h3graph.Problem } {
     if head_dim != h3shard.HEAD_DIM {
         fail h3graph.Problem { message: "multiple ranks require 128-wide attention heads" }
     }
+    let inner = heads * head_dim
     for layer in 0..layers {
-        if g.kind("blocks.${layer}.attn.qkv_proj.weight")? != "I8" {
-            fail h3graph.Problem { message: "a sharded step needs INT8 attention projections in block $layer" }
-        }
+        check_rank_projection(g,"blocks.${layer}.attn.qkv_proj",width,3*inner)?
+        let gate = "blocks.${layer}.attn.to_gate_compress"
+        if vsa && g.has("${gate}.weight") { check_rank_projection(g,gate,width,inner)? }
     }
 }
 
@@ -194,7 +220,7 @@ fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str,
     let (shape,prompt,conditions) = h3lead.decode_session_inputs(request,data) ?? fail invalid_work("invalid model inputs")
     let (o,wanted) = session_options(models,request,shape)?
     let layout = conditions.layout(shape,request.context_shape[0].to_u64()) ?? fail invalid_work("invalid step layout")
-    if request.ranks > 1 { check_rank_attention(request.sparse,request.steps,layout.len())? }
+    let vsa = request.ranks > 1 && check_rank_attention(request.sparse,request.steps,layout)?
     let m = try {
         worker_model(mut state.model,mut state.media.weights,o,move wanted)?
     } catch {
@@ -206,7 +232,10 @@ fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str,
     if m.dit.model.sigmas.len() >= 2 { fail invalid_work("worker needs a video diffusion checkpoint") }
     let (_,hits,reads) = state.media.weights.stats()
     try {
-        if request.ranks > 1 { check_rank_weights(m.dit.base,m.dit.model.layers,m.dit.model.head_dim)? }
+        if request.ranks > 1 {
+            let model = m.dit.model
+            check_rank_weights(m.dit.base,model.layers,model.head_dim,model.heads,model.width,vsa)?
+        }
         m.dit.plan(o,shape,prompt)?
         m.dit.read_prompt(d,mut state.media.weights,precision,prompt)?
         require_unchanged(m.identity.files)?

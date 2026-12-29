@@ -72,6 +72,15 @@ impl SparsePass {
         Self::sol_windows(device, tokens, heads, tau, sinks, 1)
     }
 
+    pub(crate) fn check_tiles(tiles: usize) -> Result<()> {
+        if tiles > MAX_TILES {
+            return Err(Error::new(format!(
+                "sparse attention takes up to {MAX_TILES} tiles of 64 tokens, not {tiles}"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_sol_tokens(tokens: usize) -> Result<()> {
         if tokens > MAX_TILES * SPARSE_BLOCK {
             return Err(Error::new("too many tokens for Sol-Attn".into()));
@@ -150,11 +159,7 @@ impl SparsePass {
         if tiles == 0 || !fits_rows(tokens, heads, windows, false) {
             return Err(Error::new("invalid sparse attention dimensions".into()));
         }
-        if tiles > MAX_TILES {
-            return Err(Error::new(format!(
-                "sparse attention takes up to {MAX_TILES} tiles of 64 tokens, not {tiles}"
-            )));
-        }
+        Self::check_tiles(tiles)?;
         let table = |values: &[usize], offset: usize| -> Result<Buffer> {
             let bytes: Vec<u8> = values
                 .iter()

@@ -46,8 +46,13 @@ pub fn vsa(mut g: h3graph.Graph, heads: u64, starts: [u32], lengths: [u32], pref
     vsa_windows(mut g, heads, starts, lengths, prefix, kept, 1)?
 }
 
+pub fn check_vsa_tiles(tiles: u64) fails { h3graph.Problem } {
+    if tiles == 0 || tiles > 4096 { fail h3graph.Problem { message: "invalid VSA tile count" } }
+}
+
 pub fn vsa_windows(mut g: h3graph.Graph, heads: u64, starts: [u32], lengths: [u32], prefix: u64, kept: u64, windows: u64) -> SparsePass fails { h3graph.Problem } {
-    if starts.len() == 0 || starts.len() > 4096 || starts.len() != lengths.len() || prefix > starts.len() || kept > starts.len() - prefix {
+    check_vsa_tiles(starts.len())?
+    if starts.len() != lengths.len() || prefix > starts.len() || kept > starts.len() - prefix {
         fail h3graph.Problem { message: "invalid VSA plan" }
     }
     let rows: u64 = 0
@@ -99,6 +104,8 @@ priv fn allocate(mut g: h3graph.Graph, rows: u64, heads: u64, move starts: Vec<u
     for table in tables { windows.push(Window { starts: table, routed: g.words([0])? }) }
     SparsePass { routing: move routing, rows: rows * count, heads, windows: move windows, lengths: sizes, q, k, v, mean, variance, routes, counts, tails }
 }
+
+pub fn SparsePass.is_vsa(p: SparsePass) -> bool { p.routing is .Vsa { .. } }
 
 priv fn check_gate(p: SparsePass, gate: Option<h3graph.Buffer>) fails { h3graph.Problem } {
     if gate is .Some(b) {

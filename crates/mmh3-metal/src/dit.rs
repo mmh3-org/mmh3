@@ -608,11 +608,7 @@ impl MetalDit {
             self.prepare_attention(project, prepacked, prefix, angles, self.config.heads)?;
         let attended = match attention {
             Some(BlockAttention::Pass(sparse)) => {
-                let gate = format!("{prefix}.attn.to_gate_compress");
-                let gate = (sparse.is_vsa() && self.weights.contains(&format!("{gate}.weight")))
-                    .then(|| project(&gate))
-                    .transpose()?;
-                sparse.attend(&inputs, gate.as_ref())?
+                self.attend_sparse(sparse, &inputs, prefix, project)?
             }
             Some(BlockAttention::Veda(veda, layer)) => veda.attend(&inputs, layer)?,
             Some(BlockAttention::Windows(count)) => inputs.attend_separately(count)?,
@@ -625,6 +621,20 @@ impl MetalDit {
         };
         self.weights
             .linear(&attended, &format!("{prefix}.attn.out_proj"))
+    }
+
+    fn attend_sparse(
+        &self,
+        pass: &SparsePass,
+        inputs: &AttentionInputs,
+        prefix: &str,
+        project: impl FnOnce(&str) -> Result<Array>,
+    ) -> Result<Array> {
+        let gate = format!("{prefix}.attn.to_gate_compress");
+        let gate = (pass.is_vsa() && self.weights.contains(&format!("{gate}.weight")))
+            .then(|| project(&gate))
+            .transpose()?;
+        pass.attend(inputs, gate.as_ref())
     }
 
     fn projection_rows(&self, heads: Range<usize>) -> Result<[Range<usize>; 3]> {
@@ -720,8 +730,8 @@ impl MetalDit {
         // write, since a transport has nowhere to put what arrives for a region that was never
         // made. That is why a rank makes them all up front rather than as it reaches them.
         for (region, bytes) in shard_regions(&shard, tokens, c.hidden, false) {
-            // This rank keeps its attention inputs in its own arrays and Metal has no VSA gate.
-            // Nothing outside writes to either, so neither is made.
+            // QKV and the optional VSA gate are projected locally from the same exchanged
+            // rows. No peer ever writes to their regions.
             if !matches!(region, Region::Inputs | Region::Gate) {
                 context
                     .exchange
@@ -767,16 +777,16 @@ impl MetalDit {
         // Every token, this rank's heads. The projection runs over the whole sequence because the
         // attention that follows does.
         let started = Instant::now();
-        let qkv = self.project_exchanged_inputs(
-            prefix,
-            &input,
-            &scales.read_f32(0, tokens, 1)?,
-            tokens,
-            own.clone(),
-        )?;
+        let scales = scales.read_f32(0, tokens, 1)?;
+        let qkv = self.project_exchanged_inputs(prefix, &input, &scales, tokens, own.clone())?;
         let attended = if let Some(pass) = sparse {
             let inputs = self.prepare_attention(|_| Ok(qkv), None, prefix, angles, own.len())?;
-            pass.attend(&inputs, None)?
+            self.attend_sparse(pass, &inputs, prefix, |gate| {
+                // Gate columns have the same head order as Q, without the K and V runs.
+                let columns = self.projection_rows(own.clone())?;
+                self.weights
+                    .linear_quantized(input.buffer(), &scales, tokens, gate, &columns[..1])
+            })?
         } else {
             let part = |offset: usize, name: &str| -> Result<Array> {
                 let x = qkv
@@ -969,34 +979,42 @@ impl MetalDit {
         &self,
         sparse: Option<&SparseAttention>,
         steps: usize,
-        tokens: usize,
+        layout: &PackedLayout,
     ) -> Result<()> {
         if steps == 0 {
             return Err(Error::new(
                 "a shared session needs at least one step".into(),
             ));
         }
+        let tokens = layout.len();
         let method = match sparse {
             Some(settings) => {
                 if !(0.0..=1.0).contains(&settings.start_fraction) {
                     return Err(Error::new("invalid sparse start fraction".into()));
                 }
-                // Sol can only turn on as the denoising step increases.
                 match settings.method {
                     SparseMethod::Sol { tau } if !tau.is_finite() => {
                         return Err(Error::new("invalid Sol threshold".into()));
                     }
-                    SparseMethod::Sol { .. }
-                        if tokens < settings.min_tokens
-                            || !settings.applies_to_step(steps - 1, steps) =>
+                    SparseMethod::Vsa { sparsity } if !(0.0..=1.0).contains(&sparsity) => {
+                        return Err(Error::new("invalid VSA sparsity".into()));
+                    }
+                    SparseMethod::Veda { .. } => Some(settings.method),
+                    // The last step is sparse whenever any earlier step is sparse.
+                    _ if tokens < settings.min_tokens
+                        || !settings.applies_to_step(steps - 1, steps) =>
                     {
                         None
                     }
-                    other => Some(other),
+                    _ => Some(settings.method),
                 }
             }
             None => None,
         };
+        if matches!(method, Some(SparseMethod::Vsa { .. })) {
+            // Partially filled cubes and prefix segments can take more tiles than a flat sequence.
+            SparsePass::check_tiles(VsaPlan::for_layout(layout).tile_starts.len())?;
+        }
         self.check_shared_attention(method, tokens)
     }
 
@@ -1008,25 +1026,30 @@ impl MetalDit {
             ));
         }
         match method {
-            None => {}
+            None | Some(SparseMethod::Vsa { .. }) => {}
             Some(SparseMethod::Sol { .. }) => {
                 SparsePass::check_sol_tokens(tokens)?;
             }
-            _ => {
+            Some(SparseMethod::Veda { .. }) => {
                 return Err(Error::new(
-                    "multiple Metal ranks support dense attention or Sol".into(),
+                    "multiple Metal ranks do not support Veda".into(),
                 ));
             }
         }
-        // A rank exchanges the quantized block input, which only an INT8 projection has.
-        if let Some(layer) = (0..self.config.layers).find(|layer| {
-            !self
-                .weights
-                .is_int8(&format!("blocks.{layer}.attn.qkv_proj"))
-        }) {
-            return Err(Error::new(format!(
-                "a sharded step needs INT8 attention projections, and block {layer} has none"
-            )));
+        let c = &self.config;
+        for layer in 0..c.layers {
+            self.weights.check_rank_projection(
+                &format!("blocks.{layer}.attn.qkv_proj"),
+                c.hidden,
+                3 * c.inner(),
+            )?;
+            if matches!(method, Some(SparseMethod::Vsa { .. })) {
+                let gate = format!("blocks.{layer}.attn.to_gate_compress");
+                if self.weights.contains(&format!("{gate}.weight")) {
+                    self.weights
+                        .check_rank_projection(&gate, c.hidden, c.inner())?;
+                }
+            }
         }
         Ok(())
     }
@@ -1305,7 +1328,7 @@ impl MetalDit {
             (Some(SparseMethod::Vsa { sparsity }), Some(plan)) => Some(SparsePass::vsa_windows(
                 d,
                 plan,
-                c.heads,
+                heads,
                 plan.kept_video_tiles(sparsity),
                 count,
             )?),
@@ -1932,8 +1955,9 @@ mod tests {
             key_blocks: (0, 1),
             query_blocks: (1, 2),
         };
+        let layout = PackedLayout::new(tokens - 1, 1, 2, 2, 0, &[], &[]);
         dit.config.head_dim = 64;
-        let error = dit.check_shared_session(None, 2, tokens).unwrap_err();
+        let error = dit.check_shared_session(None, 2, &layout).unwrap_err();
         assert!(error.to_string().contains("128-wide"), "{error}");
         dit.config.head_dim = dim;
         // Synthetic QKV below bypasses the tiny checkpoint's floating-point projection.
@@ -1941,22 +1965,34 @@ mod tests {
             min_tokens: 0,
             ..Default::default()
         };
-        let error = dit.check_shared_session(Some(&sol), 2, tokens).unwrap_err();
+        let error = dit
+            .check_shared_session(Some(&sol), 2, &layout)
+            .unwrap_err();
         assert!(
             error.to_string().contains("INT8 attention projections"),
             "{error}"
         );
         let error = dit
-            .check_shared_session(Some(&sol), 2, 4096 * 64 + 1)
+            .check_shared_session(
+                Some(&sol),
+                2,
+                &PackedLayout::new(4096 * 64, 1, 2, 2, 0, &[], &[]),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("too many tokens"), "{error}");
+        let vsa = SparseAttention::vsa(0.5);
         let error = dit
-            .check_shared_session(Some(&SparseAttention::vsa(0.5)), 2, tokens)
+            .check_shared_session(
+                Some(&vsa),
+                2,
+                &PackedLayout::new(1, 16384, 2, 2, 0, &[], &[]),
+            )
             .unwrap_err();
-        assert!(
-            error.to_string().contains("multiple Metal ranks"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("tiles"), "{error}");
+        let error = dit
+            .check_shared_session(Some(&SparseAttention::vsa(f64::NAN)), 2, &layout)
+            .unwrap_err();
+        assert!(error.to_string().contains("VSA sparsity"), "{error}");
         for precision in [
             AttentionPrecision::Fp32,
             AttentionPrecision::Fp16,
@@ -1998,23 +2034,50 @@ mod tests {
 
         let mut sol = SparseAttention::default();
         let limit = 4096 * 64;
-        dit.check_shared_session(Some(&sol), 2, limit).unwrap();
-        assert!(dit.check_shared_session(Some(&sol), 2, limit + 1).is_err());
-        dit.check_shared_session(Some(&sol), 1, limit + 1).unwrap();
+        let exact = PackedLayout::new(limit - 1, 1, 2, 2, 0, &[], &[]);
+        let over = PackedLayout::new(limit, 1, 2, 2, 0, &[], &[]);
+        dit.check_shared_session(Some(&sol), 2, &exact).unwrap();
+        assert!(dit.check_shared_session(Some(&sol), 2, &over).is_err());
+        dit.check_shared_session(Some(&sol), 1, &over).unwrap();
         sol.min_tokens = limit + 2;
-        dit.check_shared_session(Some(&sol), 2, limit + 1).unwrap();
+        dit.check_shared_session(Some(&sol), 2, &over).unwrap();
 
-        check_rank_block(&dit, 64, false);
-        check_rank_block(&dit, 193, true);
+        check_rank_block(&dit, 64, |_| None);
+        check_rank_block(&dit, 193, |heads| {
+            Some(SparsePass::sol(dit.device(), 193, heads, 1.3, SparseSinks::default()).unwrap())
+        });
     }
 
-    fn check_rank_block(dit: &MetalDit, tokens: usize, sol: bool) {
-        let (c, device) = (dit.config.clone(), dit.weights.device.clone());
-        let pass = |heads| {
-            sol.then(|| {
-                SparsePass::sol(&device, tokens, heads, 1.3, SparseSinks::default()).unwrap()
-            })
+    #[test]
+    #[ignore = "loads the video checkpoint and FastH3 patch when present"]
+    fn two_ranks_project_the_fasth3_gate_for_their_own_heads() {
+        let patch = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../models/patches/minimax_h3_fasth3_vsa_datafree_patch_rank64.safetensors"
+        ));
+        if !patch.exists() {
+            eprintln!("no FastH3 patch, skipping");
+            return;
+        }
+        let Some(mut dit) = checkpoint(false) else {
+            return;
         };
+        dit.add_lora(&SafeTensors::open(patch).unwrap(), 1.0)
+            .unwrap();
+        assert!(dit.has_vsa_gates());
+        dit.set_linear_precision(crate::LinearPrecision::Int8)
+            .unwrap();
+        let layout = PackedLayout::new(1, 3, 16, 16, 0, &[], &[]);
+        let plan = VsaPlan::for_layout(&layout);
+        dit.check_shared_session(Some(&SparseAttention::vsa(0.5)), 4, &layout)
+            .unwrap();
+        check_rank_block(&dit, layout.len(), |heads| {
+            Some(SparsePass::vsa(dit.device(), &plan, heads, plan.kept_video_tiles(0.5)).unwrap())
+        });
+    }
+
+    fn check_rank_block(dit: &MetalDit, tokens: usize, pass: impl Fn(usize) -> Option<SparsePass>) {
+        let (c, device) = (dit.config.clone(), dit.weights.device.clone());
         let x = Array::from_f32(
             &device,
             tokens,
@@ -2031,12 +2094,53 @@ mod tests {
             exchange: &mut one,
             timing: Default::default(),
         };
+        let single = pass(c.heads);
         let whole = dit
-            .attend_rank(&x, "blocks.0", None, &mut alone, pass(c.heads).as_ref())
+            .attend_rank(&x, "blocks.0", None, &mut alone, single.as_ref())
             .unwrap()
             .to_f32()
             .unwrap();
 
+        if let Some(gated) = single.as_ref().filter(|p| p.is_vsa()) {
+            let input = alone
+                .exchange
+                .region(Region::Normalized, tokens * c.hidden)
+                .unwrap();
+            let scales = alone
+                .exchange
+                .region(Region::Scales, tokens * 4)
+                .unwrap()
+                .read_f32(0, tokens, 1)
+                .unwrap();
+            let project = |name: &str| {
+                dit.weights
+                    .linear_quantized(input.buffer(), &scales, tokens, name, &[])
+            };
+            let reference = dit
+                .attention(
+                    &project,
+                    None,
+                    "blocks.0",
+                    None,
+                    Some(BlockAttention::Pass(gated)),
+                    0,
+                )
+                .unwrap()
+                .to_f32()
+                .unwrap();
+            assert_eq!(whole, reference);
+            let inputs = dit
+                .prepare_attention(project, None, "blocks.0", None, c.heads)
+                .unwrap();
+            let bare = gated.attend(&inputs, None).unwrap();
+            let bare = dit
+                .weights
+                .linear(&bare, "blocks.0.attn.out_proj")
+                .unwrap()
+                .to_f32()
+                .unwrap();
+            assert_ne!(whole, bare, "the gate must affect the block output");
+        }
         let shards: Vec<Shard> = (0..2)
             .map(|r| Shard::even(r, 2, tokens, c.heads, 1))
             .collect();

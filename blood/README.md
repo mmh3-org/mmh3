@@ -93,9 +93,11 @@ locally. Each selected step worker must support the chosen precision.
 Each explicit setting requires a separate capability in the protocol 5
 handshake. Upgrade older workers before requesting either one. A CUDA
 worker built without FP8 support can still accept BF16. Multiple Blood
-ranks support dense attention and Sol with 128-wide heads and INT8 QKV
-projections throughout. Each active Sol step can have up to 262,144 tokens
-across the ranks. A single rank also supports VSA. If no step worker accepts
+ranks support dense attention, Sol and VSA with 128-wide heads and INT8
+QKV projections throughout. Any gates used by VSA must also be INT8.
+The whole sequence can have up to 4,096 tiles on an active sparse step.
+Sol packs 64 tokens per tile. VSA counts partial video cubes and separate
+prefix segments as distinct tiles. If no step worker accepts
 a request, the Blood leader reports the error. Rust can fall back to a
 compatible local GPU.
 

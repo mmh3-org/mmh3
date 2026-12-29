@@ -86,15 +86,19 @@ fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Opt
 
 fn attend_block(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
     let native = mode.precision == .Bf16 || mode.precision == .Int8Fp8
+    let vsa = if mode.sparse is .Some(pass) { pass.is_vsa() } else { false }
+    if vsa != mode.vsa { fail h3graph.Problem { message: "inconsistent VSA routing" } }
     if mode.rank is .Some(span) {
-        if mode.windows != 1 || mode.veda.is_some() || mode.vsa {
-            fail h3graph.Problem { message: "a shared step requires dense or Sol attention over one window" }
+        if mode.windows != 1 || mode.veda.is_some() {
+            fail h3graph.Problem { message: "a shared step requires dense, Sol or VSA attention over one window" }
         }
         let .Plain(local) = x else { fail h3graph.Problem { message: "expected normalised local rows" } }
         let .Some(rotation) = angles else { fail h3graph.Problem { message: "missing rotation for shared step" } }
         let first = span.heads[0].to_u64()
         let count = span.heads[1].to_u64()-first
-        let part = h3linear.project_heads(mut g,local,"${p}.attn.qkv_proj",rotation.rows,heads,first,count,mode.quantised_rank_adapter)?
+        let gate_name = "${p}.attn.to_gate_compress"
+        let key: Option<str> = if mode.vsa && g.has("${gate_name}.weight") { .Some(gate_name) } else { .None }
+        let (part,gate) = h3linear.project_rank(mut g,local,"${p}.attn.qkv_proj",key,rotation.rows,heads,first,count,mode.quantised_rank_adapter)?
         let q = g.vector("${p}.attn.q_norm.weight")?
         let k = g.vector("${p}.attn.k_norm.weight")?
         let row = span.tokens[0].to_u64()
@@ -102,7 +106,7 @@ fn attend_block(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Optio
         let columns = heads*h3shard.HEAD_DIM
         if native {
             let packed = if mode.sparse is .Some(pass) {
-                h3attn.sparse_cuda_packed(mut g,pass,part,count,q,k,0.00001,.Some(rotation),1,.None,mode.precision == .Int8Fp8)?
+                h3attn.sparse_cuda_packed(mut g,pass,part,count,q,k,0.00001,.Some(rotation),1,gate,mode.precision == .Int8Fp8)?
             } else {
                 h3attn.dense_cuda_packed(mut g,part,count,q,k,0.00001,.Some(rotation),1,mode.precision == .Int8Fp8)?
             }
@@ -110,7 +114,7 @@ fn attend_block(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Optio
         }
         if mode.sparse is .Some(pass) {
             let inputs = h3attn.inputs(mut g,part,count,q,k,0.00001,.Some(rotation),mode.precision != .Fp32,false,mode.precision == .Int8Fp16)?
-            let attended = h3attn.sparse(mut g,pass,inputs,.None)?
+            let attended = h3attn.sparse(mut g,pass,inputs,gate)?
             return g.scatter(attended,row,local.rows,col,columns)?
         }
         let width = count * h3shard.HEAD_DIM
@@ -122,7 +126,7 @@ fn attend_block(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Optio
         return g.scatter(result,row,local.rows,col,columns)?
     }
     if native {
-        if mode.veda.is_some() || (mode.vsa && mode.sparse.is_none()) {
+        if mode.veda.is_some() {
             fail h3graph.Problem { message: "unsupported native CUDA attention mode" }
         }
         let q = g.vector("${p}.attn.q_norm.weight")?
