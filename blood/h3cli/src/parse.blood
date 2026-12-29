@@ -117,6 +117,23 @@ priv fn video_settings(mut o: Options, keyframe: bool, refs: bool) fails { Error
     let extra = (22 - frames % 17) % 17
     if frames > std.u64.MAX - extra { fail bad("--frames exceeds the frame grid") }
     o.frames = frames + extra
+    if o.raw.lookup("draft-mode") is .Some(mode) {
+        if o.draft_steps == 0 { fail bad("--draft-mode needs --draft-steps") }
+        o.draft_mode = match mode {
+            "spatial" => .Spatial
+            "temporal" => .Temporal
+            "both" => .Both
+            _ => fail bad("--draft-mode must be spatial, temporal or both")
+        }
+    }
+    if o.draft_mode != .Spatial {
+        if o.frames == 5 { fail bad("a temporal draft needs more than two latent frames") }
+        if o.draft_mode == .Temporal && o.raw.contains("latent-upscaler") { fail bad("--latent-upscaler requires a spatial draft") }
+        if o.devices.len() > 1 { fail bad("temporal drafts need local diffusion steps") }
+        for w in o.workers {
+            if w.units & STEP_UNIT != 0 { fail bad("temporal drafts need local diffusion steps") }
+        }
+    }
     o.shift_video = real(o.raw, "shift-video", 12.0)?
     o.shift_audio = real(o.raw, "shift-audio", 3.0)?
     if o.shift_video <= 0.0 || o.shift_audio <= 0.0 { fail bad("diffusion shifts must be positive") }
@@ -201,7 +218,7 @@ pub fn parse(command: str, args: [str]) -> Options fails { Error } {
     o.veda_sparsity = fraction(m, "veda-sparsity")?
     o.veda_reference_sparsity = fraction(m, "veda-reference-sparsity")?
     if image { image_settings(mut o)? } else { video_settings(mut o, keyframe, refs)? }
-    if o.draft_steps > 0 && (o.canvas_width % 64 != 0 || o.canvas_height % 64 != 0) { fail bad("--draft-steps needs canvas sides divisible by 64") }
+    if o.draft_steps > 0 && o.draft_mode != .Temporal && (o.canvas_width % 64 != 0 || o.canvas_height % 64 != 0) { fail bad("--draft-steps needs canvas sides divisible by 64") }
     o
 }
 

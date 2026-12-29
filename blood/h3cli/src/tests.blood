@@ -74,6 +74,31 @@ test "ordered machines and multiple media" {
     assert keyframe_canvas(1920,1080)? == (1344u64,768u64)
 }
 
+test "video draft axes validate the active grid before choosing workers" {
+    let t = parse("generate",["--prompt","boat","--out","a.mp4","--width","96","--height","32",
+        "--draft-steps","1","--draft-mode","temporal","--frames","6","--worker","host:1","--worker-units","prompt"])?
+    assert t.draft_mode == .Temporal && t.frames == 22
+    let b = parse("generate",["--prompt","boat","--out","{seed}.mp4","--seeds","17,29","--width","640","--height","384",
+        "--draft-steps","1","--draft-mode","both","--latent-upscaler","file","--frames","73"])?
+    assert b.draft_mode == .Both && b.seeds.len() == 2
+    assert invalid("image",["--draft-mode","spatial","--draft-steps","1"])
+    assert invalid("generate",["--draft-mode","temporal"])
+    assert invalid("generate",["--draft-mode","spatial","--draft-steps","0"])
+    assert invalid("generate",["--draft-mode","xyz","--draft-steps","1"])
+    assert invalid("generate",["--draft-mode","temporal","--draft-steps","1","--latent-upscaler","file"])
+    for mode in ["both","temporal"] {
+        assert invalid("generate",["--draft-mode",mode.clone(),"--draft-steps","1","--frames","5"])
+        assert invalid("generate",["--draft-mode",mode.clone(),"--draft-steps","1","--devices","0,1"])
+        assert invalid("generate",["--draft-mode",mode.clone(),"--draft-steps","1","--worker","host:1"])
+        assert invalid("generate",["--draft-mode",mode.clone(),"--draft-steps","1","--worker","host:1","--worker-units","steps"])
+        assert invalid("generate",["--draft-mode",mode.clone(),"--draft-steps","1","--local-worker"])
+    }
+    for mode in ["spatial","both"] {
+        assert invalid("generate",["--draft-mode",mode.clone(),"--draft-steps","1","--width","96"])
+        assert invalid("generate",["--draft-mode",mode.clone(),"--draft-steps","1","--height","96"])
+    }
+}
+
 test "usage and numeric errors" {
     assert rejected("worker", [])
     assert rejected("image", ["--out","x.png"])

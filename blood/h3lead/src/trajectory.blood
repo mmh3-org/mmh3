@@ -23,7 +23,7 @@ pub fn Trajectory.apply_velocity(mut tr: Trajectory, o: h3cli.Options, shape: h3
     }
     if !cfg.dwd {
         if i + 1 == o.draft_steps {
-            tr.samples.video = redraw(shape,cfg,tr.samples.video,video,mut tr.rng,resize)?
+            tr.samples.video = redraw(shape,o.draft_mode != .Temporal,cfg,tr.samples.video,video,mut tr.rng,resize)?
         } else {
             h3sampler.advance(rule,i,grid.video,mut tr.samples.video,video,mut tr.rng)
         }
@@ -31,14 +31,56 @@ pub fn Trajectory.apply_velocity(mut tr: Trajectory, o: h3cli.Options, shape: h3
     if shape.audio_frames > 0 { h3sampler.advance(rule,i,grid.audio,mut tr.samples.audio,audio,mut tr.rng) }
 }
 
-fn redraw(shape: h3layout.GenerationShape, cfg: Step, latent: [f32], velocity: [f32],
+fn redraw(shape: h3layout.GenerationShape, spatial: bool, cfg: Step, latent: [f32], velocity: [f32],
     mut rng: h3sampler.NormalSampler, resize: (h3layout.GenerationShape,move Vec<f32>) -> Result<Vec<f32>,h3graph.Problem> from { resize }) -> Vec<f32>
     fails { h3graph.Problem } {
     if latent.len() != velocity.len() { fail h3graph.Problem { message: "invalid draft velocity" } }
     let clean = Vec.with_capacity<f32>(latent.len())
     for i in 0..latent.len() { clean.push(latent[i] - cfg.sigma * velocity[i]) }
-    let pixels = resize(shape,move clean)?
+    let expanded = shape
+    if shape.timeline is .Some(t) {
+        let plane = (shape.height/16)*(shape.width/16)
+        clean = t.expand(clean,plane) ?? fail h3graph.Problem { message: "invalid temporal draft latent" }
+        expanded = h3layout.GenerationShape { latent_frames: t.full_frames, timeline: .None, ..shape }
+    }
+    let pixels = if spatial { resize(expanded,move clean)? } else { move clean }
     let fresh = rng.samples(pixels.len())
     for i in 0..pixels.len() { pixels[i] = (1.0 - cfg.next) * pixels[i] + cfg.next * fresh[i] }
     pixels
+}
+
+test "temporal redraw restores the full grid before resizing and drawing video and audio noise" {
+    let full = h3layout.GenerationShape.new(64,64,22)?
+    let grid = h3sampler.Schedule.uniform(2,1.0,1.0)
+    for mode in [h3cli.DraftMode.Temporal,h3cli.DraftMode.Both] {
+        let o = h3cli.Options { command: "generate", out: "a.mp4", draft_steps: 1, draft_mode: mode, sampler: "renoise" }
+        let shape = initial_shape(o,full)?
+        let cfg = setting(o,grid,0,1,false)?
+        let tr = Trajectory.start(17,shape)
+        let noise = tr.rng
+        let video = noise.samples(24*full.latent_frames*4*4)
+        let audio = tr.samples.audio.clone()
+        let velocity = Vec.filled<f32>(audio.len(),0.25)
+        h3sampler.advance(.Renoise,0,grid.audio,mut audio,velocity,mut noise)
+        let retained = [0.0f32,5.0,15.0,20.0]
+        let expected = [0.0f32,1.0,5.0,10.0,15.0,19.0,20.0]
+        let plane = (shape.height/16)*(shape.width/16)
+        let pixels = Vec.filled<f32>(tr.samples.video.len(),1.0)
+        for i in 0..pixels.len() {
+            let frame = i/plane
+            tr.samples.video[i] = 1.0 + retained[frame%4] + (frame/4).to_f32()
+        }
+        tr.apply_velocity(o,shape,cfg,grid,0,pixels,velocity,{ current,move clean =>
+            assert mode == .Both && current.latent_frames == full.latent_frames && current.timeline.is_none()
+            assert clean.len() == 24*full.latent_frames*2*2
+            try resize_draft(current,move clean)
+        })?
+        assert tr.samples.video.len() == video.len()
+        for i in 0..video.len() {
+            let frame = i/16
+            let clean = expected[frame%7] + (frame/7).to_f32()
+            assert tr.samples.video[i] == (1.0-cfg.next)*clean + cfg.next*video[i]
+        }
+        assert tr.samples.audio == audio && tr.rng.sample() == noise.sample()
+    }
 }

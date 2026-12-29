@@ -1,0 +1,91 @@
+namespace h3layout
+
+@derive(Copy)
+pub struct TemporalDraft { full_frames: u64 }
+
+pub fn GenerationShape.spatial_draft(s: GenerationShape) -> GenerationShape fails { std.Malformed } {
+    if s.width % 64 != 0 || s.height % 64 != 0 { fail std.Malformed { at: 0 } }
+    GenerationShape { width: s.width/2, height: s.height/2, ..s }
+}
+
+pub fn GenerationShape.temporal_draft(s: GenerationShape) -> GenerationShape fails { std.Malformed } {
+    if s.latent_frames <= 2 || s.timeline.is_some() { fail std.Malformed { at: 2 } }
+    let t = TemporalDraft { full_frames: s.latent_frames }
+    GenerationShape { latent_frames: t.frames(), timeline: .Some(t), ..s }
+}
+
+priv fn TemporalDraft.frames(t: TemporalDraft) -> u64 { t.full_frames/2+1 }
+
+fn position_draft(t: TemporalDraft, mut layout: PackedLayout) {
+    let video = layout.segment(.Video)
+    let plane = video.len()/t.frames()
+    let time = layout.positions[video.start*3]
+    let previous = 0u64
+    for i in 0..t.frames() {
+        let frame = std.num.min(2*i,t.full_frames-1)
+        for f in previous..frame { time += duration(f) }
+        let start = video.start+i*plane
+        for token in start..start+plane { layout.positions[3*token] = time }
+        previous = frame
+    }
+}
+
+pub fn TemporalDraft.expand(t: TemporalDraft, video: [f32], plane: u64) -> Option<Vec<f32>> {
+    if t.full_frames <= 2 || plane == 0 || video.is_empty() || video.len() % plane != 0 { return .None }
+    let planes = video.len()/plane
+    if planes % t.frames() != 0 || video.len()/t.frames() > std.u64.MAX/t.full_frames { return .None }
+    let out = Vec.with_capacity<f32>(video.len()/t.frames()*t.full_frames)
+    for c in 0..planes/t.frames() {
+        for i in 0..t.full_frames {
+            let a = (c*t.frames()+i/2)*plane
+            if i%2 == 0 || i+1 == t.full_frames {
+                let start = if i%2 == 0 { a } else { a+plane }
+                for v in video[start..start+plane] { out.push(v) }
+            } else {
+                // Interpolating by index would treat one-frame and four-frame intervals as equal.
+                let left = duration(i-1)
+                let weight = (left/(left+duration(i))).to_f32()
+                for k in a..a+plane { out.push(video[k]+(video[k+plane]-video[k])*weight) }
+            }
+        }
+    }
+    .Some(move out)
+}
+
+test "temporal drafts retain every second full-grid timestamp and the last frame" {
+    for frames in [22u64,39,73,90,124] {
+        let full = GenerationShape.new(96,64,frames)?
+        let small = full.temporal_draft()?
+        assert small.latent_frames == full.latent_frames/2+1 && small.audio_frames == full.audio_frames
+        let a = full.layout(7)
+        let b = small.layout(7)
+        let start = a.segment(.Video).start*3
+        assert start == b.segment(.Video).start*3
+        assert a.positions[..start] == b.positions[..start]
+        let plane = 6*3
+        for i in 0..small.latent_frames {
+            let src = start + std.num.min(2*i,full.latent_frames-1)*plane
+            let dst = start + i*plane
+            assert b.positions[dst..dst+plane] == a.positions[src..src+plane]
+        }
+    }
+    let full = GenerationShape.new(640,384,73)?
+    let both = full.spatial_draft()?.temporal_draft()?
+    assert (try both.temporal_draft()).is_err()
+    assert full.layout(47).segment(.Video).len() == 5280
+    assert both.layout(47).segment(.Video).len() == 720
+    assert both.audio_frames == full.audio_frames && both.frames == full.frames
+    assert (try GenerationShape.new(64,64,5)?.temporal_draft()).is_err()
+}
+
+test "expansion uses frame durations within each channel and keeps an even endpoint" {
+    let t = TemporalDraft { full_frames: 8 }
+    let video: Vec<f32> = [0.0,1.0, 5.0,6.0, 15.0,16.0, 20.0,21.0, 91.0,92.0,
+                         20.0,21.0, 25.0,26.0, 35.0,36.0, 40.0,41.0, 71.0,72.0]
+    let out = t.expand(video,2) ?? fail std.Malformed { at: 0 }
+    assert out == [0.0,1.0, 1.0,2.0, 5.0,6.0, 10.0,11.0, 15.0,16.0, 19.0,20.0, 20.0,21.0, 91.0,92.0,
+                   20.0,21.0, 21.0,22.0, 25.0,26.0, 30.0,31.0, 35.0,36.0, 39.0,40.0, 40.0,41.0, 71.0,72.0]
+    assert t.expand(video,0).is_none() && t.expand(video[..19],2).is_none()
+    let odd = TemporalDraft { full_frames: 7 }
+    assert odd.expand([0.0,5.0,15.0,20.0],1) is .Some(data) && data == [0.0,1.0,5.0,10.0,15.0,19.0,20.0]
+}

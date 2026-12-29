@@ -77,6 +77,11 @@ pub fn dimensions(o: h3cli.Options) -> h3layout.GenerationShape fails { std.Malf
     shape
 }
 
-pub fn phase(shape: h3layout.GenerationShape, draft: bool) -> h3layout.GenerationShape {
-    if draft { h3layout.GenerationShape { height: shape.height / 2, width: shape.width / 2, ..shape } } else { shape }
+pub fn initial_shape(o: h3cli.Options, shape: h3layout.GenerationShape) -> h3layout.GenerationShape fails { std.Malformed } {
+    if o.draft_steps == 0 { return shape }
+    match o.draft_mode {
+        .Spatial => shape.spatial_draft()?
+        .Temporal => shape.temporal_draft()?
+        .Both => shape.spatial_draft()?.temporal_draft()?
+    }
 }

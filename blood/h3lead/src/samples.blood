@@ -10,8 +10,7 @@ pub struct Conditions {
 }
 
 pub fn Conditions.layout(c: Conditions, shape: h3layout.GenerationShape, tokens: u64) -> h3layout.PackedLayout fails { h3graph.Problem } {
-    let layout = h3layout.PackedLayout.new(tokens, shape.latent_frames, shape.height / 16, shape.width / 16,
-        shape.audio_frames, c.keyframes, c.references)
+    let layout = shape.conditioned_layout(tokens,c.keyframes,c.references)
     if !c.modalities.is_empty() {
         if c.modalities.len() != tokens { fail h3graph.Problem { message: "prompt modality count mismatch" } }
         layout.set_text_modalities(c.modalities)
