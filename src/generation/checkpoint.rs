@@ -283,6 +283,10 @@ mod tests {
         "/tests/fixtures/dit_tiny.safetensors"
     );
 
+    fn read_inputs(options: &HashMap<&str, &str>) -> Result<Settings, Box<dyn std::error::Error>> {
+        Settings::read_inputs(options, &[], &[], String::new())
+    }
+
     fn options() -> HashMap<&'static str, &'static str> {
         HashMap::from([
             ("width", "128"),
@@ -310,8 +314,8 @@ mod tests {
             .unwrap();
         }
         let mut options = options();
-        let settings = Settings::parse(&options, &[]).unwrap();
         options.insert("dwd", path.to_str().unwrap());
+        let settings = read_inputs(&options).unwrap();
         symlink("a", &path).unwrap();
         let decoder = SafeTensors::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -354,7 +358,7 @@ mod tests {
             options.insert(role, path.to_str().unwrap());
         }
         options.insert("lora-strength", "0.75");
-        let settings = Settings::parse(&options, &[]).unwrap();
+        let settings = read_inputs(&options).unwrap();
         let files = DitFiles::open(&options, "dit", "").unwrap();
         let expected = metadata(&options, &settings, &files).unwrap();
         let checkpoint = files.checkpoint();
@@ -387,7 +391,7 @@ mod tests {
                 options.insert("draft-mode", mode);
                 options.insert("sampler", sampler);
                 let files = DitFiles::open(&options, "dit", "").unwrap();
-                let settings = Settings::parse(&options, &[]).unwrap();
+                let settings = read_inputs(&options).unwrap();
                 let shape = settings.preview_shape(&options).unwrap();
                 let expected = if mode == "temporal" {
                     (128, 64, 22)
@@ -483,7 +487,7 @@ mod tests {
                 assert_eq!(actual_noise.samples(128), noise.samples(128));
                 assert!(Draft::load(&path, &options, &settings, &files, 5).is_err());
                 options.insert("seed", "8");
-                let other = Settings::parse(&options, &[]).unwrap();
+                let other = read_inputs(&options).unwrap();
                 assert!(Draft::load(&path, &options, &other, &files, 4).is_err());
             }
         }
@@ -496,7 +500,7 @@ mod tests {
         options.insert("shift-audio", "1e-20");
         for draft_steps in ["2", "0"] {
             options.insert("draft-steps", draft_steps);
-            let settings = Settings::parse(&options, &[]).unwrap();
+            let settings = read_inputs(&options).unwrap();
             for sigmas in [&settings.schedule.video, &settings.schedule.audio] {
                 assert_eq!(sigmas[0], 1.0);
                 assert_eq!(sigmas[4], 0.0);
@@ -511,7 +515,7 @@ mod tests {
             for value in ["0", "-1", "NaN", "inf"] {
                 let mut options = options();
                 options.insert(flag, value);
-                assert!(Settings::parse(&options, &[]).is_err(), "{flag} {value}");
+                assert!(read_inputs(&options).is_err(), "{flag} {value}");
             }
         }
     }
@@ -523,12 +527,12 @@ mod tests {
         let path = dir.path().join("draft.safetensors");
         let name = path.to_str().unwrap();
         options.insert("resume-draft", name);
-        assert!(Settings::parse(&options, &[]).is_err());
+        assert!(read_inputs(&options).is_err());
         std::fs::write(&path, b"draft").unwrap();
-        assert!(Settings::parse(&options, &[]).is_ok());
+        assert!(read_inputs(&options).is_ok());
         for key in ["prompt", "prompt-file", "context", "save-draft", "out"] {
             options.insert(key, name);
-            assert!(Settings::parse(&options, &[]).is_err(), "{key}");
+            assert!(read_inputs(&options).is_err(), "{key}");
             options.remove(key);
         }
         #[cfg(unix)]
@@ -537,9 +541,9 @@ mod tests {
             std::fs::hard_link(&path, &alias).unwrap();
             let mut with_alias = options.clone();
             with_alias.insert("out", alias.to_str().unwrap());
-            assert!(Settings::parse(&with_alias, &[]).is_err());
+            assert!(read_inputs(&with_alias).is_err());
         }
         options.remove("draft-steps");
-        assert!(Settings::parse(&options, &[]).is_err());
+        assert!(read_inputs(&options).is_err());
     }
 }
