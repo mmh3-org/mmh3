@@ -2180,7 +2180,13 @@ mod tests {
 
         for (rows, pairs, use_bias, lora_rank) in [
             (64usize, 0usize, false, 0usize),
+            (65, dim * 3 / 8, false, 0),
             (100, dim / 2, true, 0),
+            (128, dim * 3 / 8 - 1, true, 17),
+            (129, dim * 3 / 8, true, 17),
+            (192, dim * 3 / 8 + 1, false, 0),
+            (193, dim * 3 / 8, true, 0),
+            (513, dim * 3 / 8, false, 17),
             (150, dim * 3 / 8, false, 0),
             (150, dim * 3 / 8, true, 16),
             (150, dim * 3 / 8, false, 12),

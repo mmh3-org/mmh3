@@ -14,6 +14,8 @@ private func pooled(_ change: Int) {
     poolLock.unlock()
 }
 
+private typealias GridSplit = (parts: Int, logicalWidth: Int)
+
 // One context serves every thread of the process, one thread at a time: its lock is taken for the
 // whole of every call that touches it, since its queue, its pipelines and its batch are one of
 // each. Command buffers retain their inputs until completion. Host reads and foreign-queue exports
@@ -28,7 +30,7 @@ private final class Context {
     let tensorSource: String
     var tensorLibrary: MTLLibrary?
     lazy var fragmentLayout = probeFragments()
-    var pipelines: [String: (state: MTLComputePipelineState, parts: Int)] = [:]
+    var pipelines: [String: (state: MTLComputePipelineState, split: GridSplit?)] = [:]
     var pending: MTLCommandBuffer?
     var activeEncoder: MTLComputeCommandEncoder?
     var activePipeline: MTLComputePipelineState?
@@ -750,9 +752,9 @@ func metalDispatch(
             do {
                 let key = String(cString: name)
                 let pipeline: MTLComputePipelineState
-                let parts: Int
+                let split: GridSplit?
                 if let cached = ctx.pipelines[key] {
-                    (pipeline, parts) = cached
+                    (pipeline, split) = cached
                 } else {
                     var library = ctx.library
                     if key.hasPrefix("mpp_") {
@@ -781,22 +783,23 @@ func metalDispatch(
                         library = ctx.tensorLibrary!
                     }
 
-                    // Rust and Blood both count whole tiles. Newer libraries can divide
-                    // one tile between threadgroups of two SIMD groups each.
-                    let factor = switch key {
-                    case "mpp_attention_unmasked_128", "mpp_sparse_attention_128": 2
-                    case "mpp_int8_inside", "mpp_int8_halves_inside": 4
-                    default: 1
+                    // Older libraries only have the original entry points. Keep the grid
+                    // selected with the pipeline so both hosts can submit the same logical tiles.
+                    let layout: GridSplit? = switch key {
+                    case "mpp_attention_unmasked_128", "mpp_sparse_attention_128": (2, 128)
+                    case "mpp_int8_inside", "mpp_int8_halves_inside": (4, 256)
+                    case "mpp_int8_qkv_inside": (2, 256)
+                    default: nil
                     }
-                    let canSplit = factor > 1 && ctx.fragmentLayout == .consecutive
+                    let canSplit = layout != nil && ctx.fragmentLayout == .consecutive
                     let partial = canSplit ? library.makeFunction(name: key + "_split") : nil
                     guard let function = partial ?? library.makeFunction(name: key) else {
                         throw BridgeError.message("Missing Metal kernel: \(key)")
                     }
 
                     pipeline = try ctx.device.makeComputePipelineState(function: function)
-                    parts = partial != nil ? factor : 1
-                    ctx.pipelines[key] = (pipeline, parts)
+                    split = partial != nil ? layout : nil
+                    ctx.pipelines[key] = (pipeline, split)
                 }
 
                 guard
@@ -806,7 +809,8 @@ func metalDispatch(
                     throw BridgeError.message("Tiled attention requires 32-thread SIMD groups")
                 }
 
-                if parts > 1, !groups || groupSize != 64 * parts || threads < 0 || threads > Int(UInt32.max) / parts {
+                let parts = split?.parts ?? 1
+                if let split, !groups || groupSize != split.logicalWidth || threads < 0 || threads > Int(UInt32.max) / parts {
                     throw BridgeError.message("Invalid split Metal grid")
                 }
                 let width = groupSize / parts
