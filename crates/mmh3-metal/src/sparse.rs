@@ -72,6 +72,13 @@ impl SparsePass {
         Self::sol_windows(device, tokens, heads, tau, sinks, 1)
     }
 
+    pub(crate) fn check_sol_tokens(tokens: usize) -> Result<()> {
+        if tokens > MAX_TILES * SPARSE_BLOCK {
+            return Err(Error::new("too many tokens for Sol-Attn".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn sol_windows(
         device: &Device,
         tokens: usize,
@@ -80,9 +87,7 @@ impl SparsePass {
         sinks: SparseSinks,
         windows: usize,
     ) -> Result<Self> {
-        if tokens > MAX_TILES * SPARSE_BLOCK {
-            return Err(Error::new("too many tokens for Sol-Attn".into()));
-        }
+        Self::check_sol_tokens(tokens)?;
         let starts: Vec<usize> = (0..tokens).step_by(SPARSE_BLOCK).collect();
         let lengths: Vec<usize> = starts
             .iter()

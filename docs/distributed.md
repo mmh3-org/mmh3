@@ -290,9 +290,11 @@ mixed run is a different video rather than a noisier one, and is reproducible on
 
 - A single Metal worker runs the same projections and attention as a local step. It keeps the
   refined prompt for the session and returns packed rows to the leader. This works with dense
-  attention, Sol-Attn and VSA. With several ranks, a Metal worker requires dense attention and
-  INT8 attention projections for the exchange. Use `--attention dense` when splitting FastH3
-  across Metal workers.
+  attention, Sol-Attn and VSA. With several ranks, Metal supports dense attention and
+  Sol-Attn. The exchange requires INT8 QKV projections in every block and 128-wide heads.
+  Each rank routes the full sequence for its own heads. A step that activates Sol can
+  have at most 262,144 tokens, including text, audio and conditions.
+  Use `--attention dense` when splitting a VSA model across Metal workers.
 - Metal workers refuse merged LoRA patches and attention precisions they cannot run. The leader
   can still run the steps locally if its own backend supports the requested options.
 - A Metal build refuses a merged LoRA and an attention precision other than its own only when it

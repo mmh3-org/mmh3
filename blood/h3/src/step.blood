@@ -121,7 +121,8 @@ pub fn step(mut g: h3graph.Graph, model: h3lead.Model, layout: h3layout.PackedLa
     if cfg.rank is .Some(span) {
         let lo = span.tokens[0].to_u64()
         let hi = span.tokens[1].to_u64()
-        if lo >= hi || hi > hidden.rows || cfg.windows != 1 || cfg.sparse.is_some() || cfg.dwd ||
+        if lo >= hi || hi > hidden.rows || cfg.windows != 1 || cfg.dwd ||
+            (cfg.sparse.is_some() && !(cfg.sparse is .Some(.Sol { .. }))) ||
             span.heads[0] >= span.heads[1] || span.heads[1].to_u64() > model.heads || model.head_dim != h3shard.HEAD_DIM {
             fail h3graph.Problem { message: "invalid distributed step" }
         }
@@ -138,7 +139,9 @@ pub fn step(mut g: h3graph.Graph, model: h3lead.Model, layout: h3layout.PackedLa
         match method {
             .Sol { tau } => {
                 let sinks = h3layout.SparseSinks.for_layout(layout)
-                mode.sparse = .Some(h3attn.sol_windows(mut g, layout.len(), model.heads, tau, sinks.key_blocks, sinks.query_blocks, cfg.windows)?)
+                // Routing sees the full sequence after the exchange, but only the heads this rank projects.
+                let heads = if cfg.rank is .Some(span) { (span.heads[1]-span.heads[0]).to_u64() } else { model.heads }
+                mode.sparse = .Some(h3attn.sol_windows(mut g, layout.len(), heads, tau, sinks.key_blocks, sinks.query_blocks, cfg.windows)?)
             }
             .Vsa { sparsity } => {
                 if cfg.dwd { fail h3graph.Problem { message: "DWD requires canvas order" } }

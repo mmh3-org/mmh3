@@ -157,6 +157,31 @@ test "worker precision preserves defaults and rejects unsupported explicit reque
     assert worker_precision(h3wire.ATTENTION_INT8_FP8,true,true)? == .Int8Fp8
 }
 
+fn check_rank_attention(s: h3wire.SparseSettings, steps: u32, tokens: u64) fails { h3net.Remote } {
+    if steps == 0 || (s.method != h3wire.DENSE && s.method != h3wire.SOL) {
+        fail invalid_work("multiple ranks require dense or Sol attention")
+    }
+    // The last step is sparse whenever any earlier step can be sparse.
+    if h3lead.session_attention(s,steps-1,steps,tokens)? is .Some(.Sol { .. }) {
+        try {
+            h3attn.check_sol_tokens(tokens)?
+        } catch {
+            h3graph.Problem { message } => fail invalid_work(message)
+        }
+    }
+}
+
+fn check_rank_weights(g: h3graph.Graph, layers: u64, head_dim: u64) fails { h3graph.Problem } {
+    if head_dim != h3shard.HEAD_DIM {
+        fail h3graph.Problem { message: "multiple ranks require 128-wide attention heads" }
+    }
+    for layer in 0..layers {
+        if g.kind("blocks.${layer}.attn.qkv_proj.weight")? != "I8" {
+            fail h3graph.Problem { message: "a sharded step needs INT8 attention projections in block $layer" }
+        }
+    }
+}
+
 fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str, address: std.sys.SocketAddr, process: u64, request: h3wire.OpenSession, data: [u8]) -> Vec<h3wire.PeerLink>
     needs { h3rdma.Native, std.sys.Net, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3net.Remote } {
     if state.session.is_some() { fail invalid_work("worker already has an active session") }
@@ -166,10 +191,10 @@ fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str,
         .None => false
     }
     if stale { close_model(mut state.media.weights,state.model.take()) }
-    if request.ranks > 1 && request.sparse.method != h3wire.DENSE { fail invalid_work("multiple ranks require dense attention") }
     let (shape,prompt,conditions) = h3lead.decode_session_inputs(request,data) ?? fail invalid_work("invalid model inputs")
     let (o,wanted) = session_options(models,request,shape)?
     let layout = conditions.layout(shape,request.context_shape[0].to_u64()) ?? fail invalid_work("invalid step layout")
+    if request.ranks > 1 { check_rank_attention(request.sparse,request.steps,layout.len())? }
     let m = try {
         worker_model(mut state.model,mut state.media.weights,o,move wanted)?
     } catch {
@@ -181,6 +206,7 @@ fn begin_session(mut state: StepState, d: h3gpu.Device, models: str, token: str,
     if m.dit.model.sigmas.len() >= 2 { fail invalid_work("worker needs a video diffusion checkpoint") }
     let (_,hits,reads) = state.media.weights.stats()
     try {
+        if request.ranks > 1 { check_rank_weights(m.dit.base,m.dit.model.layers,m.dit.model.head_dim)? }
         m.dit.plan(o,shape,prompt)?
         m.dit.read_prompt(d,mut state.media.weights,precision,prompt)?
         require_unchanged(m.identity.files)?

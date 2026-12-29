@@ -22,8 +22,12 @@ pub fn sol(mut g: h3graph.Graph, tokens: u64, heads: u64, tau: f32, key_blocks: 
     sol_windows(mut g, tokens, heads, tau, key_blocks, query_blocks, 1)?
 }
 
-pub fn sol_windows(mut g: h3graph.Graph, tokens: u64, heads: u64, tau: f32, key_blocks: (u64, u64), query_blocks: (u64, u64), windows: u64) -> SparsePass fails { h3graph.Problem } {
+pub fn check_sol_tokens(tokens: u64) fails { h3graph.Problem } {
     if tokens == 0 || tokens > 4096 * 64 { fail h3graph.Problem { message: "invalid SOL token count" } }
+}
+
+pub fn sol_windows(mut g: h3graph.Graph, tokens: u64, heads: u64, tau: f32, key_blocks: (u64, u64), query_blocks: (u64, u64), windows: u64) -> SparsePass fails { h3graph.Problem } {
+    check_sol_tokens(tokens)?
     let tiles = (tokens + 63) / 64
     if key_blocks.0 > key_blocks.1 || key_blocks.1 > tiles || query_blocks.0 > query_blocks.1 || query_blocks.1 > tiles {
         fail h3graph.Problem { message: "invalid SOL sinks" }
@@ -114,6 +118,13 @@ pub fn sparse_bf16(mut g: h3graph.Graph, p: SparsePass, qkv: h3graph.Buffer, hea
 pub fn sparse_cuda(mut g: h3graph.Graph, p: SparsePass, qkv: h3graph.Buffer, heads: u64,
     q: h3graph.Buffer, k: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>,
     windows: u64, gate: Option<h3graph.Buffer>, quantised: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let out = sparse_cuda_packed(mut g,p,qkv,heads,q,k,epsilon,angles,windows,gate,quantised)?
+    g.from_bf16(out)?
+}
+
+pub fn sparse_cuda_packed(mut g: h3graph.Graph, p: SparsePass, qkv: h3graph.Buffer, heads: u64,
+    q: h3graph.Buffer, k: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>,
+    windows: u64, gate: Option<h3graph.Buffer>, quantised: bool) -> h3graph.Buffer fails { h3graph.Problem } {
     if qkv.rows != p.rows || heads != p.heads || windows != p.windows.len() {
         fail h3graph.Problem { message: "sparse inputs do not match pass" }
     }
@@ -141,7 +152,7 @@ pub fn sparse_cuda(mut g: h3graph.Graph, p: SparsePass, qkv: h3graph.Buffer, hea
             let name = if quantised { "mpp_sol_int8_fp8_128" } else { "mpp_sol_bf16_128" }
             g.run(name,args,
                 [rows,h,w,t,tau.to_bits(),keys.0.to_u32(),keys.1.to_u32(),queries.0.to_u32(),queries.1.to_u32()],groups,true)?
-            g.from_bf16(out)?
+            out
         }
         .Vsa { prefix, kept } => {
             let params: Vec<u32> = [rows,h,w,t,prefix.to_u32(),kept.to_u32()]
@@ -163,7 +174,7 @@ pub fn sparse_cuda(mut g: h3graph.Graph, p: SparsePass, qkv: h3graph.Buffer, hea
             if gate is .Some(b) { args.push(g.to_bf16(b)?) }
             let name = if quantised { "mpp_vsa_int8_fp8_128" } else { "mpp_vsa_bf16_128" }
             g.run(name,args,params,groups,true)?
-            g.from_bf16(out)?
+            out
         }
     }
 }

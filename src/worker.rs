@@ -3865,31 +3865,6 @@ fn set_session_precision(dit: &mut Dit, _precision: u8) -> Result<(), Box<dyn Er
     Ok(())
 }
 
-/// The attention a shared run asks for, which one backend cannot always give it. A rank answers
-/// this when the session opens rather than when a step reaches it: a rank that refuses a session
-/// costs the leader a machine, and one that fails inside a step takes the whole run with it.
-#[cfg(feature = "cuda")]
-fn accept_sparse_attention(
-    _dit: &Dit,
-    _sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
-) -> Result<(), Box<dyn Error>> {
-    Ok(())
-}
-
-#[cfg(feature = "metal")]
-fn accept_sparse_attention(
-    _dit: &Dit,
-    sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
-) -> Result<(), Box<dyn Error>> {
-    if sparse.is_some() {
-        return Err(
-            "this build shares steps that attend densely, and this run asks for sparse attention"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 /// One of the leader's LoRAs or patches, in its own order.
 #[cfg(feature = "cuda")]
 pub(crate) fn add_adapter(
@@ -4212,8 +4187,12 @@ fn serve_shard(
     };
     let tokens = PackedLayout::for_inputs(&inputs).len();
     let sparse = sparse_attention(&open.sparse);
+    #[cfg(feature = "metal")]
     if open.ranks > 1 {
-        accept_sparse_attention(dit, sparse.as_ref())?;
+        if open.sparse.method != worker::SparseSettings::DENSE && sparse.is_none() {
+            return Err("unknown sparse attention method".into());
+        }
+        dit.check_shared_session(sparse.as_ref(), open.steps as usize, tokens)?;
     }
     let shard = session_shard(
         open.rank as usize,
@@ -4273,6 +4252,9 @@ fn serve_shard(
             other => return Err(format!("a leader sent {other:?} in a session").into()),
         }
         let step = worker::StepShard::decode(&body)?;
+        if step.step >= open.steps {
+            return Err("out of range sampler step".into());
+        }
         let values = &body[worker::StepShard::BYTES..];
         let video_values: usize = video_shape.iter().product();
         let audio_values: usize = audio_shape.iter().product();

@@ -87,8 +87,8 @@ fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Opt
 fn attend_block(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
     let native = mode.precision == .Bf16 || mode.precision == .Int8Fp8
     if mode.rank is .Some(span) {
-        if mode.windows != 1 || mode.sparse.is_some() || mode.veda.is_some() || mode.vsa {
-            fail h3graph.Problem { message: "a shared step requires dense attention over one window" }
+        if mode.windows != 1 || mode.veda.is_some() || mode.vsa {
+            fail h3graph.Problem { message: "a shared step requires dense or Sol attention over one window" }
         }
         let .Plain(local) = x else { fail h3graph.Problem { message: "expected normalised local rows" } }
         let .Some(rotation) = angles else { fail h3graph.Problem { message: "missing rotation for shared step" } }
@@ -101,8 +101,17 @@ fn attend_block(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Optio
         let col = first*h3shard.HEAD_DIM
         let columns = heads*h3shard.HEAD_DIM
         if native {
-            let packed = h3attn.dense_cuda_packed(mut g,part,count,q,k,0.00001,.Some(rotation),1,mode.precision == .Int8Fp8)?
+            let packed = if mode.sparse is .Some(pass) {
+                h3attn.sparse_cuda_packed(mut g,pass,part,count,q,k,0.00001,.Some(rotation),1,.None,mode.precision == .Int8Fp8)?
+            } else {
+                h3attn.dense_cuda_packed(mut g,part,count,q,k,0.00001,.Some(rotation),1,mode.precision == .Int8Fp8)?
+            }
             return g.scatter_bf16(packed,row,local.rows,col,columns)?
+        }
+        if mode.sparse is .Some(pass) {
+            let inputs = h3attn.inputs(mut g,part,count,q,k,0.00001,.Some(rotation),mode.precision != .Fp32,false,mode.precision == .Int8Fp16)?
+            let attended = h3attn.sparse(mut g,pass,inputs,.None)?
+            return g.scatter(attended,row,local.rows,col,columns)?
         }
         let width = count * h3shard.HEAD_DIM
         // Round normalisation and rotation at the same boundaries as a Rust peer before exchanging heads.

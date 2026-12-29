@@ -97,6 +97,68 @@ test "CUDA ranks attend to every row with just their own heads and exchange BF16
     }
 }
 
+test "rank admission checks all projections and the largest active Sol layout" {
+    let g = named_attention("blocks.0")
+    tensor(mut g, "blocks.1.attn.qkv_proj.weight", "F32", [768, 256])
+    assert (try check_rank_weights(g,1,128)).is_ok()
+    assert (try check_rank_weights(g,1,64)).is_err()
+    assert (try check_rank_weights(g,2,128)).is_err()
+    let s = h3wire.SparseSettings { method: h3wire.SOL, tau: 1.3, vsa_sparsity: 0.0, start_fraction: 0.5, min_tokens: 0 }
+    let limit = 4096 * 64u64
+    assert (try check_rank_attention(s,2,limit)).is_ok()
+    assert (try check_rank_attention(s,2,limit+1)).is_err()
+    assert (try check_rank_attention(s,1,limit+1)).is_ok()
+    s.min_tokens = (limit+2).to_u32()
+    assert (try check_rank_attention(s,2,limit+1)).is_ok()
+    s.method = h3wire.VSA
+    assert (try check_rank_attention(s,2,limit)).is_err()
+}
+
+test "Sol ranks route every tile for their own heads and scatter only their own rows" {
+    for precision in [h3lead.AttentionPrecision.Fp16, .Fp32, .Int8Fp16, .Bf16, .Int8Fp8] {
+        let g = attention_graph()
+        let x = g.input("tokens",65,256)?
+        let angles = g.input("angles",129,48)?
+        let span = h3wire.ShardSpan { tokens: [64,129], heads: [1,2] }
+        let native = precision == .Bf16 || precision == .Int8Fp8
+        let pass = h3attn.sol(mut g,129,1,1.3,(0,1),(1,2))?
+        let mode = Attention { precision, rank: .Some(span), sparse: .Some(move pass), quantised_rank_adapter: native }
+        let out = attend_block(mut g,.Plain(x),"b",2,.Some(angles),mode,0)?
+        let plan = g.schedule([out])?
+        assert out.rows == 65 && out.cols == 256 && plan.release[g.ops.len()] == [out.index()]
+        let kernel = match precision {
+            .Fp16 => "mpp_sparse_attention_128"
+            .Fp32 => "attention_sparse_128"
+            .Int8Fp16 => "mpp_sparse_attention_int8_128"
+            .Bf16 => "mpp_sol_bf16_128"
+            .Int8Fp8 => "mpp_sol_int8_fp8_128"
+        }
+        assert count(g,kernel) == 1 && count(g,"from_bf16") == 1
+        let attended = std.u64.MAX
+        let exchanged = false
+        for op in g.ops {
+            if op is .Kernel { name,args,params, .. } {
+                if name == kernel {
+                    if native {
+                        assert params == [129,1,1,3,1.3f32.to_bits(),0,1,1,2]
+                        attended = args[1].index()
+                    } else {
+                        assert params[0] == 3 && params[1] == 1 && args[3].rows == 129 && args[3].cols == 128
+                    }
+                }
+            }
+            if op is .Scatter { sent,received } {
+                assert sent.bytes == 129*128*2 && received.bytes == 65*256*2
+                if native { assert sent.index() == attended }
+                exchanged = true
+            }
+        }
+        assert exchanged
+        mode.vsa = true
+        assert (try attend_block(mut g,.Plain(x),"b",2,.Some(angles),mode,0)).is_err()
+    }
+}
+
 test "only the main denoiser quantises CUDA attention" {
     let options = h3cli.parse("image",["--prompt","boat","--out","boat.png","--attention-precision","int8-fp8"])?
     let g = attention_graph()
