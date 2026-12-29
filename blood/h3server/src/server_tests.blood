@@ -38,6 +38,10 @@ test "queued jobs can be deleted while the worker holds an earlier job" {
     assert claim(mut jobs).is_none()
 }
 
+test "the draft axis selector is only available for videos" {
+    assert allowed("draft-mode",false) && !allowed("draft-mode",true)
+}
+
 test "multipart forwards the Sol threshold for images and videos" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         let c = config([])?

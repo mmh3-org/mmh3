@@ -148,14 +148,16 @@ fn sample_on(mut peers: [h3net.Worker], o: h3cli.Options, plan: SessionPlan, sha
         fail h3graph.Problem { message: "invalid prompt context width" }
     }
     let grid = schedule(o,plan.model)?
-    let tr = Trajectory.start(o.seed,phase(shape,o.draft_steps > 0))
+    let initial = initial_shape(o,shape)?
+    if initial.timeline.is_some() { fail h3graph.Problem { message: "worker sessions carry no temporal draft positions" } }
+    let tr = Trajectory.start(o.seed,initial)
     if grid.steps() <= o.draft_steps { fail h3graph.Problem { message: "leave at least one step at full resolution" } }
     try {
         // A session fixes the shape. The sampler and the connections span both resolutions.
         let start_at = 0u64
         while start_at < grid.steps() {
             let draft = start_at < o.draft_steps
-            let current = phase(shape,draft)
+            let current = if draft { initial } else { shape }
             let stop_at = if draft { o.draft_steps } else { grid.steps() }
             let layout = conditions.layout(current,prompt.len()/CONTEXT_WIDTH)?
             let (request,data) = plan_session(o,current,prompt,conditions,peers,plan,layout,grid.steps(),draft)?

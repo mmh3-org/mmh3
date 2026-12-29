@@ -11,6 +11,9 @@ pub struct Machine {
     pub units: u32 = 15,
 }
 
+@derive(Copy, Eq)
+pub enum DraftMode { Spatial, Temporal, Both }
+
 pub struct Options {
     pub command: str,
     pub out: str,
@@ -27,6 +30,7 @@ pub struct Options {
     pub frames: u64 = 0,
     pub steps: u64 = 0,
     pub draft_steps: u64 = 0,
+    pub draft_mode: DraftMode = .Spatial,
     pub seed: u64 = 0,
     pub seeds: Vec<u64> = [],
     pub batch_size: u64 = 0,
@@ -84,7 +88,7 @@ priv fn allowed(name: str, image: bool) -> bool {
         "renoise-sigma" | "shift" => image,
         "frames" | "first-frame" | "last-frame" | "reference-audio" | "reference-video" |
         "schedule" | "sampler" | "shift-video" | "shift-audio" | "video-vae" | "audio-vae" |
-        "dwd" | "worker" | "worker-units" | "local-worker" | "token" |
+        "draft-mode" | "dwd" | "worker" | "worker-units" | "local-worker" | "token" |
         "vsa-sparsity" | "veda-predictor" | "veda-sparsity" | "veda-reference-sparsity" => !image,
         _ => false,
     }

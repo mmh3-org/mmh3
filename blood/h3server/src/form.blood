@@ -8,7 +8,7 @@ fn among(key: str, options: [str]) -> bool {
 fn allowed(key: str, image: bool) -> bool {
     if among(key, ["prompt","prompt-file","reference","width","height","seed","attention-precision","attention","sparse-tau","sparse-start","sparse-min-tokens","draft-steps","latent-upscaler","steps","patch","lora","lora-strength","lora-mode"]) { return true }
     if image { return among(key, ["min-generation-area","renoise-sigma","shift"]) }
-    among(key, ["context","frames","first-frame","last-frame","reference-audio","reference-video","schedule","sampler","shift-video","shift-audio","dwd","linear-precision","vsa-sparsity","veda-predictor","veda-sparsity","veda-reference-sparsity"])
+    among(key, ["context","frames","draft-mode","first-frame","last-frame","reference-audio","reference-video","schedule","sampler","shift-video","shift-audio","dwd","linear-precision","vsa-sparsity","veda-predictor","veda-sparsity","veda-reference-sparsity"])
 }
 
 fn safe(name: str) -> bool {

@@ -220,10 +220,11 @@ fn Denoiser.sample(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o
     shape: h3layout.GenerationShape, seeds: [u64]) -> Vec<h3lead.Trajectory>
     needs { h3numeric.HostMath, h3server.Status, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let paths = Vec.with_capacity<h3lead.Trajectory>(seeds.len())
-    for seed in seeds { paths.push(h3lead.Trajectory.start(seed, h3lead.phase(shape, o.draft_steps > 0))) }
+    let initial = h3lead.initial_shape(o,shape)?
+    for seed in seeds { paths.push(h3lead.Trajectory.start(seed,initial)) }
     for i in 0..dit.grid.steps() {
         let start = std.perf.now_ns()
-        let current = h3lead.phase(shape, i < o.draft_steps)
+        let current = if i < o.draft_steps { initial } else { shape }
         let layout = dit.conditions.layout(current,dit.tokens)?
         let cfg = h3lead.setting(o, dit.grid, i, layout.len(), dit.gated)?
         let available = if paths.len() > 1 { weights.available(d) ?? 0 } else { 0 }

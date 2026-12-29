@@ -9,7 +9,8 @@ pub const CANVAS_MULTIPLE: u64 = 32
 
 @derive(Copy)
 pub struct GenerationShape {
-    width: u64, height: u64, frames: u64, latent_frames: u64, audio_frames: u64
+    width: u64, height: u64, frames: u64, latent_frames: u64, audio_frames: u64,
+    timeline: Option<TemporalDraft> = .None
 }
 
 pub fn GenerationShape.image(width: u64, height: u64) -> GenerationShape fails { std.Malformed } {
@@ -39,5 +40,11 @@ pub fn GenerationShape.audio_latent_shape(s: GenerationShape) -> Vec<u64> {
 }
 
 pub fn GenerationShape.layout(s: GenerationShape, text_tokens: u64) -> PackedLayout {
-    PackedLayout.text_to_video(text_tokens, s.latent_frames, s.height / 16, s.width / 16, s.audio_frames)
+    s.conditioned_layout(text_tokens,[],[])
+}
+
+pub fn GenerationShape.conditioned_layout(s: GenerationShape, tokens: u64, keyframes: [KeyframeShape], references: [ReferenceShape]) -> PackedLayout {
+    let layout = PackedLayout.new(tokens,s.latent_frames,s.height/16,s.width/16,s.audio_frames,keyframes,references)
+    if s.timeline is .Some(t) { position_draft(t,mut layout) }
+    layout
 }
