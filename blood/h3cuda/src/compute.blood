@@ -1,0 +1,126 @@
+namespace h3cuda
+
+@derive(Copy)
+pub struct Product { m: i32, n: i32, k: i32 }
+
+@derive(Copy)
+pub enum Precision { Bf16, F16, F32 }
+
+priv fn elements(rows: i32, cols: i32) -> u64 fails { Error } {
+    if rows <= 0 || cols <= 0 { fail Error.InvalidShape }
+    let count = rows.to_u64() * cols.to_u64()
+    if count > 2147483647 { fail Error.InvalidShape }
+    count
+}
+
+priv fn finish(s: Stream, status: i32) needs { Native } fails { Error } {
+    let sync = Native.cuda_stream_synchronize(s.ptr)
+    check(status)?
+    check(sync)?
+}
+
+pub fn matmul(s: Stream, p: Product, precision: Precision, x: Buffer, w: Buffer, mut y: Buffer) needs { Native } fails { Error } {
+    active(s)?
+    let kind: i32 = match precision { .Bf16 => 0, .F32 => 1, .F16 => 2 }
+    let width: u64 = if kind == 1 { 4 } else { 2 }
+    require(x, s.device, elements(p.m, p.k)? * width)?
+    require(w, s.device, elements(p.n, p.k)? * width)?
+    require(y, s.device, elements(p.m, p.n)? * width)?
+    finish(s, Native.cublaslt_matmul(kind, x.ptr, w.ptr, .None, y.ptr,
+        p.m.to_i64(), p.n.to_i64(), p.k.to_i64(), 1.0, 0.0, s.ptr))?
+}
+
+pub fn attention_bf16(s: Stream, tokens: i32, heads: i32, q: Buffer, k: Buffer, v: Buffer, mut y: Buffer) needs { Native } fails { Error } {
+    active(s)?
+    if heads > 65535 { fail Error.InvalidShape }
+    let stride = elements(heads, 128)?.to_i64()
+    let bytes = elements(tokens, stride.to_i32())? * 2
+    require(q, s.device, bytes)?
+    require(k, s.device, bytes)?
+    require(v, s.device, bytes)?
+    require(y, s.device, bytes)?
+    finish(s, Native.attention_bf16(q.ptr, k.ptr, v.ptr, y.ptr, tokens, heads,
+        stride, stride, stride, stride, 0.08838834765, s.ptr))?
+}
+
+pub fn swiglu(s: Stream, tokens: i32, width: i32, x: Buffer, mut y: Buffer) needs { Native } fails { Error } {
+    active(s)?
+    let count = elements(tokens, width)?
+    if width > 1073741823 { fail Error.InvalidShape }
+    require(x, s.device, count * 4)?
+    require(y, s.device, count * 2)?
+    finish(s, Native.swiglu(x.ptr, y.ptr, tokens, width, s.ptr))?
+}
+
+pub fn rotate_int8(s: Stream, rows: i32, cols: i32, x: Buffer, mut values: Buffer, mut scales: Buffer) needs { Native } fails { Error } {
+    active(s)?
+    if cols % 256 != 0 || cols > 32768 { fail Error.InvalidShape }
+    let count = elements(rows, cols)?
+    require(x, s.device, count * 2)?
+    require(values, s.device, count)?
+    require(scales, s.device, rows.to_u64() * 4)?
+    finish(s, Native.rotate_quantize(x.ptr, 0, values.ptr, scales.ptr, rows, cols, s.ptr))?
+}
+
+pub fn int8_matmul(s: Stream, p: Product, x: Buffer, w: Buffer, xs: Buffer, ws: Buffer, mut y: Buffer) needs { Native } fails { Error } {
+    active(s)?
+    if p.n % 128 != 0 || p.k % 128 != 0 { fail Error.InvalidShape }
+    require(x, s.device, elements(p.m, p.k)?)?
+    require(w, s.device, elements(p.n, p.k)?)?
+    require(y, s.device, elements(p.m, p.n)? * 2)?
+    require(xs, s.device, p.m.to_u64() * 4)?
+    require(ws, s.device, p.n.to_u64() * 4)?
+    finish(s, Native.int8_gemm_bf16(0, 1, x.ptr, w.ptr, xs.ptr, ws.ptr, y.ptr, p.m, p.n, p.k, s.ptr))?
+}
+
+pub fn nvfp4_sizes(rows: i32, cols: i32) -> (u64, u64) fails { Error } {
+    if cols % 256 != 0 { fail Error.InvalidShape }
+    let count = elements(rows, cols)?
+    let padded = (rows.to_u64() + 127) / 128 * 128
+    (count / 2, padded * cols.to_u64() / 16)
+}
+
+priv fn packed(device: i32, rows: i32, cols: i32, values: Buffer, scales: Buffer) fails { Error } {
+    let sizes = nvfp4_sizes(rows, cols)?
+    require(values, device, sizes.0)?
+    require(scales, device, sizes.1)?
+}
+
+priv fn positive(scale: f32) fails { Error } {
+    if !(scale > 0.0 && scale <= 3.402823466e38) { fail Error.InvalidShape }
+}
+
+pub fn nvfp4_weights(s: Stream, rows: i32, cols: i32, w: Buffer, ws: Buffer, scale: f32,
+    mut values: Buffer, mut scales: Buffer) needs { Native } fails { Error } {
+    active(s)?
+    positive(scale)?
+    packed(s.device, rows, cols, values, scales)?
+    require(w, s.device, elements(rows, cols)?)?
+    require(ws, s.device, rows.to_u64() * 4)?
+    finish(s, Native.nvfp4_quantize_weights(w.ptr, ws.ptr, values.ptr, scales.ptr, scale, rows, cols, cols, 0, s.ptr))?
+}
+
+pub fn nvfp4_activations(s: Stream, rows: i32, cols: i32, x: Buffer, mut values: Buffer,
+    mut scales: Buffer, mut tensor_scale: Buffer, mut maximum: Buffer) needs { Native } fails { Error } {
+    active(s)?
+    packed(s.device, rows, cols, values, scales)?
+    require(x, s.device, elements(rows, cols)? * 2)?
+    require(tensor_scale, s.device, 4)?
+    require(maximum, s.device, 4)?
+    finish(s, Native.nvfp4_quantize(x.ptr, 0, values.ptr, scales.ptr, tensor_scale.ptr, maximum.ptr,
+        1.0, .None, 1, rows, cols, cols, s.ptr))?
+}
+
+pub fn nvfp4_matmul(s: Stream, p: Product, x: Buffer, w: Buffer, xs: Buffer, ws: Buffer,
+    tensor_scale: Buffer, weight_scale: f32, mut alpha_beta: Buffer, mut y: Buffer) needs { Native } fails { Error } {
+    active(s)?
+    positive(weight_scale)?
+    packed(s.device, p.m, p.k, x, xs)?
+    packed(s.device, p.n, p.k, w, ws)?
+    require(tensor_scale, s.device, 4)?
+    require(alpha_beta, s.device, 8)?
+    require(y, s.device, elements(p.m, p.n)? * 2)?
+    finish(s, Native.nvfp4_alpha(tensor_scale.ptr, weight_scale, alpha_beta.ptr, s.ptr))?
+    finish(s, Native.cublaslt_nvfp4(w.ptr, ws.ptr, x.ptr, xs.ptr, alpha_beta.ptr, y.ptr,
+        p.m.to_i64(), p.n.to_i64(), p.k.to_i64(), s.ptr))?
+}

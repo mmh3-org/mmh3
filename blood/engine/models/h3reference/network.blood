@@ -1,0 +1,132 @@
+namespace h3reference
+
+struct Conv { weight: h3graph.Buffer, bias: h3graph.Buffer, inputs: u64, taps: u64, size: u64 }
+@derive(Copy)
+struct Norm { scale: h3graph.Buffer, bias: h3graph.Buffer }
+@derive(Copy)
+struct Activation { data: h3graph.Buffer, frames: u64, h: u64, w: u64 }
+struct Block { first: Norm, a: Conv, second: Norm, b: Conv, skip: Option<Conv>, down: Option<Conv>, time: u64 }
+struct Network { input: Conv, blocks: Vec<Block>, final_norm: Norm, output: Conv, quant: Conv }
+
+fn vector(mut g: h3graph.Graph, name: str, n: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let v = g.vector(name)?
+    if v.len() != n { fail h3graph.Problem { message: "expected $n values in $name" } }
+    v
+}
+
+fn norm(mut g: h3graph.Graph, name: str, n: u64) -> Norm fails { h3graph.Problem } {
+    if n % 32 != 0 || n > 1024 { fail h3graph.Problem { message: "invalid group width for $name" } }
+    Norm { scale: vector(mut g, "$name.weight", n)?, bias: vector(mut g, "$name.bias", n)? }
+}
+
+fn half_buffer(mut g: h3graph.Graph, rows: u64, cols: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    if cols == 0 || rows > 4294967295 / cols { fail h3graph.Problem { message: "encoder extent overflow" } }
+    g.bind(rows, cols, rows * cols * 2, .Empty)?
+}
+
+fn conv(mut g: h3graph.Graph, name: str, inputs: u64, size: u64, clip: bool) -> Conv fails { h3graph.Problem } {
+    let key = "$name.weight"
+    let s = g.shape(key)?
+    if s.len() != 5 || s[0] == 0 || s[0] > 1024 || s[0] % 16 != 0 || s[1] != inputs || s[2] != size || s[3] != size || s[4] != size {
+        fail h3graph.Problem { message: "invalid Conv3d shape for $key" }
+    }
+    let kind: u32 = match g.kind(key)? {
+        "F32" => 0
+        "F16" => 1
+        "BF16" => 2
+        _ => fail h3graph.Problem { message: "unsupported Conv3d precision for $key" }
+    }
+    let raw = g.weight(key)?
+    let padded = (inputs + 15) / 16 * 16
+    let taps = if clip { size } else { 1 }
+    let weight = half_buffer(mut g, s[0], taps * size * size * padded)?
+    g.run("pack_convolution_weight", [raw, weight], [weight.len().to_u32(), kind, inputs.to_u32(), padded.to_u32(),
+        (size * size * size).to_u32(), (taps * size * size).to_u32()], weight.len(), false)?
+    Conv { weight, bias: vector(mut g, "$name.bias", s[0])?, inputs: padded, taps, size }
+}
+
+fn network(mut g: h3graph.Graph, clip: bool) -> Network fails { h3graph.Problem } {
+    let input = conv(mut g, "encoder.conv_in", 3, 3, clip)?
+    let channels = input.weight.rows
+    let blocks = Vec.with_capacity<Block>(12)
+    for level in 0..6 {
+        let prefix = "encoder.down.$level"
+        for i in 0..2 {
+            let name = "$prefix.block.$i"
+            let first = norm(mut g, "$name.norm1", channels)?
+            let a = conv(mut g, "$name.conv1", channels, 3, clip)?
+            let second = norm(mut g, "$name.norm2", a.weight.rows)?
+            let b = conv(mut g, "$name.conv2", a.weight.rows, 3, clip)?
+            let skip: Option<Conv> = .None
+            if g.has("$name.nin_shortcut.weight") {
+                skip = .Some(conv(mut g, "$name.nin_shortcut", channels, 1, clip)?)
+            }
+            channels = b.weight.rows
+            let down: Option<Conv> = .None
+            if level < 4 && i == 1 {
+                let d = conv(mut g, "$prefix.downsample.conv", channels, 3, clip)?
+                channels = d.weight.rows
+                down = .Some(d)
+            }
+            let time: u64 = if level == 1 || level == 2 { 2 } else { 1 }
+            blocks.push(Block { first, a, second, b, skip, down, time })
+        }
+    }
+    let final_norm = norm(mut g, "encoder.norm_out", channels)?
+    let output = conv(mut g, "encoder.conv_out", channels, 3, clip)?
+    let quant = conv(mut g, "quant_conv", output.weight.rows, 1, clip)?
+    if quant.weight.rows != 48 { fail h3graph.Problem { message: "expected 48 posterior moments" } }
+    Network { input, blocks: move blocks, final_norm, output, quant }
+}
+
+fn apply_norm(mut g: h3graph.Graph, n: Norm, x: Activation) -> Activation fails { h3graph.Problem } {
+    let pixels = x.h * x.w
+    let frames = x.data.rows / pixels
+    let chunks = (pixels + 1023) / 1024
+    let partial = g.empty(frames * chunks, 64)?
+    let stats = g.empty(frames, 64)?
+    let y = half_buffer(mut g, x.data.rows, x.data.cols)?
+    let epsilon: f32 = 0.000001
+    g.run("video_encoder_norm_partials", [x.data, partial], [pixels.to_u32(), x.data.cols.to_u32(), chunks.to_u32()], frames * chunks, true)?
+    g.run("video_encoder_norm_statistics", [x.data, partial, stats], [(frames * 32).to_u32(), pixels.to_u32(),
+        x.data.cols.to_u32(), chunks.to_u32(), epsilon.to_bits()], frames * 32, false)?
+    g.run("video_encoder_norm_silu", [x.data, stats, n.scale, n.bias, y],
+        [y.len().to_u32(), pixels.to_u32(), y.cols.to_u32()], y.len(), false)?
+    Activation { data: y, ..x }
+}
+
+fn convolve(mut g: h3graph.Graph, c: Conv, x: Activation, stride: u64, time: u64, residual: Option<Activation>) -> Activation fails { h3graph.Problem } {
+    let frames = (x.frames - 1) / time + 1
+    let h = x.h / stride
+    let w = x.w / stride
+    let sequences = x.data.rows / (x.h * x.w * x.frames)
+    let y = half_buffer(mut g, sequences * frames * h * w, c.weight.rows)?
+    let add: u32 = 0
+    let skip = y
+    if residual is .Some(r) {
+        if r.data.rows != y.rows || r.data.cols != y.cols { fail h3graph.Problem { message: "encoder residual shape mismatch" } }
+        add = 1
+        skip = r.data
+    }
+    g.run("mpp_video_convolution", [x.data, c.weight, c.bias, skip, y],
+        [y.rows.to_u32(), y.cols.to_u32(), c.inputs.to_u32(), x.frames.to_u32(), x.h.to_u32(), x.w.to_u32(),
+         frames.to_u32(), h.to_u32(), w.to_u32(), c.size.to_u32(), c.taps.to_u32(), stride.to_u32(), time.to_u32(), add, 0],
+        ((y.rows + 127) / 128) * ((y.cols + 127) / 128), true)?
+    Activation { data: y, frames, h, w }
+}
+
+fn forward(mut g: h3graph.Graph, net: Network, pixels: Activation) -> h3graph.Buffer fails { h3graph.Problem } {
+    let x = convolve(mut g, net.input, pixels, 1, 1, .None)?
+    for block in net.blocks {
+        let first = apply_norm(mut g, block.first, x)?
+        let a = convolve(mut g, block.a, first, 1, 1, .None)?
+        let second = apply_norm(mut g, block.second, a)?
+        let residual = x
+        if block.skip is .Some(c) { residual = convolve(mut g, c, x, 1, 1, .None)? }
+        x = convolve(mut g, block.b, second, 1, 1, .Some(residual))?
+        if block.down is .Some(d) { x = convolve(mut g, d, x, 2, block.time, .None)? }
+    }
+    let normal = apply_norm(mut g, net.final_norm, x)?
+    let out = convolve(mut g, net.output, normal, 1, 1, .None)?
+    convolve(mut g, net.quant, out, 1, 1, .None)?.data
+}

@@ -38,6 +38,8 @@ FLAC, MP3, AAC, ALAC, Ogg Vorbis, MP4 or Matroska file, resampled to the audio V
 with NVDEC, and its soundtrack becomes the <Audio j> that precedes it.
 --dwd applies a converted pi-H3 adapter and runs its pixel refiner on one local CUDA or Metal device.
 Use --schedule pih3 and the step count of the adapter.
+On Metal, --seeds N,N,... runs one local text prompt with several independent noise streams.
+Use {seed} in the --out filename. --batch-size N limits how many seeds run together (default 2).
 MP4 uses NVENC on CUDA or VideoToolbox on Metal for H.264 video, with built-in AAC audio.
 WebM uses built-in VP9 + Opus.
 --ffmpeg overrides native output and consumes all remaining arguments.

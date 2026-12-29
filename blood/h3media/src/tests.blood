@@ -1,0 +1,110 @@
+namespace h3media
+
+fn decoded(path: str, format: str) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-nostdin","-v","error","-i",path.clone(),"-f",format.clone(),"-"]
+    let result = std.sys.run_bytes(cmd,65536)?
+    assert result.status == (std.sys.Exit.Code { code: 0 })
+    assert !result.truncated
+    move result.stdout
+}
+
+test "Rust media fixtures survive NUT and WebM" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("h3media")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let pixels: Vec<f32> = [1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,0.0,0.0,0.0,0.0,1.0,1.0,1.0,1.0,0.0,0.0,0.0,0.0]
+        let audio: Vec<f32> = [0.5,-1.0,1.0,2.0]
+        let nut = "$dir/test output.nut"
+        video(nut,pixels,audio,2,2,2,["-i","{video}","-i","{audio}","-c:v","rawvideo","-c:a","pcm_s16le","-f","nut","{out}"])?
+        let yuv: Vec<u8> = [235,235,235,235,128,128,63,63,63,63,102,240]
+        assert yuv420(pixels,2,2,2)? == yuv
+        let pcm: Vec<u8> = [0,64,255,127,1,128,255,127]
+        assert decoded(nut,"rawvideo")? == yuv
+        assert decoded(nut,"s16le")? == pcm
+        for ext in ["mp4","webm"] {
+            let path = "$dir/test.$ext"
+            video(path,pixels,audio,2,2,2,[])?
+            assert decoded(path,"rawvideo")?.len() == 12
+            if ext == "webm" { assert decoded(path,"s16le")?.len() == 16000 }
+        }
+        let long: [f32;6400] = [0.0f32;6400]
+        video("$dir/test.webm",pixels,long,2,2,2,[])?
+        assert decoded("$dir/test.webm","s16le")?.len() == 16000
+        assert std.sys.Fs.list(dir)?.len() == 3
+    }
+}
+
+test "reject invalid input and preserve previous output after encoder failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("h3media")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let path = "$dir/output.nut"
+        let original: Vec<u8> = [1,2,3]
+        std.sys.Fs.write_atomic(path,original)?
+        let pixels: [f32;12] = [0.0f32;12]
+        let audio: Vec<f32> = [0.0,0.0]
+        for opts in [["-i","{video}"],["-c:v","missing_encoder"]] {
+            let failed = try {
+                video(path,pixels,audio,2,2,1,opts)?
+                false
+            } catch { Error { .. } => true, _ => ? }
+            assert failed
+            assert std.sys.Fs.read(path)? == original
+            assert std.sys.Fs.list(dir)?.len() == 1
+        }
+        let invalid = try {
+            validate(pixels,std.u64.MAX,2,1)?
+            false
+        } catch { Error { .. } => true }
+        assert invalid
+        let nonfinite = try {
+            let _ = wav([std.f32.from_bits(0x7fc00000),0.0])?
+            false
+        } catch { Error { .. } => true }
+        assert nonfinite
+    }
+}
+
+test "mixed corners average before chroma quantisation" {
+    let pixels: Vec<f32> = [1.0,0.0,0.0,1.0,0.0,1.0,0.0,1.0,0.0,0.0,1.0,1.0]
+    let bytes = yuv420(pixels,2,2,1)?
+    let expected: Vec<u8> = [63,173,32,235,128,128]
+    assert bytes == expected
+}
+
+test "remote YUV420 survives NUT without clipping or reordering planes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("remote")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let path = "$dir/remote.nut"
+        let raw: Vec<u8> = [0,1,2,3,4,5,6,7,8,9,10,11,255,254,253,252,251,250,249,248,247,246,245,244]
+        video_yuv(path,raw,[0.5,-0.5],4,2,2,["-c:v","rawvideo","-c:a","pcm_s16le","-f","nut"])?
+        assert decoded(path,"rawvideo")? == raw
+    }
+}
+
+test "reject malformed remote frames before encoding" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("invalid")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        for (w,h,t,len) in [(2u64,2u64,1u64,0u64),(2,2,1,5),(2,2,1,7),(0,2,1,0),(2,2,0,0),
+            (1,4,1,6),(4,1,1,6),(2,2,std.u64.MAX,6),(2147483646,2147483646,4,0)] {
+            let raw = Vec.filled<u8>(len,0)
+            let failed = try {
+                video_yuv("$dir/invalid.mp4",raw,[0.0,0.0],w,h,t,[])?
+                false
+            } catch { Error { .. } => true, _ => ? }
+            assert failed
+        }
+        assert std.sys.Fs.list(dir)?.is_empty()
+    }
+    let odd = try { let _ = yuv420([0.0f32;12],1,4,1)?; false } catch { Error { .. } => true }
+    let empty = try { let _ = yuv420([],2,2,1)?; false } catch { Error { .. } => true }
+    let overflow = try { let _ = yuv420([],2,2,std.u64.MAX)?; false } catch { Error { .. } => true }
+    assert odd && empty && overflow
+}

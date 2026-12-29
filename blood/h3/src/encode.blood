@@ -1,0 +1,29 @@
+namespace h3
+
+fn encode_cli(args: [str]) needs { std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    if args.len() != 5 { fail h3graph.Problem { message: "usage: encode plan|run REPO MODEL PROMPT OUT" } }
+    let root = args[1]
+    let start = std.perf.now_ns()
+    let ids = h3tokens.encode(args[3], std.sys.Fs.read_text("$root/crates/mmh3-core/src/tokenizer/merges.txt")?)?
+    let header = h3file.open(args[2])?
+    let g = h3graph.Graph.new()
+    h3lead.index(mut g, header, 0, "model.")?
+    let out = h3.context(mut g, ids, true)?
+    h3.report(g, [out])?
+    std.sys.Stdio.eprintln("planned ${ids.len()} x ${out.cols} in ${(std.perf.now_ns() - start)/1000000} ms")
+    let dest = args[4]
+    if args[0] == "plan" { h3.trace(g, dest)?; return }
+    if args[0] != "run" { fail h3graph.Problem { message: "expected plan or run" } }
+    let d = device(root)?
+    defer h3gpu.Device.close(move d)
+    if !d.fast { fail h3graph.Problem { message: "INT8 tensor operations unavailable" } }
+    let files = h3gpu.Files.new()
+    defer h3gpu.Files.close(move files)
+    let _ = files.add(args[2])?
+    let begin = std.perf.now_ns()
+    let result = d.execute(files, g, Map.new(), [out])?
+    std.sys.Stdio.eprintln("executed in ${(std.perf.now_ns() - begin)/1000000} ms")
+    let tensor = h3file.F32Tensor { name: "context", shape: [out.rows,out.cols], values: result.pop() ?? fail h3graph.Problem { message: "missing context" } }
+    h3file.write_f32(dest, [move tensor], [])?
+}

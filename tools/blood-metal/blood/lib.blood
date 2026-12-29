@@ -1,0 +1,63 @@
+namespace h3probe
+
+@export("h3_pool_width")
+pub fn pool_width() -> u64 {
+    provide { std.tasks.PoolTasks } {
+        std.tasks.Tasks.width()
+    }
+}
+
+priv fn pack(input: [f32], mut dest: [f32], frames: u64, h: u64, w: u64, offset: u64) {
+    let plane = h * w
+    let stride = frames * plane
+    let channels = input.len() / stride
+    let features = channels * 4
+    let across = w / 2
+    for r in 0..(dest.len() / features) {
+        let p = r + offset
+        let row = p / across
+        let base = (row / (h / 2)) * plane + (row % (h / 2)) * 2 * w + 2 * (p % across)
+        for c in 0..channels {
+            let i = base + c * stride
+            let j = r * features + c * 4
+            dest[j] = input[i]
+            dest[j + 1] = input[i + 1]
+            dest[j + 2] = input[i + w]
+            dest[j + 3] = input[i + w + 1]
+        }
+    }
+}
+
+@export("h3_pack")
+pub fn pack_video(input: [f32], mut dest: [f32], frames: u64, h: u64, w: u64, lanes: u64) -> u32 {
+    if frames == 0 || h == 0 || w == 0 || lanes == 0 || w % 2 != 0 || h % 2 != 0 {
+        return 1
+    }
+    let size = frames * h * w
+    if input.len() == 0 || input.len() != dest.len() || input.len() % size != 0 {
+        return 1
+    }
+    if lanes == 1 {
+        pack(input, mut dest, frames, h, w, 0)
+    } else {
+        let patches = size / 4
+        let rows = (patches + lanes - 1) / lanes
+        let stride = input.len() / patches
+        provide { std.tasks.PoolTasks } {
+            std.tasks.par_for_chunks_mut(mut dest, rows * stride) { i, mut chunk =>
+                pack(input, mut chunk, frames, h, w, i * rows)
+            }
+        }
+    }
+    0
+}
+
+test "spatial patches preserve channel order across workers" {
+    let input: Vec<f32> = [0.0,1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0]
+    let expected: Vec<f32> = [0.0,1.0,4.0,5.0,8.0,9.0,12.0,13.0,2.0,3.0,6.0,7.0,10.0,11.0,14.0,15.0]
+    for n in 1..4 {
+        let dest = input.clone()
+        assert pack_video(input, mut dest, 1, 2, 4, n) == 0
+        assert dest == expected
+    }
+}

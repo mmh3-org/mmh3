@@ -138,7 +138,7 @@ impl PreparedOutput {
                 if session.video.is_some() {
                     return Err("video was already submitted".into());
                 }
-                session.video = Some(Yuv420::from_pixels(&frames.to_pixels()?)?);
+                session.video = Some(frames.to_yuv420()?);
                 Ok(())
             }
         }

@@ -1,0 +1,165 @@
+namespace h3shard
+
+@derive(Copy, std.Eq)
+pub enum Region { Inputs, Gate, Attended, SendInputs(u32), SendGate(u32), Received(u32), Normalized, Scales }
+
+pub fn Region.code(r: Region) -> (u32, u32) {
+    match r {
+        .Inputs => (0, 0),
+        .Gate => (1, 0),
+        .Attended => (2, 0),
+        .SendInputs(p) => (3, p),
+        .SendGate(p) => (4, p),
+        .Received(p) => (5, p),
+        .Normalized => (6, 0),
+        .Scales => (7, 0),
+    }
+}
+
+pub fn Region.from_code(kind: u32, peer: u32) -> Region fails { std.Malformed } {
+    match kind {
+        0 => .Inputs,
+        1 => .Gate,
+        2 => .Attended,
+        3 => .SendInputs(peer),
+        4 => .SendGate(peer),
+        5 => .Received(peer),
+        6 => .Normalized,
+        7 => .Scales,
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+pub fn Region.is_computed_in(r: Region) -> bool {
+    let (k, _) = r.code()
+    k < 3 || k >= 6
+}
+
+@derive(Copy, std.Eq)
+pub struct Allocation { area: Region, bytes: u64 }
+
+@derive(Copy, std.Eq)
+pub struct Window { area: Region, offset: u64, bytes: u64 }
+
+pub fn Window.check_size(w: Window, size: u64) fails { std.Malformed } {
+    check(w.offset <= size && w.bytes <= size - w.offset)?
+}
+
+pub struct Exchange { priv shard: Shard, priv hidden: u64, priv gated: bool }
+
+pub fn Exchange.new(shard: Shard, hidden: u64, gated: bool) -> Exchange fails { std.Malformed } {
+    let n = shard.spans.len()
+    check(n > 0 && hidden > 0)?
+    let tail = shard.spans[n - 1]
+    validate(shard.rank, shard.spans, tail.tokens[1].to_u64(), tail.heads[1].to_u64())?
+    Exchange { shard: shard.clone(), hidden, gated }
+}
+
+fn inner(span: h3wire.ShardSpan) -> u64 {
+    (span.heads[1] - span.heads[0]).to_u64() * HEAD_DIM * 2
+}
+
+fn rows(area: Region, span: h3wire.ShardSpan, width: u64, packed: bool) -> Window fails { std.Malformed } {
+    let first = span.tokens[0].to_u64()
+    let count = span.tokens[1].to_u64() - first
+    let offset = if packed { 0u64 } else { product(first, width)? }
+    let bytes = product(count, width)?
+    check(offset <= std.u64.MAX - bytes)?
+    Window { area, offset, bytes }
+}
+
+fn allocation(area: Region, count: u64, width: u64) -> Allocation fails { std.Malformed } {
+    Allocation { area, bytes: product(count, width)? }
+}
+
+pub fn Exchange.regions(e: Exchange) -> Vec<Allocation> fails { std.Malformed } {
+    let s = e.shard
+    let own = s.own()
+    let n = s.spans[s.spans.len() - 1].tokens[1].to_u64()
+    let width = inner(own)
+    let list: Vec<Allocation> = [
+        allocation(.Normalized, n, e.hidden)?,
+        allocation(.Scales, n, 4)?,
+        allocation(.Inputs, n, 3 * width)?,
+        allocation(.Attended, n, width)?
+    ]
+    if e.gated { list.push(allocation(.Gate, n, width)?) }
+    for i in 0..s.spans.len() {
+        if i == s.rank.to_u64() { continue }
+        let count = (own.tokens[1] - own.tokens[0]).to_u64()
+        list.push(allocation(.Received(i.to_u32()), count, inner(s.spans[i]))?)
+    }
+    list
+}
+
+@derive(Copy, std.Eq)
+pub enum Phase { Projection, Qkv, Attention }
+
+pub struct Transfer { source: Window, destination: Window, write: h3wire.ShardWrite }
+
+fn transfer(to: u32, source: Window, destination: Window, last: u8) -> Transfer {
+    let (kind, peer) = destination.area.code()
+    let write = h3wire.ShardWrite { to, kind, peer, offset: destination.offset, bytes: destination.bytes, last }
+    Transfer { source, destination, write }
+}
+
+fn batch(e: Exchange, from: u32, to: u32, phase: Phase) -> Vec<Transfer> fails { std.Malformed } {
+    let spans = e.shard.spans
+    check(from != to && from.to_u64() < spans.len() && to.to_u64() < spans.len())?
+    let a = spans[from.to_u64()]
+    let b = spans[to.to_u64()]
+    let result: Vec<Transfer> = []
+    match phase {
+        .Projection => {
+            let norm = rows(.Normalized, a, e.hidden, false)?
+            let scales = rows(.Scales, a, 4, false)?
+            result.push(transfer(to, norm, norm, 0))
+            result.push(transfer(to, scales, scales, 1))
+        }
+        .Qkv => {
+            let width = inner(b)
+            let last: u8 = if e.gated { 0 } else { 1 }
+            result.push(transfer(to, rows(.SendInputs(to), a, 3 * width, true)?, rows(.Inputs, a, 3 * width, false)?, last))
+            if e.gated {
+                result.push(transfer(to, rows(.SendGate(to), a, width, true)?, rows(.Gate, a, width, false)?, 1))
+            }
+        }
+        .Attention => {
+            result.push(transfer(to, rows(.Attended, b, inner(a), false)?, rows(.Received(from), b, inner(a), true)?, 1))
+        }
+    }
+    result
+}
+
+pub fn Exchange.writes(e: Exchange, peer: u32, phase: Phase) -> Vec<Transfer> fails { std.Malformed } {
+    batch(e, e.shard.rank, peer, phase)?
+}
+
+pub fn Exchange.incoming(e: Exchange, sender: u32, phase: Phase) -> Vec<Transfer> fails { std.Malformed } {
+    batch(e, sender, e.shard.rank, phase)?
+}
+
+pub fn Exchange.receive(e: Exchange, sender: u32, phase: Phase, index: u64, write: h3wire.ShardWrite, payload: u64) -> Window fails { std.Malformed } {
+    let expected = e.incoming(sender, phase)?
+    check(index < expected.len())?
+    let w = expected[index].write
+    check(write == w && payload == w.bytes)?
+    expected[index].destination
+}
+
+pub fn Exchange.local_rows(e: Exchange, area: Region, owner: u32) -> Window fails { std.Malformed } {
+    check(owner.to_u64() < e.shard.spans.len())?
+    let width = inner(e.shard.own())
+    let stride = match area {
+        .Inputs => 3 * width,
+        .Gate => {
+            check(e.gated)?
+            width
+        },
+        .Attended => width,
+        .Normalized => e.hidden,
+        .Scales => 4u64,
+        _ => fail std.Malformed { at: 0 },
+    }
+    rows(area, e.shard.spans[owner.to_u64()], stride, false)?
+}

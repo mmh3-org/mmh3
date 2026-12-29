@@ -1,0 +1,148 @@
+namespace h3
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path,std.bytes.of_str(text))?
+}
+
+test "a resident DiT is identified by its files, their roles and the LoRA strength" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dit = temp.join("dit")?
+        let extra = temp.join("extra")?
+        put(dit,"dit")?
+        put(extra,"extra")?
+        let o = h3cli.Options { command: "image", out: "", dit: dit.clone() }
+        let plain = model_identity(o)?
+        o.seed = 7
+        o.prompt = "another"
+        o.lora_strength = 0.5
+        assert same_model(plain,model_identity(o)?)
+        o.patch = extra.clone()
+        let patched = model_identity(o)?
+        o.patch = ""
+        o.lora = extra.clone()
+        let tuned = model_identity(o)?
+        assert !same_model(plain,patched) && !same_model(patched,tuned)
+        o.lora_strength = 1.0
+        assert !same_model(tuned,model_identity(o)?)
+        o.lora = ""
+        o.veda_predictor = extra.clone()
+        assert same_model(plain,model_identity(o)?)
+        o.attention = "veda"
+        assert !same_model(plain,model_identity(o)?)
+        std.sys.Fs.remove(dit)?
+        assert (try model_identity(o)).is_err()
+    }
+}
+
+test "a replaced model file is told apart from an overwritten one" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("model")?
+        let next = temp.join("next")?
+        put(path,"first")?
+        let files: Vec<ModelFile> = [model_file("dit",path)?]
+        assert file_change(files) == .Unchanged
+        require_unchanged(files)?
+        put(next,"other")?
+        std.sys.Fs.rename(next,path)?
+        assert file_change(files) == .Replaced
+        assert (try require_unchanged(files)).is_err()
+        files = [model_file("dit",path)?]
+        overwrite(path,std.bytes.of_str("longer than before"))?
+        assert file_change(files) == .Rewritten
+        std.sys.Fs.remove(path)?
+        assert file_change(files) == .Replaced
+    }
+}
+
+test "an encoded prompt is reused only for the same words, media, precision and encoder" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path().clone()
+        std.sys.Fs.make_dir_all("$root/crates/mmh3-core/src/tokenizer")?
+        put("$root/crates/mmh3-core/src/tokenizer/merges.txt","merges")?
+        let encoder = temp.join("encoder")?
+        put(encoder,"encoder")?
+        let o = h3cli.Options { command: "image", out: "", prompt: "a cat", text_encoder: encoder.clone() }
+        let media = Media {}
+        let first = prompt_identity(o,root,media)?
+        let .Some(id) = first else { fail h3graph.Problem { message: "missing local prompt" } }
+        assert id.text == std.hash.blake3([97u8,32u8,99u8,97u8,116u8])
+        assert local_prompt(o)
+        o.context = "source"
+        assert !local_prompt(o) && prompt_identity(o,root,media)?.is_none()
+        o.context = ""
+        o.save_context = "destination"
+        assert !local_prompt(o) && prompt_identity(o,root,media)?.is_none()
+        o.save_context = ""
+        o.seed = 9
+        o.steps = 4
+        assert same_prompt(first,prompt_identity(o,root,media)?)
+
+        let grid = h3picture.VisionGrid { height: 2, width: 4 }
+        media.order.push(.Picture(grid))
+        media.patches.push(VisionInput { grid, patches: [0.0,1.0] })
+        let pictured = prompt_identity(o,root,media)?
+        assert !same_prompt(first,pictured)
+        media.patches[0].patches[1] = 1.5
+        assert !same_prompt(pictured,prompt_identity(o,root,media)?)
+
+        let plain = Media {}
+        o.attention_precision = "fp32"
+        assert !same_prompt(first,prompt_identity(o,root,plain)?)
+        o.attention_precision = ""
+        o.command = "generate"
+        assert !same_prompt(first,prompt_identity(o,root,plain)?)
+        o.command = "image"
+        o.prompt = "a dog"
+        assert !same_prompt(first,prompt_identity(o,root,plain)?)
+        o.prompt = "a cat"
+        put(encoder,"another encoder")?
+        assert !same_prompt(first,prompt_identity(o,root,plain)?)
+
+        o.workers.push(h3cli.Machine { local: false, address: "host" })
+        let remote = prompt_identity(o,root,plain)?
+        assert !local_prompt(o) && remote.is_none() && !same_prompt(remote,remote)
+    }
+}
+
+test "local Metal encodes reserve the complete denoiser before keeping language layers" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dit = temp.join("dit")?
+        let extra = temp.join("patch")?
+        put(dit,"dit")?
+        put(extra,"patch")?
+        let model = model_identity(h3cli.Options { command: "generate", out: "", dit, patch: extra })?
+        assert encoder_reserve(model,true,0,1,"").is_none()
+        assert encoder_reserve(model,true,0,1,"unexpected").is_none()
+        assert encoder_reserve(model,true,0,1,"0") == .Some(8)
+        assert encoder_reserve(model,false,0,1,"0").is_none()
+        assert encoder_reserve(model,true,1,1,"0").is_none()
+        assert encoder_reserve(model,true,0,2,"0").is_none()
+        assert encoder_reserve(model,true,0,1,"1").is_none()
+    }
+}
+
+test "the resident encoder and the cache see the same prompt file contents" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("prompt")?
+        let raw = h3cli.Options { command: "image", out: "", prompt_file: path.clone() }
+        raw.raw.insert("prompt-file",path.clone())
+        let o = raw.clone()
+        assert (try resolve_prompt(mut o)).is_err()
+        put(path,"before")?
+        resolve_prompt(mut o)?
+        put(path,"after")?
+        assert h3cli.read_prompt(o)? == "before"
+        resolve_prompt(mut raw)?
+        assert h3cli.read_prompt(raw)? == "after"
+    }
+}

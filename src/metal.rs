@@ -105,19 +105,31 @@ pub fn linear_precision(options: &HashMap<&str, &str>) -> Result<LinearPrecision
     })
 }
 
+pub(crate) fn step_precision(
+    options: &HashMap<&str, &str>,
+) -> Result<(LinearPrecision, AttentionPrecision), Box<dyn Error>> {
+    validate_step_options(options)?;
+    let linear = linear_precision(options)?;
+    let attention = attention_precision(options)?;
+    if (matches!(linear, LinearPrecision::Fp16 | LinearPrecision::Int8)
+        || attention.on_matrix_units())
+        && !has_tensor_ops()
+    {
+        return Err("low-precision Metal products require macOS 26 and Apple silicon".into());
+    }
+    Ok((linear, attention))
+}
+
 pub fn load_dit(
     options: &HashMap<&str, &str>,
     name: &str,
     default_file: &str,
 ) -> Result<MetalDit, Box<dyn Error>> {
-    validate_step_options(options)?;
+    let (precision, attention) = step_precision(options)?;
     let path = option_path(options, name, default_file)?;
     let started = std::time::Instant::now();
     let mut dit = MetalDit::load_fitting(&SafeTensors::open(Path::new(&path))?, "")?;
-    let precision = linear_precision(options)?;
-
     dit.set_linear_precision(precision)?;
-    let attention = attention_precision(options)?;
     dit.set_attention_precision(attention)?;
     println!("Metal DiT INT8-weight products: {precision:?}, attention: {attention:?}");
     // NOTE: a patch is a LoRA file whose other tensors replace or add checkpoint tensors, and it
@@ -144,7 +156,7 @@ pub fn load_dit(
     }
 
     println!(
-        "loaded {path} on {} in {:.1} s",
+        "prepared {path} on {} in {:.1} s",
         dit.device().name(),
         started.elapsed().as_secs_f64()
     );

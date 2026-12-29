@@ -1,0 +1,69 @@
+namespace h3graph
+
+pub fn Graph.binary(mut g: Graph, x: Buffer, y: Buffer, code: u32) -> Buffer fails { Problem } {
+    if x.cols != y.cols || (y.rows != 1 && x.rows != y.rows) { fail Problem { message: "incompatible binary operands $x, $y" } }
+    let out = g.empty(x.rows, x.cols)?
+    g.run("binary_op", [x, y, out], [x.len().to_u32(), y.len().to_u32(), code], x.len(), false)?
+    out
+}
+pub fn Graph.add(mut g: Graph, x: Buffer, y: Buffer) -> Buffer fails { Problem } { g.binary(x, y, 0)? }
+pub fn Graph.mul(mut g: Graph, x: Buffer, y: Buffer) -> Buffer fails { Problem } { g.binary(x, y, 1)? }
+
+pub fn Graph.unary(mut g: Graph, x: Buffer, code: u32, scale: f32) -> Buffer fails { Problem } {
+    let out = g.empty(x.rows, x.cols)?
+    g.run("unary_op", [x, out], [x.len().to_u32(), code, scale.to_bits()], x.len(), false)?
+    out
+}
+pub fn Graph.slice(mut g: Graph, x: Buffer, row: u64, rows: u64, col: u64, cols: u64) -> Buffer fails { Problem } {
+    if row > x.rows || rows > x.rows - row || col > x.cols || cols > x.cols - col { fail Problem { message: "invalid slice of $x" } }
+    let out = g.empty(rows, cols)?
+    g.run("slice_rows", [x, out], [out.len().to_u32(), x.cols.to_u32(), cols.to_u32(), row.to_u32(), col.to_u32()], out.len(), false)?
+    out
+}
+pub fn Graph.concat(mut g: Graph, parts: [Buffer], columns: bool) -> Buffer fails { Problem } {
+    if parts.len() == 0 { fail Problem { message: "empty concatenation" } }
+    let extent: u64 = 0
+    for b in parts {
+        if (columns && b.rows != parts[0].rows) || (!columns && b.cols != parts[0].cols) || b.bytes != b.len() * 4 {
+            fail Problem { message: "incompatible concatenation" }
+        }
+        extent += if columns { b.cols } else { b.rows }
+    }
+    let rows = if columns { parts[0].rows } else { extent }
+    let cols = if columns { extent } else { parts[0].cols }
+    let out = g.empty(rows, cols)?
+    let offset: u64 = 0
+    for b in parts {
+        let row = if columns { 0 } else { offset.to_u32() }
+        let col = if columns { offset.to_u32() } else { 0 }
+        g.run("copy_rows", [b, out], [b.len().to_u32(), b.cols.to_u32(), cols.to_u32(), row, col], b.len(), false)?
+        offset += if columns { b.cols } else { b.rows }
+    }
+    out
+}
+
+pub fn Graph.norm(mut g: Graph, x: Buffer, weight: Buffer, epsilon: f32, centre: bool) -> Buffer fails { Problem } {
+    if x.cols != weight.len() { fail Problem { message: "normalisation weight has the wrong width" } }
+    let out = g.empty(x.rows, x.cols)?
+    let flag: u32 = if centre { 1 } else { 0 }
+    g.run("normalize", [x, weight, out], [x.cols.to_u32(), epsilon.to_bits(), flag], x.rows, true)?
+    out
+}
+pub fn Graph.softmax(mut g: Graph, x: Buffer, scale: f32) -> Buffer fails { Problem } {
+    let out = g.empty(x.rows, x.cols)?
+    g.run("softmax_rows", [x, out], [x.cols.to_u32(), scale.to_bits()], x.rows, true)?
+    out
+}
+pub fn Graph.transpose(mut g: Graph, x: Buffer) -> Buffer fails { Problem } {
+    let out = g.empty(x.cols, x.rows)?
+    g.run("transpose", [x, out], [x.len().to_u32(), x.rows.to_u32(), x.cols.to_u32()], x.len(), false)?
+    out
+}
+pub fn Graph.rope(mut g: Graph, x: Buffer, heads: u64, angles: Buffer) -> Buffer fails { Problem } {
+    if heads == 0 || x.cols % heads != 0 || x.rows != angles.rows || angles.cols * 2 > x.cols / heads {
+        fail Problem { message: "invalid rotary position shape" }
+    }
+    let out = g.empty(x.rows, x.cols)?
+    g.run("rotary", [x, angles, out], [x.len().to_u32(), x.cols.to_u32(), (x.cols / heads).to_u32(), angles.cols.to_u32()], x.len(), false)?
+    out
+}

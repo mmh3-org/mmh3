@@ -1,0 +1,9 @@
+namespace h3server.standalone
+
+pub fn main() fails { h3server.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.is_empty() { fail h3server.Error { code: 400, message: "expected generator executable" } }
+        h3server.run(args.view_of()[1..],args[0])?
+    }
+}

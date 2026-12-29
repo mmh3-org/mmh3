@@ -1,0 +1,50 @@
+namespace h3cuda
+
+test "CUDA BF16 vector conversion" {
+    provide { Native } {
+        assert device_count()? > 0
+        let previous = current()?
+        defer select_device(previous)?
+        select_device(0)?
+        let s = stream()?
+        defer destroy(move s)?
+        let input = allocate(6)?
+        defer free(move input)?
+        let output = allocate(12)?
+        defer free(move output)?
+        upload(mut input, [128, 63, 0, 192, 0, 63])?
+        bf16_to_f32(s, input, mut output, 3)?
+        let data: [u8; 12] = [0; 12]
+        download(output, mut data)?
+        let expected: [u8; 12] = [0, 0, 128, 63, 0, 0, 0, 192, 0, 0, 0, 63]
+        for i in 0..12 { assert data[i] == expected[i] }
+    }
+}
+
+test "CUDA matrix times transposed weights" {
+    provide { Native } {
+        let s = stream()?
+        defer destroy(move s)?
+        let x = allocate(8)?
+        defer free(move x)?
+        let w = allocate(16)?
+        defer free(move w)?
+        let y = allocate(8)?
+        defer free(move y)?
+        upload(mut x, [0, 0, 128, 63, 0, 0, 0, 64])?
+        upload(mut w, [0, 0, 64, 64, 0, 0, 128, 64, 0, 0, 0, 64, 0, 0, 0, 192])?
+        matmul(s, Product { m: 1, n: 2, k: 2 }, .F32, x, w, mut y)?
+        let data: [u8; 8] = [0; 8]
+        download(y, mut data)?
+        let expected: [u8; 8] = [0, 0, 48, 65, 0, 0, 0, 192]
+        for i in 0..8 { assert data[i] == expected[i] }
+    }
+}
+
+test "NVFP4 scale tiles and invalid extents" {
+    assert nvfp4_sizes(129, 256)?.0 == 16512
+    assert nvfp4_sizes(129, 256)?.1 == 4096
+    assert (nvfp4_sizes(0, 256) ?? (0, 0)).0 == 0
+    assert (nvfp4_sizes(1, 128) ?? (0, 0)).0 == 0
+    assert (nvfp4_sizes(2147483647, 256) ?? (0, 0)).0 == 0
+}

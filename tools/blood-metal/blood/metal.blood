@@ -1,0 +1,16 @@
+namespace h3probe
+
+extern service Metal {
+    fn submit() -> u32 = "h3_metal_step"
+}
+
+@export("h3_submit")
+pub fn submit_steps(n: u64) -> u32 needs { Metal } {
+    for _ in 0..n {
+        let status = Metal.submit()
+        if status != 0 {
+            return status
+        }
+    }
+    0
+}

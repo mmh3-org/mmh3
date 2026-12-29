@@ -284,16 +284,9 @@ int launch_select(const Mmh3VsaWorkspace &workspace, int tiles, int heads, int p
         }
     }
     static Mmh3SharedMemoryLimit limit;
-    static const size_t static_shared = [] {
-        cudaFuncAttributes attributes{};
-        cudaFuncGetAttributes(&attributes, select_kernel<QUERIES>);
-        return attributes.sharedSizeBytes;
-    }();
-    if (static_shared + shared > 48 * 1024) {
-        const cudaError_t status = mmh3_raise_shared_memory(limit, select_kernel<QUERIES>, shared);
-        if (status != cudaSuccess) {
-            return static_cast<int>(status);
-        }
+    const cudaError_t status = mmh3_raise_shared_memory(limit, select_kernel<QUERIES>, shared);
+    if (status != cudaSuccess) {
+        return static_cast<int>(status);
     }
     select_kernel<QUERIES>
         <<<dim3((tiles + QUERIES - 1) / QUERIES, heads), THREADS, shared, stream>>>(

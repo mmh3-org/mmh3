@@ -1,0 +1,66 @@
+namespace h3lead
+
+priv fn gate_base() -> h3graph.Graph fails { std.Malformed, h3graph.Problem } {
+    let h = h3file.parse(r#"{"blocks.0.attn.qkv_proj.weight":{"dtype":"I8","shape":[1536,256],"data_offsets":[0,393216]},"blocks.0.attn.qkv_proj.comfy_quant":{"dtype":"U8","shape":[72],"data_offsets":[393216,393288]}}"#, 0, 393288)?
+    let g = h3graph.Graph.new()
+    index(mut g,h,0,"")?
+    g
+}
+
+priv fn apply_patch(mut g: h3graph.Graph, h: h3file.Index) needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    let fd = std.sys.Fs.open("patch",.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    adapter_from(mut g,h,1,fd,1.0)?
+}
+
+priv fn rejected_patch(move g: h3graph.Graph, source: str) -> bool needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let h = h3file.parse(source,0,133120)?
+    try {
+        apply_patch(mut g,h)?
+        false
+    } catch { h3graph.Problem { .. } => true, _ => ? }
+}
+
+test "FastH3 supplies a new ConvRot gate with scales and no layout tensor" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("patch",[])?
+        let source = r#"{"diffusion_model.blocks.0.attn.to_gate_compress.weight":{"dtype":"I8","shape":[512,256],"data_offsets":[0,131072]},"diffusion_model.blocks.0.attn.to_gate_compress.weight_scale":{"dtype":"F32","shape":[512,1],"data_offsets":[131072,133120]}}"#
+        let g = gate_base()?
+        apply_patch(mut g,h3file.parse(source,0,133120)?)?
+        assert g.kind("blocks.0.attn.to_gate_compress.weight")? == "I8"
+        assert g.shape("blocks.0.attn.to_gate_compress.weight_scale")? == [512u64,1u64]
+        assert rejected_patch(move g,source)?
+        assert rejected_patch(h3graph.Graph.new(),source)?
+        let unmarked = gate_base()?
+        let _ = unmarked.tensors.remove("blocks.0.attn.qkv_proj.comfy_quant")
+        assert rejected_patch(move unmarked,source)?
+        let unquantised = gate_base()?
+        let qkv = "blocks.0.attn.qkv_proj.weight"
+        unquantised.tensors.insert(qkv.clone(),h3graph.Tensor { shape: [1536,256], dtype: "F16", offset: 0, bytes: 786432 })
+        assert rejected_patch(move unquantised,source)?
+        assert rejected_patch(gate_base()?,source.replace("blocks.0","blocks.00"))?
+        assert rejected_patch(gate_base()?,source.replace("to_gate_compress","out_proj"))?
+        assert rejected_patch(gate_base()?,source.replace("blocks.0","blocks.1"))?
+        assert rejected_patch(gate_base()?,source.replace("weight_scale","other"))?
+        assert rejected_patch(gate_base()?,source.replace("[512,1]","[256,2]"))?
+        assert rejected_patch(gate_base()?,source.replace("F32","I32"))?
+        let wrong_shape = source.replace("[512,256]","[256,512]").replace("[512,1]","[256,1]").replace("133120","132096")
+        assert rejected_patch(gate_base()?,wrong_shape)?
+    }
+}
+
+test "LoRA coefficients follow the registered up tensor across replacements" {
+    provide { std.sys.MemFs } {
+        let source = r#"{"diffusion_model.blocks.0.attn.qkv_proj.alpha":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight":{"dtype":"F16","shape":[2,256],"data_offsets":[4,1028]},"diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight":{"dtype":"F16","shape":[1536,2],"data_offsets":[1028,7172]}}"#
+        let g = gate_base()?
+        let h = h3file.parse(source,0,7172)?
+        std.sys.Fs.write("patch",[0,0,128,63])?
+        let fd = std.sys.Fs.open("patch",.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for strength in [0.5f32,0.0,-1.0,2.0] {
+            adapter_from(mut g,h,1,fd,strength)?
+            assert g.spec("lora.blocks.0.attn.qkv_proj.down")?.scale == 1.0
+            assert g.spec("lora.blocks.0.attn.qkv_proj.up")?.scale == strength/2.0
+        }
+    }
+}

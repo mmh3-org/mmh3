@@ -1,8 +1,8 @@
 //! Qwen3-VL language tower for prompts of text and of the pictures the vision tower embeds. The
 //! output precedes the final model norm.
 //!
-//! The layers are units, which a Mac without the room for all of them reads on the way. The
-//! embedding table stays on the disk, and an encoder reads the rows of the prompt from there.
+//! A single prompt reads each layer as it runs. The embedding table stays on the disk, and
+//! an encoder reads the rows of the prompt from there.
 use crate::{
     Error, Result,
     model::{Concatenated, Weight, Weights},
@@ -17,8 +17,13 @@ use mmh3_core::{
     vision::VisionPrompt,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+
+mod prefix;
+use prefix::Pass;
+pub use prefix::PicturePrefix;
 
 const PREFIX: &str = "model.";
 const EMBEDDING: &str = "embed_tokens.weight";
@@ -50,16 +55,28 @@ fn concatenations(layers: usize) -> Vec<Concatenated> {
 }
 
 /// How many blocks the checkpoint has.
-fn layer_count(file: &SafeTensors) -> usize {
-    (0..)
+fn layer_count(file: &SafeTensors) -> Result<usize> {
+    let layers = (0..)
         .take_while(|i| {
             file.get(&format!("{PREFIX}layers.{i}.input_layernorm.weight"))
                 .is_some()
         })
-        .count()
+        .count();
+    if file.tensors().iter().any(|info| {
+        info.name
+            .strip_prefix(PREFIX)
+            .and_then(layer_of)
+            .is_some_and(|index| index >= layers)
+    }) {
+        return Err(Error::new(format!(
+            "missing tensor {PREFIX}layers.{layers}.input_layernorm.weight"
+        )));
+    }
+    Ok(layers)
 }
 
 pub struct MetalTextEncoder {
+    identity: u64,
     weights: Weights,
     hidden: usize,
     layers: usize,
@@ -91,7 +108,7 @@ fn embedding(file: &SafeTensors) -> Result<(File, u64, DType)> {
         .get(&format!("{PREFIX}{EMBEDDING}"))
         .ok_or_else(|| Error::new(format!("missing tensor {PREFIX}{EMBEDDING}")))?;
     Ok((
-        File::open(file.path())?,
+        file.reader().try_clone()?,
         file.file_offset(embedding),
         embedding.dtype,
     ))
@@ -117,18 +134,17 @@ impl MetalTextEncoder {
                 "the text encoder's {bytes} bytes do not fit in the GPU's share of memory"
             )));
         }
+        let layers = layer_count(file)?;
         let weights = Weights::load_concatenating(
             file,
             PREFIX,
             |_| true,
             |name| name == EMBEDDING,
-            &concatenations(layer_count(file)),
+            &concatenations(layers),
         )?;
-        Self::from_weights(file, weights, None, embedding)
+        Self::from_weights(file, layers, weights, None, embedding)
     }
 
-    /// `load`, or, without the room for the whole encoder, an encoder that reads its layers on the
-    /// way and keeps back what fits once it knows the prompt.
     /// Select the precisions of the encoder's INT8 layers and of its attention.
     pub fn set_precision(
         &mut self,
@@ -138,13 +154,11 @@ impl MetalTextEncoder {
         self.weights.set_precision((linear, attention))
     }
 
+    /// Reads layers as the prompt runs, keeping those that fit unless `read_once` is set.
+    /// Keep the checkpoint available for later reads. Use `load` to read up front.
     pub fn load_fitting(file: &SafeTensors) -> Result<Self> {
-        match Self::load(file) {
-            Err(error) if error.is_out_of_memory() => {}
-            result => return result,
-        }
         let mut files = Files::default();
-        let layers = layer_count(file);
+        let layers = layer_count(file)?;
         let concatenated = concatenations(layers);
         let mut units: Vec<_> = (0..layers)
             .map(|layer| crate::streaming::unit(&format!("layers.{layer}")))
@@ -198,7 +212,7 @@ impl MetalTextEncoder {
         )?;
         let order = give_up_order(units.len());
         let stream = Stream::new("text encoder layers", files, units, order);
-        Self::from_weights(file, weights, Some(stream), embedding)
+        Self::from_weights(file, layers, weights, Some(stream), embedding)
     }
 
     /// Reads every layer on the way, keeping none back, for an encoder that encodes one prompt.
@@ -212,6 +226,7 @@ impl MetalTextEncoder {
 
     fn from_weights(
         file: &SafeTensors,
+        layers: usize,
         weights: Weights,
         stream: Option<Stream>,
         embedding: (File, u64, DType),
@@ -227,12 +242,12 @@ impl MetalTextEncoder {
         };
         let heads = outputs("q")? / HEAD_DIM;
         let kv_heads = outputs("k")? / HEAD_DIM;
-        let layers = layer_count(file);
         if heads == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) || layers == 0 {
             return Err(Error::new("unsupported text encoder configuration".into()));
         }
 
         Ok(Self {
+            identity: file.local_identity(),
             weights,
             hidden,
             layers,
@@ -248,16 +263,16 @@ impl MetalTextEncoder {
         let w = &self.weights;
         let (file, offset, dtype) = &self.embedding;
         let row_bytes = self.hidden * dtype.size_in_bytes();
-        let mut rows = vec![0; ids.len() * row_bytes];
-        for (&id, row) in ids.iter().zip(rows.chunks_exact_mut(row_bytes)) {
+        let (unique, order) = embedding_rows(ids);
+        let mut rows = vec![0; unique.len() * row_bytes];
+        for (&id, row) in unique.iter().zip(rows.chunks_exact_mut(row_bytes)) {
             file.read_exact_at(row, offset + (id as usize * row_bytes) as u64)?;
         }
         let table = Weight {
             buffer: w.device.alloc(rows.len(), Some(&rows))?,
-            shape: vec![ids.len(), self.hidden],
+            shape: vec![unique.len(), self.hidden],
             dtype: *dtype,
         };
-        let order: Vec<u32> = (0..ids.len() as u32).collect();
         w.embedding_of(&table, &order)
     }
 
@@ -311,7 +326,7 @@ impl MetalTextEncoder {
     /// states after the listed layers.
     pub fn encode(&self, ids: &[u32], capture: &[usize]) -> Result<TextEncoding> {
         let positions: Vec<[usize; 3]> = (0..ids.len()).map(|position| [position; 3]).collect();
-        self.encode_positions(ids, &positions, &[], capture)
+        self.encode_positions(ids, &positions, &[], capture, Pass::Full)
     }
 
     /// Encodes a prompt with the embeddings of its pictures, in order: the pictures' rows take
@@ -322,6 +337,16 @@ impl MetalTextEncoder {
         prompt: &VisionPrompt,
         pictures: &[VisionEmbeddings],
         capture: &[usize],
+    ) -> Result<TextEncoding> {
+        self.encode_pictures(prompt, pictures, capture, Pass::Full)
+    }
+
+    fn encode_pictures(
+        &self,
+        prompt: &VisionPrompt,
+        pictures: &[VisionEmbeddings],
+        capture: &[usize],
+        pass: Pass<'_>,
     ) -> Result<TextEncoding> {
         if pictures.len() != prompt.picture_starts.len() {
             return Err(Error::new(format!(
@@ -336,7 +361,7 @@ impl MetalTextEncoder {
             .copied()
             .zip(pictures)
             .collect();
-        self.encode_positions(&prompt.ids, &prompt.positions, &pictures, capture)
+        self.encode_positions(&prompt.ids, &prompt.positions, &pictures, capture, pass)
     }
 
     fn encode_positions(
@@ -345,6 +370,7 @@ impl MetalTextEncoder {
         positions: &[[usize; 3]],
         pictures: &[(usize, &VisionEmbeddings)],
         capture: &[usize],
+        mut prefix: Pass<'_>,
     ) -> Result<TextEncoding> {
         let w = &self.weights;
         let vocabulary = w.shape(EMBEDDING)?[0];
@@ -360,7 +386,9 @@ impl MetalTextEncoder {
         for &(start, picture) in pictures {
             let fits = |rows: &Array| rows.shape() == [picture.tokens, self.hidden];
             if start < end
-                || start + picture.tokens > ids.len()
+                || start
+                    .checked_add(picture.tokens)
+                    .is_none_or(|end| end > ids.len())
                 || !fits(&picture.merged)
                 || !picture.deepstack.iter().all(fits)
             {
@@ -375,7 +403,10 @@ impl MetalTextEncoder {
         if let Some(stream) = &mut stream {
             // FP32 rows of the residual, the projections and the MLP, several of each alive at once.
             let ffn = w.shape("layers.0.mlp.gate_up_proj.weight")?[0] / 2;
-            stream.settle(w, ids.len() * (self.hidden * 64 + ffn * 16))?;
+            stream.settle(
+                w,
+                ids.len() * (self.hidden * 64 + ffn * 16) + prefix.workspace(),
+            )?;
         }
         let mut hidden = self.embed(ids)?;
         if !pictures.is_empty() {
@@ -417,14 +448,7 @@ impl MetalTextEncoder {
             let k = project("k", q_width, self.kv_heads)?;
             let v = qkv.slice(0, ids.len(), q_width + kv_width, kv_width)?;
             hidden = hidden.add(&w.linear(
-                &q.attention_at(
-                    &k,
-                    &v,
-                    self.heads,
-                    self.kv_heads,
-                    true,
-                    w.attention_precision,
-                )?,
+                &prefix.attend(self, layer, &q, &k, &v)?,
                 &format!("{p}.self_attn.o_proj"),
             )?)?;
             let normalized = w.norm(&hidden, &format!("{p}.post_attention_layernorm"), 1e-6)?;
@@ -432,7 +456,7 @@ impl MetalTextEncoder {
             let gate_up = w.linear(&normalized, &format!("{p}.mlp.gate_up_proj"))?;
             hidden = hidden.add(&w.linear_gated(&gate_up, &format!("{p}.mlp.down_proj"))?)?;
             if let Some(pass) = &mut pass {
-                pass.leave(layer);
+                pass.leave();
             }
 
             if capture.contains(&layer) {
@@ -443,7 +467,9 @@ impl MetalTextEncoder {
             }
             // The pictures' DeepStack features for this layer, with zeros in the other rows,
             // which leave them as they are.
-            if pictures
+            if prefix.adds_zeros(layer) {
+                hidden = hidden.add(&Array::zeros(&w.device, ids.len(), self.hidden)?)?;
+            } else if pictures
                 .iter()
                 .any(|(_, picture)| picture.deepstack.len() > layer)
             {
@@ -461,9 +487,40 @@ impl MetalTextEncoder {
     }
 }
 
+// Picture placeholders can repeat one token thousands of times. Read each row once and
+// let the existing embedding gather restore the positions, including the placeholders.
+fn embedding_rows(ids: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let mut indices = HashMap::new();
+    let mut unique = Vec::new();
+    let mut order = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let row = indices.entry(id).or_insert_with(|| {
+            let index = unique.len() as u32;
+            unique.push(id);
+            index
+        });
+        order.push(*row);
+    }
+    (unique, order)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedding_gather_restores_every_token_in_prompt_order() {
+        for (ids, rows) in [
+            (vec![9, 8, 2], vec![9, 8, 2]),
+            (vec![7, 0, 7, 7, 2, 0], vec![7, 0, 2]),
+            (vec![42; 4096], vec![42]),
+        ] {
+            let (unique, order) = embedding_rows(&ids);
+            assert_eq!(unique, rows);
+            let gathered: Vec<_> = order.into_iter().map(|i| unique[i as usize]).collect();
+            assert_eq!(gathered, ids);
+        }
+    }
 
     #[test]
     fn interleaves_the_axes_of_the_rotary_positions() {

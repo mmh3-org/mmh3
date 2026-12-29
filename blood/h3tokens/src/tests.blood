@@ -1,0 +1,49 @@
+namespace h3tokens
+
+test "rank precedes position and added tokens isolate pieces" {
+    let t = Tokenizer.new("a b\nab c\nĠ a\n")?
+    assert t.encode("abc") == [257]
+    assert t.encode("abab") == [256, 256]
+    assert t.encode("x abc") == [87, 220, 257]
+    assert t.encode("ab<d>c</d>") == [256, 151669, 66, 151670]
+    assert t.encode("!\n ") == [0, 198, 220]
+}
+
+test "canonical ordering and composition" {
+    assert normalise("が") == normalise("が")
+    assert normalise("각") == normalise("각")
+    assert normalise("ṩ") == normalise("ṩ")
+    assert normalise("Å") == normalise("Å")
+}
+
+test "Rust H3 vectors with the released vocabulary" {
+    provide { std.sys.Host } {
+        let merges = std.sys.Fs.read_text("../crates/mmh3-core/src/tokenizer/merges.txt")?
+        let t = Tokenizer.new(merges)?
+        assert t.encode("Hello world") == [9707, 1879]
+        assert t.encode("こんにちは世界") == [89015, 99489]
+        assert t.encode("I'm here, it'S 2026!  we'LL they're") == [40, 2776, 1588, 11, 432, 13272, 220, 17, 15, 17, 21, 0, 220, 582, 6, 4086, 807, 2299]
+        assert t.encode("が<|im_end|>각 🐼 ١²") == [28195, 151645, 126317, 11162, 238, 120, 220, 149, 94, 29456]
+        assert t.encode("A small bright red wooden boat is tied to a weathered oak jetty on a quiet river by a stone bridge. The bow bears the neatly painted word ALBA in white. The soft early morning sun lights the ropes and the rippling reflections of the arches. A realistic colour photograph, detailed wood grain, calm composition.") == [32, 2613, 9906, 2518, 22360, 15328, 374, 17339, 311, 264, 9104, 291, 37871, 16594, 1881, 389, 264, 11340, 14796, 553, 264, 9798, 14164, 13, 576, 15273, 29724, 279, 62166, 23983, 3409, 8753, 7064, 304, 4158, 13, 576, 8413, 4124, 6556, 7015, 12711, 279, 63946, 323, 279, 23288, 11863, 62751, 315, 279, 5325, 288, 13, 362, 25489, 12463, 10300, 11, 11682, 7579, 23925, 11, 19300, 18037, 13]
+        assert t.encode("A small bright red wooden boat drifts down a calm river under a stone bridge. The camera slowly tracks the boat from the bank. Sunlight glitters on the ripples. Only splashing water and birds chirping are audible.") == [32, 2613, 9906, 2518, 22360, 15328, 33638, 82, 1495, 264, 19300, 14796, 1212, 264, 9798, 14164, 13, 576, 6249, 13970, 13918, 279, 15328, 504, 279, 6073, 13, 8059, 4145, 2770, 28063, 389, 279, 435, 50560, 13, 8278, 12503, 19049, 3015, 323, 19654, 70446, 9989, 525, 79315, 13]
+    }
+}
+
+test "malformed merges fail before encoding" {
+    let unknown = try Tokenizer.new("ab c\n")
+    let duplicate = try Tokenizer.new("a b\na b\n")
+    let empty = try Tokenizer.new("\n")
+    assert unknown.is_err()
+    assert duplicate.is_err()
+    assert empty.is_err()
+    assert encode("ab", "a b\r\n")? == [256]
+}
+
+test "whitespace and punctuation boundaries" {
+    let cs = normalise("a  b !!\n\nz\n\n  b")
+    assert piece_end(cs, 1) == 2
+    assert piece_end(cs, 2) == 4
+    assert piece_end(cs, 4) == 9
+    assert piece_end(cs, 10) == 12
+    assert piece_end(cs, 12) == 13
+}

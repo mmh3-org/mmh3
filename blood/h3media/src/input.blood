@@ -1,0 +1,61 @@
+namespace h3media
+
+pub struct Picture {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<f32>,
+}
+
+fn dimension(data: [u8], mut i: u64, separator: u8) -> u64 fails { Error } {
+    let n: u64 = 0
+    while i < data.len() && data[i] >= 48 && data[i] <= 57 {
+        n = n*10 + data[i].to_u64() - 48
+        if n > 268435456 { fail bad("oversized PPM dimension") }
+        i += 1
+    }
+    if n == 0 || i >= data.len() || data[i] != separator { fail bad("invalid PPM dimension") }
+    i += 1
+    n
+}
+
+fn local_file(path: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if path.is_empty() || path.contains("\0") { fail bad("invalid input path") }
+    let file = std.sys.Fs.resolve(path)?
+    if std.sys.Fs.stat(file)?.kind != .File { fail bad("expected a regular file") }
+    file
+}
+
+fn decode(args: Vec<str>, cap: u64) -> Vec<u8> needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = args.clone()
+    let result = std.sys.run_bytes(cmd,cap)?
+    if result.truncated || result.status != (std.sys.Exit.Code { code: 0 }) { fail bad("media decode failed or exceeded byte limit") }
+    move result.stdout
+}
+
+fn picture(data: [u8], mut i: u64) -> Picture fails { Error } {
+    if data.len()-i < 11 || data[i] != 80 || data[i+1] != 54 || data[i+2] != 10 { fail bad("missing P6 header") }
+    i += 3
+    let width = dimension(data,mut i,32)?
+    let height = dimension(data,mut i,10)?
+    let size = width*height*3
+    if dimension(data,mut i,10)? != 255 || data.len()-i < size { fail bad("invalid PPM payload") }
+    let pixels = Vec.with_capacity<f32>(size)
+    for c in 0..3 {
+        for k in 0..(width*height) { pixels.push(data[i+3*k+c].to_f32()/255.0) }
+    }
+    i += size
+    Picture { width, height, pixels }
+}
+
+fn pictures(file: str, count: u64) -> Vec<u8> needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    decode(["-nostdin","-v","error","-protocol_whitelist","file","-i",file.clone(),"-map","0:v:0","-frames:v","$count","-fps_mode","passthrough","-pix_fmt","rgb24","-c:v","ppm","-f","image2pipe","-"],268435456)?
+}
+
+pub fn still(path: str) -> Picture needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let data = pictures(local_file(path)?,1)?
+    let i: u64 = 0
+    let pic = picture(data,mut i)?
+    if i != data.len() { fail bad("trailing PPM data") }
+    pic
+}

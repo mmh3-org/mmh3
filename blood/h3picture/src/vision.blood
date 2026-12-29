@@ -1,0 +1,102 @@
+namespace h3picture
+
+pub const PATCH: u64 = 16
+pub const MERGE: u64 = 2
+pub const PATCH_VALUES: u64 = 1536
+
+@derive(Copy, std.Eq)
+pub struct VisionGrid { pub height: u64, pub width: u64 }
+
+pub fn VisionGrid.for_picture(height: u64, width: u64) -> VisionGrid {
+    assert height > 0 && width > 0 && height % 32 == 0 && width % 32 == 0
+    VisionGrid { height: height/PATCH, width: width/PATCH }
+}
+
+pub fn VisionGrid.patches(g: VisionGrid) -> u64 { g.height*g.width }
+pub fn VisionGrid.tokens(g: VisionGrid) -> u64 { g.patches()/4 }
+
+pub fn VisionGrid.patch_order(g: VisionGrid) -> Vec<(u64,u64)> {
+    assert g.height % MERGE == 0 && g.width % MERGE == 0
+    let order = Vec.with_capacity<(u64,u64)>(g.patches())
+    for y in 0..(g.height/2) {
+        for x in 0..(g.width/2) {
+            for i in 0..4 { order.push((2*y+i/2,2*x+i%2)) }
+        }
+    }
+    order
+}
+
+priv fn append_patch(mut values: Vec<f32>, p: h3media.Picture, c: u64, row: u64, col: u64) {
+    for y in 0..PATCH {
+        let base = (c*p.height+row*PATCH+y)*p.width+col*PATCH
+        for x in 0..PATCH { values.push((p.pixels[base+x]-0.5)/0.5) }
+    }
+}
+
+pub fn patchify_frames(a: h3media.Picture, b: h3media.Picture) -> (VisionGrid, Vec<f32>) {
+    validate(a)
+    validate(b)
+    assert a.width == b.width && a.height == b.height
+    let grid = VisionGrid.for_picture(a.height,a.width)
+    let values = Vec.with_capacity<f32>(grid.patches()*PATCH_VALUES)
+    for cell in grid.patch_order() {
+        let (row,col) = cell
+        for c in 0..3 {
+            append_patch(mut values,a,c,row,col)
+            append_patch(mut values,b,c,row,col)
+        }
+    }
+    (grid,values)
+}
+
+pub fn patchify_picture(p: h3media.Picture) -> (VisionGrid, Vec<f32>) {
+    patchify_frames(p,p)
+}
+
+priv fn bf16(x: f32) -> f32 {
+    let bits = x.to_bits()
+    if x.is_nan() { return std.f32.from_bits((bits & 0xffff0000) | 0x400000) }
+    std.f32.from_bits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000)
+}
+
+priv fn corners(i: u64, n: u64) -> (u64,u64,f32) {
+    let step: f32 = 47.0/(n-1).to_f32()
+    let pos = if i < n/2 { step*i.to_f32() } else { 47.0-step*(n-1-i).to_f32() }
+    let lo = pos.to_u64()
+    (lo,std.num.min(lo+1,47),pos-lo.to_f32())
+}
+
+pub fn position_embeddings(table: [f32], grid: VisionGrid) -> Vec<f32> {
+    assert table.len() > 0 && table.len() % 2304 == 0
+    let hidden = table.len()/2304
+    let values = Vec.with_capacity<f32>(grid.patches()*hidden)
+    for cell in grid.patch_order() {
+        let (row,col) = cell
+        let (top,bottom,y) = corners(row,grid.height)
+        let (left,right,x) = corners(col,grid.width)
+        let a = bf16((1.0-y)*(1.0-x))
+        let b = bf16((1.0-y)*x)
+        let c = bf16(y*(1.0-x))
+        let d = bf16(y*x)
+        for i in 0..hidden {
+            let sum = bf16(a*table[(top*48+left)*hidden+i])
+            sum = bf16(sum+bf16(b*table[(top*48+right)*hidden+i]))
+            sum = bf16(sum+bf16(c*table[(bottom*48+left)*hidden+i]))
+            values.push(bf16(sum+bf16(d*table[(bottom*48+right)*hidden+i])))
+        }
+    }
+    values
+}
+
+pub fn rotary_angles(grid: VisionGrid) -> Vec<f32> {
+    let theta: f32 = 10000.0
+    let frequencies = Vec.with_capacity<f32>(18)
+    for i in 0..18 { frequencies.push(1.0/theta.pow(i.to_f32()/18.0)) }
+    let values = Vec.with_capacity<f32>(grid.patches()*36)
+    for cell in grid.patch_order() {
+        let (row,col) = cell
+        for f in frequencies { values.push(row.to_f32()*f) }
+        for f in frequencies { values.push(col.to_f32()*f) }
+    }
+    values
+}

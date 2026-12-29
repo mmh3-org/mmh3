@@ -1,0 +1,12 @@
+Package {
+    name: "h3codec"
+    deps: [Dep { name: "h3media" }, Dep { name: "h3cli" }, Dep { name: "h3gpu", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["h3codec_*", "compressBound", "compress2", "crc32"]
+        macos: Link {
+            libs: ["h3codec", "z"]
+            lib_dirs: ["lib"]
+        }
+        linux: Link { libs: ["h3codec", "z", "stdc++", "dl"], lib_dirs: ["lib"] }
+    }
+}

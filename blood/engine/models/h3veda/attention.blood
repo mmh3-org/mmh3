@@ -1,0 +1,89 @@
+namespace h3veda
+
+pub struct Inputs {
+    original: h3attn.Inputs
+    priv q: h3graph.Buffer, priv k: h3graph.Buffer, priv v: h3graph.Buffer
+    priv q8: h3graph.Buffer, priv k8: h3graph.Buffer, priv scales: h3graph.Buffer
+    priv heads: u64, priv half: bool, priv int8: bool
+}
+
+@derive(Copy)
+pub enum Precision { Float, Half, Int8 }
+
+pub fn inputs(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q_norm: h3graph.Buffer, k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>, precision: Precision, per_head: bool) -> Inputs fails { h3graph.Problem } {
+    if heads == 0 || heads > 4294967295 / 384 || qkv.cols != heads * 384 { fail h3graph.Problem { message: "Veda requires heads of 128" } }
+    let half = !(precision is .Float)
+    let int8 = precision is .Int8
+    let original = h3attn.inputs(mut g, qkv, heads, q_norm, k_norm, epsilon, angles, half, per_head, int8)?
+    Inputs.wrap(move original)?
+}
+
+pub fn Inputs.wrap(move original: h3attn.Inputs) -> Inputs fails { h3graph.Problem } {
+    let (heads, dim, half) = original.layout()
+    if dim != 128 { fail h3graph.Problem { message: "Veda requires heads of 128" } }
+    let int8 = original.quantised().is_some()
+    let (q, k, v) = original.tensors()
+    let (q8, k8, scales) = original.quantised() ?? (v, v, v)
+    Inputs { original: move original, q, k, v, q8, k8, scales, heads, half, int8 }
+}
+
+priv fn gather(mut g: h3graph.Graph, group: Group, shape: Shape, src: h3graph.Buffer, rows: u64, heads: u64, words: u64, planes: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let n = group.heads.len()
+    let dst = g.empty(rows * planes, words * n)?
+    for plane in 0..planes {
+        let offset = (rows * plane).to_u32()
+        g.run("veda_gather", [src, dst, shape.order, group.heads],
+            [rows.to_u32(), heads.to_u32(), n.to_u32(), words.to_u32(), offset, offset], rows * n * words, false)?
+    }
+    dst
+}
+
+priv fn project(mut g: h3graph.Graph, group: Group, shape: Shape, proj: Projection, pooled: h3graph.Buffer, out: h3graph.Buffer, heads: u64) fails { h3graph.Problem } {
+    let n = group.heads.len()
+    let video = shape.video
+    // Each binding starts at the current layer, so the kernel's layer offset is zero.
+    g.run("veda_project", [pooled, proj.weight, proj.scale, group.heads, out],
+        [video.to_u32(), n.to_u32(), 0, heads.to_u32()], n * ((video + 7) / 8), true)?
+}
+
+pub fn attend(mut g: h3graph.Graph, p: Pass, x: Inputs, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    if x.q.rows != p.rows || x.heads != p.heads || layer >= p.layers.len() {
+        fail h3graph.Problem { message: "Veda inputs do not match pass" }
+    }
+    let scale: f32 = 1.0 / 128.0f32.sqrt()
+    let words: u64 = if x.half { 64 } else { 128 }
+    let out = g.empty(p.rows, p.heads * 128)?
+    let block = p.layers[layer]
+    for group in block.groups {
+        let s = p.tables[group.shape]
+        let n = group.heads.len()
+        let m = n.to_u32()
+        let t = s.starts.len()
+        let q = gather(mut g, group, s, x.q, p.rows, p.heads, words, 1)?
+        let k = gather(mut g, group, s, x.k, p.rows, p.heads, words, 1)?
+        let v = gather(mut g, group, s, x.v, p.rows, p.heads, words, 1)?
+        g.run("veda_pool", [q, k, s.starts, s.lengths, p.pool_q, p.pool_k],
+            [s.video.to_u32(), m, if x.half { 1 } else { 0 }], s.video * ((n + 1) / 2), true)?
+        project(mut g, group, s, block.q, p.pool_q, p.projected_q, p.heads)?
+        project(mut g, group, s, block.k, p.pool_k, p.projected_k, p.heads)?
+        g.run("veda_select", [p.projected_q, p.projected_k, s.lengths, s.budgets, p.routes, p.counts, p.kept],
+            [t.to_u32(), s.video.to_u32(), s.refs.to_u32(), scale.to_bits()], t * n, true)?
+        let result = g.empty(p.rows, n * 128)?
+        let args: Vec<h3graph.Buffer> = [q, k, v, result, s.small_starts, s.small_lengths, p.routes, p.counts, p.counts, p.counts, p.counts]
+        let params: Vec<u32> = [(2 * t).to_u32(), m, 1, 0, (scale * 1.4426950408889634).to_bits()]
+        let kernel = if x.half { "mpp_sparse_attention_128" } else { "attention_sparse_128" }
+        if x.int8 {
+            let q8 = gather(mut g, group, s, x.q8, p.rows, p.heads, 32, 1)?
+            let k8 = gather(mut g, group, s, x.k8, p.rows, p.heads, 32, 1)?
+            let scales = gather(mut g, group, s, x.scales, p.rows, p.heads, 1, 2)?
+            args.push(q8)
+            args.push(k8)
+            args.push(scales)
+            params.push(p.rows.to_u32())
+            kernel = "mpp_sparse_attention_int8_128"
+        }
+        g.run(kernel, args, params, 2 * t * n * if x.half { 1 } else { 8 }, true)?
+        g.run("veda_scatter", [result, out, s.order, group.heads], [p.rows.to_u32(), p.heads.to_u32(), m], result.len(), false)?
+    }
+    out
+}

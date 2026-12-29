@@ -1,0 +1,115 @@
+namespace h3shard
+
+priv fn weighted() -> Shard fails { std.Malformed } {
+    Shard.weighted(1, [4.0, 4.0, 1.0], [1.0, 5.0, 3.0], 401, 56, 64)?
+}
+
+priv fn fixture(s: Shard, tokens: [u32], heads: [u32], sizes: [u64]) fails { std.Malformed } {
+    let e = Exchange.new(s, 5376, true)?
+    let list = e.regions()?
+    assert list.len() == sizes.len()
+    let areas: Vec<Region> = [.Normalized, .Scales, .Inputs, .Attended, .Gate, .Received(0), .Received(2)]
+    for i in 0..list.len() {
+        assert list[i].area == areas[i] && list[i].bytes == sizes[i]
+    }
+    for i in 0..3 {
+        assert s.spans[i].tokens[1] == tokens[i] && s.spans[i].heads[1] == heads[i]
+    }
+}
+
+test "Rust cuts and allocations include ties, negative weights and minimum shares" {
+    fixture(Shard.even(1, 3, 401, 56, 64)?, [128,256,401], [18,36,56],
+        [2155776,1604,5543424,1847808,1847808,589824,655360])?
+    fixture(weighted()?, [128,337,401], [6,38,56],
+        [2155776,1604,9854976,3284992,3284992,321024,963072])?
+    fixture(Shard.weighted(1, [0.0,0.0,-1.0], [9.0,0.0,0.0], 401,56,64)?, [128,273,401], [54,55,56],
+        [2155776,1604,307968,102656,102656,2004480,37120])?
+}
+
+test "session fallback and invalid cuts" {
+    let one = Shard.even(0, 1, 1, 1, 64)?
+    assert one.is_whole()
+    assert Exchange.new(one, 2, false)?.regions()?.len() == 4
+    let s = Shard.from_wire(1, 2, [], 5, 5)?
+    assert s.own().tokens[0] == 2 && s.own().heads[1] == 5
+    assert Shard.even(1, 2, 5, 5, 0)?.own().tokens[0] == 2
+    assert (try Shard.even(0, 0, 3, 3, 1)).is_err()
+    assert (try Shard.even(2, 2, 3, 3, 1)).is_err()
+    assert (try Shard.even(0, 2, 127, 3, 64)).is_err()
+    assert (try Shard.even(0, 2, 3, 1, 1)).is_err()
+    assert (try Shard.even(0, 1, 4294967296, 1, 1)).is_err()
+    assert (try Shard.weighted(0, [1.0], [], 3, 3, 1)).is_err()
+    assert (try Shard.weighted(0, [std.f64.from_bits(0x7ff8000000000000)], [1.0], 3, 3, 1)).is_err()
+    assert (try Shard.from_wire(0, 1, s.spans, 5, 5)).is_err()
+    assert (try Shard.from_wire(0, 2, s.spans, 5, 6)).is_err()
+    s.spans[1].tokens[0] = 3
+    assert (try Shard.from_wire(0, 2, s.spans, 5, 5)).is_err()
+    s.spans[1].tokens[0] = 1
+    assert (try Exchange.new(s, 1, true)).is_err()
+}
+
+test "stable region codes and bounded windows" {
+    for i in 0..8 {
+        let r = Region.from_code(i.to_u32(), 9)?
+        let (kind, peer) = r.code()
+        assert kind == i.to_u32()
+        assert r.is_computed_in() == (i < 3 || i > 5)
+        if r.is_computed_in() { assert peer == 0 } else { assert peer == 9 }
+    }
+    assert (try Region.from_code(8, 0)).is_err()
+    let e = Exchange.new(weighted()?, std.u64.MAX, true)?
+    assert (try e.regions()).is_err()
+    assert (try e.writes(0, .Projection)).is_err()
+    let huge = Exchange.new(Shard.even(0, 1, 4294967295, 4294967295, 1)?, 1, false)?
+    assert (try huge.regions()).is_err()
+    let w = Window { area: .Scales, offset: std.u64.MAX, bytes: 1 }
+    assert (try w.check_size(std.u64.MAX)).is_err()
+}
+
+test "peer writes use the owner's rows and the attending rank's heads" {
+    let s = weighted()?
+    let e = Exchange.new(s, 5376, true)?
+    let peer = Exchange.new(Shard.from_wire(2, 3, s.spans, 401, 56)?, 5376, true)?
+    assert (try e.writes(1, .Attention)).is_err()
+    assert (try e.writes(3, .Projection)).is_err()
+    let p = e.writes(2, .Projection)?
+    assert p[0].source.offset == 128 * 5376 && p[0].source.bytes == 209 * 5376
+    assert p[1].source.offset == 512 && p[1].source.bytes == 836
+    let q = e.writes(2, .Qkv)?
+    assert q[0].source.area == .SendInputs(2) && q[0].source.offset == 0
+    assert q[0].write.offset == 128 * 3 * 18 * 256 && q[0].write.bytes == 209 * 3 * 18 * 256
+    assert q[1].write.kind == 1 && q[1].write.offset == 128 * 18 * 256
+    let a = e.writes(2, .Attention)?
+    assert a[0].source.offset == 337 * 32 * 256 && a[0].source.bytes == 64 * 32 * 256
+    assert a[0].destination.area == .Received(1) && a[0].write.offset == 0
+    a[0].source.check_size(401 * 32 * 256)?
+    assert (try a[0].source.check_size(401 * 32 * 256 - 1)).is_err()
+    let phases: Vec<Phase> = [.Projection, .Qkv, .Attention]
+    for phase in phases {
+        let writes = e.writes(2, phase)?
+        for i in 0..writes.len() {
+            let d = writes[i].write
+            assert (d.last == 1) == (i + 1 == writes.len())
+            assert peer.receive(1, phase, i, d, d.bytes)? == writes[i].destination
+            assert (try peer.receive(1, phase, i, d, d.bytes - 1)).is_err()
+            d.offset += 1
+            assert (try peer.receive(1, phase, i, d, d.bytes)).is_err()
+        }
+    }
+    assert (try peer.receive(0, .Attention, 0, a[0].write, a[0].write.bytes)).is_err()
+    let plain = Exchange.new(s, 5376, false)?.writes(2, .Qkv)?
+    assert plain.len() == 1 && plain[0].write.last == 1
+}
+
+test "local GPU windows agree with the peer transfer and preserve signed zero tie order" {
+    let s = Shard.weighted(0, [0.0, std.f64.from_bits(0x8000000000000000)], [1.0, 1.0], 5, 3, 1)?
+    assert s.own().tokens[1] == 3
+    let e = Exchange.new(s, 4, false)?
+    let other = Exchange.new(Shard.from_wire(1, 2, s.spans, 5, 3)?, 4, false)?
+    assert e.local_rows(.Inputs, 1)? == other.writes(0, .Qkv)?[0].destination
+    assert e.local_rows(.Attended, 1)? == e.writes(1, .Attention)?[0].source
+    assert e.local_rows(.Normalized, 0)? == e.writes(1, .Projection)?[0].source
+    assert (try e.local_rows(.Gate, 1)).is_err()
+    assert (try e.local_rows(.Inputs, 2)).is_err()
+    assert (try e.local_rows(.Received(1), 0)).is_err()
+}

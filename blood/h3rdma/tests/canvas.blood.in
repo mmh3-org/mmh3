@@ -1,0 +1,242 @@
+namespace h3net
+
+priv fn fixture_probe(size: u64) -> Vec<u8> fails { std.Malformed } {
+    h3wire.encode_canvas(h3wire.Canvas { chunk: 0, bytes: size, remote_address: 0, remote_keys: [], handed: 0 })?
+}
+
+priv fn ask_chunk(fd: std.os.Fd, id: u64, chunk: u32)
+    -> Reply<h3wire.Canvas> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    let video = h3wire.DecodeVideo {
+        checkpoint: fixture_checkpoint(), chunk, tile_size: 0, tile_overlap: 0, shape: [1, 1, 1, 1], hand_over: false,
+    }
+    send(fd,.DecodeVideo,id,h3wire.encode_decode_video(video)?,[0,0,128,63],BODY_LIMIT)?
+    let body = expect(fd,.Canvas,id,BODY_LIMIT)?
+    let r = h3wire.decode_canvas(body)?
+    assert r.value.chunk == chunk
+    Reply { value: move r.value, body: move body, position: r.position }
+}
+
+@derive(Copy, Eq)
+priv enum TransferCase { Normal, MissingPath, Unreachable, RegistrationFailure, Disconnect, WrongMessage, NonemptyRelease }
+
+priv fn canvas_peer(address: std.sys.SocketAddr, mode: TransferCase)
+    needs { h3rdma.Native, std.sys.Net } fails { std.sys.IoError, std.Malformed, h3rdma.Error, Remote } {
+    let d = h3rdma.open([],h3rdma.DEFAULT_GLOBAL_ID)?
+    defer h3rdma.close(move d)
+    let l = h3rdma.link(d)?
+    defer h3rdma.unlink(move l)
+    let hello = greeting("test")
+    hello.rdma = h3rdma.addresses(l)?
+    if mode == .MissingPath { hello.rdma = [hello.rdma[0]] }
+    if mode == .Unreachable { hello.rdma[1][0] = 0 }
+    let fd = std.sys.Net.connect(address,.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    send(fd,.Hello,1,h3wire.encode_hello(hello)?,[],CONTROL_LIMIT)?
+    let welcome = h3wire.decode_welcome(expect(fd,.Welcome,1,CONTROL_LIMIT)?)?.value
+    if mode == .MissingPath || mode == .Unreachable {
+        assert welcome.rdma.is_empty() && welcome.transports == h3wire.TRANSPORT_TCP
+        let c = ask_chunk(fd,2,7)?
+        assert c.value.remote_keys.is_empty() && c.body.len() == c.position+3
+        return
+    }
+    assert welcome.transports == (h3wire.TRANSPORT_TCP | h3wire.TRANSPORT_RDMA)
+    h3rdma.connect(mut l,welcome.rdma)?
+    let raw = Vec.zeroed_u8(33)
+    send(fd,.Bandwidth,2,[],raw,BODY_LIMIT)?
+    assert expect(fd,.BandwidthDone,2,BODY_LIMIT)? == raw
+    let opaque = fixture_probe(8192)?
+    opaque[4] = 1
+    send(fd,.Bandwidth,3,[],opaque,BODY_LIMIT)?
+    assert expect(fd,.BandwidthDone,3,BODY_LIMIT)? == opaque
+    if mode == .RegistrationFailure {
+        let c = ask_chunk(fd,4,8)?
+        assert c.value.remote_keys.is_empty() && c.body.len() == c.position+7
+        send(fd,.Bandwidth,5,fixture_probe(7)?,[],BODY_LIMIT)?
+        let refused = try {
+            let _ = expect(fd,.Canvas,5,BODY_LIMIT)?
+            false
+        } catch {
+            Remote { message } => message == "cannot register a measurement buffer",
+            _ => ?,
+        }
+        assert refused
+    }
+    let local = h3rdma.register(d,16384)?
+    defer h3rdma.unregister(move local)
+    let previous: u64 = 0
+    let id: u64 = 6
+    for size in [8192u64,4096,16384] {
+        send(fd,.Bandwidth,id,fixture_probe(size)?,[],BODY_LIMIT)?
+        let body = expect(fd,.Canvas,id,BODY_LIMIT)?
+        let offer = h3wire.decode_canvas(body)?
+        assert offer.position == body.len() && offer.value.bytes == size && offer.value.chunk == 0
+        if size == 4096 { assert previous == offer.value.remote_address }
+        previous = offer.value.remote_address
+        assert previous != 0 && offer.value.remote_keys.len() == 2
+        h3rdma.write_out(mut l,local,0,previous,offer.value.remote_keys,size,30000)?
+        send(fd,.Release,id+1,[],[],BODY_LIMIT)?
+        id += 2
+    }
+    let empty = ask_chunk(fd,id,9)?
+    assert empty.value.remote_keys.is_empty() && empty.value.bytes == 0 && empty.body.len() == empty.position
+    id += 1
+    let remote = ask_chunk(fd,id,7)?
+    assert remote.position == remote.body.len() && remote.value.bytes == 3 && remote.value.remote_address == previous
+    h3rdma.read_from(mut l,mut local,previous,remote.value.remote_keys,3,30000)?
+    let result: [u8;3] = [0;3]
+    h3rdma.get(local,0,mut result)?
+    assert result[0] == 7 && result[1] == 8 && result[2] == 9
+    if mode == .Disconnect { return }
+    if mode == .WrongMessage || mode == .NonemptyRelease {
+        if mode == .WrongMessage { send(fd,.Ping,id+1,[],[],BODY_LIMIT)? }
+        else {
+            // The worker must reject this length before reading a body.
+            std.sys.Net.send(fd,envelope(.Release,id+1,[],[1],BODY_LIMIT)?)?
+        }
+        assert read_bytes(fd,h3wire.HEADER_BYTES,true)?.is_empty()
+        return
+    }
+    send(fd,.Release,id+1,[],[],BODY_LIMIT)?
+    send(fd,.Ping,id+2,[],[],BODY_LIMIT)?
+    assert expect(fd,.Pong,id+2,BODY_LIMIT)?.is_empty()
+}
+
+test "RDMA canvas transfers keep registrations per connection until release" {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = local(std.sys.Net.local_port(listener)?)
+        let closes = std.sync.Channel.new<bool>(4)
+        defer std.sync.Channel.release(move closes)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let client = fork {
+                defer cancel.cancel()
+                for i in [TransferCase.Normal, .MissingPath, .Unreachable, .RegistrationFailure,
+                          .Disconnect, .WrongMessage, .NonemptyRelease, .Normal] {
+                    let ok: Option<()> = try canvas_peer(address,i)
+                    assert ok.is_some()
+                }
+            }
+            provide { Fixture(closes,0,1) } {
+                let served: Option<()> = try serve_many(listener,"test",16777216)
+                assert served.is_none()
+            }
+            std.tasks.Task.join_ok(move client)
+        }
+    }
+}
+
+priv fn client_transfer(address: std.sys.SocketAddr, automatic: bool)
+    needs { h3rdma.Native, std.sys.Net, Requests, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Remote } {
+    let hello = greeting("test")
+    let client = BulkWorker.connect(address,move hello,BODY_LIMIT,automatic)?
+    defer BulkWorker.close(move client) ?? ()
+    assert client.registered() == automatic
+    let latent: [u8;4] = [0,0,128,63]
+    let request = h3wire.DecodeVideo {
+        checkpoint: fixture_checkpoint(), chunk: 8, tile_size: 0, tile_overlap: 0, shape: [1,1,1,1], hand_over: false,
+    }
+    // The fixture refuses a seven-byte registration. A chunk may still arrive inline.
+    let inline = client.decode_video(request,latent)?
+    assert inline.value.remote_keys.is_empty() && inline.body.len()-inline.position == 7
+    for size in [8192u64,4096,16384] {
+        assert client.bandwidth(size)? > 0.0
+        let r = client.decode_video(h3wire.DecodeVideo { chunk: 7, ..request.clone() },latent)?
+        assert !r.value.remote_keys.is_empty() == automatic
+        assert r.body.len()-r.position == 3
+        assert r.body[r.position] == 7 && r.body[r.position+1] == 8 && r.body[r.position+2] == 9
+        let _ = ping(mut client.worker)?
+    }
+}
+
+test "RDMA canvas client releases each transfer and keeps the socket option" {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, Timed(HANDSHAKE_NS,OPERATION_NS) } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = local(std.sys.Net.local_port(listener)?)
+        let closes = std.sync.Channel.new<bool>(4)
+        defer std.sync.Channel.release(move closes)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let client = fork {
+                defer cancel.cancel()
+                for automatic in [true,false,true] {
+                    let ok: Option<()> = try client_transfer(address,automatic)
+                    assert ok.is_some()
+                }
+            }
+            provide { Fixture(closes,0,1) } {
+                let served: Option<()> = try serve_many(listener,"test",16777216)
+                assert served.is_none()
+            }
+            std.tasks.Task.join_ok(move client)
+        }
+    }
+}
+
+priv fn over_limit(address: std.sys.SocketAddr)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    let fd = std.sys.Net.connect(address,.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    send(fd,.Hello,1,h3wire.encode_hello(greeting("test"))?,[],CONTROL_LIMIT)?
+    let _ = expect(fd,.Welcome,1,CONTROL_LIMIT)?
+    let refused = try {
+        let _ = ask_chunk(fd,2,10)?
+        false
+    } catch {
+        Remote { message } => message == "canvas exceeds socket limit",
+        _ => ?,
+    }
+    assert refused
+    let small = ask_chunk(fd,3,7)?
+    assert small.value.bytes == 3 && small.body.len() == small.position+3
+}
+
+test "RDMA canvas inline fallback reports a descriptor over the limit and keeps serving" {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = local(std.sys.Net.local_port(listener)?)
+        let closes = std.sync.Channel.new<bool>(4)
+        defer std.sync.Channel.release(move closes)
+        scope {
+            let client = fork {
+                let ok: Option<()> = try over_limit(address)
+                assert ok.is_some()
+            }
+            provide { Fixture(closes,0,1) } {
+                let served: Option<()> = try serve_one(listener,"test",1024)
+                assert served.is_some()
+            }
+            std.tasks.Task.join_ok(move client)
+        }
+    }
+}
+
+test "RDMA canvas release has a deadline even after a partial header" {
+    provide { std.sys.Host } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = local(std.sys.Net.local_port(listener)?)
+        for partial in [false,true] {
+            let peer = std.sys.Net.connect(address,.None)?
+            defer std.sys.Net.close_quiet(move peer)
+            let fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            if partial {
+                let release = envelope(.Release,4,[],[],BODY_LIMIT)?
+                std.sys.Net.send(peer,release[..5])?
+            }
+            let expired = try {
+                publish(fd,3,fixture_probe(8192)?,BODY_LIMIT,expires(50000000))?
+                false
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => true
+                _ => ?
+            }
+            assert expired
+        }
+    }
+}

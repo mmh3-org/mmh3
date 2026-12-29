@@ -1,0 +1,185 @@
+namespace h3tools
+
+fn gradient(w: u64, h: u64, frames: u64) -> Tensor fails { h3graph.Problem } {
+    if w < 32 || h < 32 || w%16 != 0 || h%16 != 0 || frames == 0 || frames > 4294967295/3/w/h {
+        fail problem("expected a non-empty clip with axes divisible by 16, at least 32 and within device index limits")
+    }
+    let data = Vec.with_capacity<f32>(frames*h*w*3)
+    for t in 0..frames {
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x+y+4*t)%255).to_f32()/255.0
+                for _ in 0..3 { data.push(v) }
+            }
+        }
+    }
+    Tensor { shape: [frames,h,w,3], data: move data }
+}
+
+fn encoder_bench(root: str, r: Request)
+    needs { std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+    fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let width = r.number("width",1344)?
+    let height = r.number("height",768)?
+    let frames = r.number("frames",124)?
+    let iterations = r.iterations
+    let d = h3.device(root)?
+    defer h3gpu.Device.close(move d)
+    let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
+    defer h3gpu.Weights.close(move weights)
+    let g = h3graph.Graph.new()
+    h3lead.index(mut g,h3lead.checkpoint(r.weights)?,weights.files.add(r.weights)?,"")?
+    let p = posterior(mut g,gradient(width,height,frames)?,true)?
+    line("$width × $height, $frames frames in 256 × 256 tiles, ${p.frames} latent frames, $iterations runs")?
+    let best = std.u64.MAX
+    for _ in 0..iterations {
+        let start = std.perf.now_ns()
+        let result = weights.execute(d,g,Map.new(),p.outputs())?
+        let elapsed = std.perf.now_ns()-start
+        if result[0].len() != p.mean.len() { fail problem("invalid encoder result") }
+        best = std.num.min(best,elapsed)
+        line("${elapsed.to_f64()/1e9} s for moments [24, ${p.frames}, ${p.height}, ${p.width}]")?
+    }
+    line("${best.to_f64()/1e9} s per clip at best")?
+}
+
+fn timed(d: h3gpu.Device, g: h3graph.Graph, iterations: u64) -> f64
+    needs { h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk } fails { h3graph.Problem } {
+    let files = h3gpu.Files.new()
+    defer h3gpu.Files.close(move files)
+    let start = std.perf.now_ns()
+    for _ in 0..iterations { let _ = d.execute(files,g,Map.new(),[])? }
+    (std.perf.now_ns()-start).to_f64()/1e6/iterations.to_f64()
+}
+
+fn synthetic(mut g: h3graph.Graph, rows: u64, cols: u64, seed: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    if rows == 0 || cols == 0 || rows > 4294967295/cols { fail problem("invalid benchmark matrix dimensions") }
+    let rng = h3sampler.NormalSampler.new(seed)
+    g.floats(rows,cols,rng.samples(rows*cols))?
+}
+
+fn native_bench(r: Request, backend: u32) -> bool fails { h3graph.Problem } {
+    if backend == 2 {
+        if r.iterations > 2147483647 { fail problem("iterations exceed the CUDA int range") }
+        return true
+    }
+    if r.mode == "mma" { fail problem("bench mma requires CUDA") }
+    if r.megabytes > 4095 { fail problem("copy_bytes requires 1 to 4095 MiB") }
+    false
+}
+
+fn bench_error(status: i32, buf: [u8]) -> h3graph.Problem {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    if n == 0 { return problem("CUDA benchmark failed ($status)") }
+    problem(std.text.from_utf8_slice(buf[0..n]) ?? "invalid CUDA benchmark error")
+}
+
+fn rate(x: f32) -> str fails { h3graph.Problem } {
+    if !x.is_finite() || x <= 0.0 { fail problem("invalid CUDA throughput") }
+    std.text.fmt_f32_fixed_ties_even(x,1)
+}
+
+fn mma_result(kind: u64, status: i32, throughput: f32, error: [u8]) -> str fails { h3graph.Problem } {
+    if status == -1 && (kind == 3 || kind == 4) {
+        let detail = bench_error(status,error).message
+        return "unavailable ($detail)"
+    }
+    if status != 0 { fail bench_error(status,error) }
+    let result = ""
+    std.text.push_pad_start(mut result,rate(throughput)?,7,std.text.Char(32))
+    "$result T/s"
+}
+
+fn cuda_bench(r: Request) needs { h3gpu.Gpu, std.sys.Stdio } fails { h3graph.Problem, std.sys.IoError } {
+    let iterations = r.iterations.to_i32()
+    let result: [f32; 1] = [0.0]
+    let error = Vec.filled<u8>(256,0)
+    let capacity = error.len()
+    if r.mode == "memory" {
+        let mb = r.megabytes
+        let memcpy: [f32; 1] = [0.0]
+        let status = h3gpu.Gpu.memory_copy(mb*1048576,iterations,mut result,mut memcpy,mut error,capacity)
+        if status != 0 { fail bench_error(status,error) }
+        line("device copy of $mb MiB, $iterations runs (read + write)")?
+        line("  copy kernel  ${rate(result[0])?} GB/s")?
+        line("  cudaMemcpy   ${rate(memcpy[0])?} GB/s")?
+        return
+    }
+    let names: Vec<str> = ["m16n8k16 bf16 → f32","m16n8k16 f16 → f16","m16n8k32 s8 → s32",
+                           "m16n8k32 e4m3 → f32","m16n8k32 e4m3 → f16"]
+    line("register-only mma.sync throughput, $iterations iterations of 8 independent chains per warp")?
+    for kind in 0..names.len() {
+        error[0] = 0
+        result[0] = 0.0
+        let status = h3gpu.Gpu.mma_peak(kind.to_i32(),iterations,mut result,mut error,capacity)
+        let value = mma_result(kind,status,result[0],error)?
+        let row = "  "
+        std.text.push_pad_end(mut row,names[kind],22,std.text.Char(32))
+        line("$row $value")?
+    }
+}
+
+fn graph_bench(root: str, r: Request)
+    needs { std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+    fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let tokens = r.number("tokens",38710)?
+    let heads = r.number("heads",56)?
+    let iterations = r.iterations
+    if heads == 0 || heads > 4294967295/384 { fail problem("invalid head count") }
+    let cols = heads*128
+    let d = h3.device(root)?
+    defer h3gpu.Device.close(move d)
+    line("graph timings include allocations, input uploads and synchronisation, $iterations runs")?
+    if r.mode == "gemm" {
+        if (r.values.get("kinds") ?? "fp32") != "fp32" { fail problem("graph GEMM supports --kinds fp32 only, without CUDA algorithm selection") }
+        let layers: Vec<(str,u64,u64)> = [("qkv",21504,5376),("out",5376,7168),("fc1",28672,5376),("fc2",5376,14336)]
+        for (name,n,k) in layers {
+            let g = h3graph.Graph.new()
+            let x = synthetic(mut g,tokens,k,1)?
+            let w = synthetic(mut g,n,k,2)?
+            let _ = g.matmul(x,w)?
+            let ms = timed(d,g,iterations)?
+            line("$name FP32 [$tokens,$n,$k] $ms ms, ${2.0*tokens.to_f64()*n.to_f64()*k.to_f64()/ms/1e9} TFLOPS")?
+        }
+        return
+    }
+    let g = h3graph.Graph.new()
+    if r.mode == "memory" {
+        let mb = r.megabytes
+        let bytes = mb*1048576
+        let x = g.floats(1,bytes/4,Vec.filled<f32>(bytes/4,1.0))?
+        let y = g.empty(1,bytes/4)?
+        g.run("copy_bytes",[x,y],[bytes.to_u32(),0,0],bytes,false)?
+        let ms = timed(d,g,iterations)?
+        line("$mb MiB copy_bytes, ${2.0*bytes.to_f64()/ms/1e6} GB/s read + write, cudaMemcpy unavailable")?
+        return
+    }
+    if r.mode == "vsa" {
+        let precision = r.values.get("attention-precision") ?? "fp16"
+        if precision != "fp16" && precision != "int8-fp16" && precision != "fp32" { fail problem("VSA requires fp16, int8-fp16 or fp32") }
+        if precision != "fp32" && !d.fast { fail problem("VSA half precision requires tensor operations") }
+        let shape = h3layout.GenerationShape.new(r.number("width",1344)?,r.number("height",768)?,r.number("frames",124)?)?
+        if shape.height > 4294967295/shape.width/shape.frames { fail problem("VSA canvas exceeds device index range") }
+        let layout = shape.layout(36)
+        let plan = h3layout.VsaPlan.for_layout(layout)
+        let n = layout.len()
+        let kept = plan.kept_video_tiles(h3layout.FASTH3_SPARSITY)
+        let pass = h3attn.vsa(mut g,heads,plan.tile_starts,plan.tile_lengths,plan.prefix_tiles,kept)?
+        let qkv = synthetic(mut g,n,3*cols,1)?
+        let gate = synthetic(mut g,n,cols,2)?
+        let angles = synthetic(mut g,n,48,3)?
+        let norm = g.floats(1,128,Vec.filled<f32>(128,1.0))?
+        let x = h3attn.inputs(mut g,qkv,heads,norm,norm,0.00001,.Some(angles),precision != "fp32",false,precision == "int8-fp16")?
+        let _ = h3attn.sparse(mut g,pass,x,.Some(gate))?
+        line("VSA $precision, $n tokens, $heads heads, $kept video tiles kept, ${timed(d,g,iterations)?} ms per call")?
+        return
+    }
+    let q = synthetic(mut g,tokens,cols,1)?
+    let k = synthetic(mut g,tokens,cols,2)?
+    let v = synthetic(mut g,tokens,cols,3)?
+    let _ = h3attn.attention(mut g,q,k,v,heads,heads,false,d.fast)?
+    let ms = timed(d,g,iterations)?
+    let ops = 4.0*tokens.to_f64()*tokens.to_f64()*cols.to_f64()
+    line("dense attention, $tokens tokens, $heads heads of 128, $ms ms per call, ${ops/ms/1e9} TFLOPS")?
+}

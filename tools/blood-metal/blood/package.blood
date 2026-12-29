@@ -1,0 +1,4 @@
+Package {
+    name: "h3probe"
+    ffi: Ffi { symbols: ["h3_pool_width", "h3_pack", "h3_submit", "h3_metal_step"] }
+}

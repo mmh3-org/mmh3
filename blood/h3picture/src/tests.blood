@@ -1,0 +1,111 @@
+namespace h3picture
+
+priv fn fixture(w: u64, h: u64) -> h3media.Picture {
+    let data = Vec.with_capacity<u8>(w*h*3)
+    for i in 0..(w*h*3) { data.push(((i*73+i/7+i/539)%256).to_u8()) }
+    from_rgb8(data,w,h)
+}
+
+priv fn fold(s: u64, i: u64) -> u64 { s.wrapping_mul(0x100000001b3)^i }
+
+priv fn floats(data: [f32]) -> u64 {
+    let s: u64 = 0
+    for v in data { s = fold(s,v.to_bits().to_u64()) }
+    s
+}
+
+priv fn check_pixels(w: u64,h: u64,a: u64,b: u64,scaled_hash: u64,fit_hash: u64,png_hash: u64) {
+    let p = fixture(w,h)
+    assert floats(to_tensor(resize(p,a,b))) == scaled_hash
+    assert floats(to_tensor(fit(p,a,b,false))) == fit_hash
+    let s: u64 = 0
+    for v in rgb8(png_pixels(p,a,b)) { s = fold(s,v.to_u64()) }
+    assert s == png_hash
+}
+
+test "Rust resize, fit and PNG width 7" {
+    check_pixels(7,5,19,3,0xd0abc7afbac4456d,0xd0abc7afbac4456d,0xbb2e5f0ede4f1012)
+}
+
+test "Rust resize, fit and PNG width 32" {
+    check_pixels(32,13,32,35,0xba91b01ec993fb40,0xe19a97f6fd81c35b,0xcf0495f19da87557)
+}
+
+test "Rust resize, fit and PNG width 1500" {
+    check_pixels(1500,1100,1408,1024,0xa46f41d376d9bc23,0xdec8c3cb2965ead2,0xf56e802af4133e3a)
+}
+
+test "Rust resize, fit and PNG width 800" {
+    check_pixels(800,600,1376,1024,0xa8094946388c3f89,0x664581c86bb4ae7b,0xdbbd5f2f7694072b)
+}
+
+test "Rust resize, fit and PNG width 1344" {
+    check_pixels(1344,768,640,384,0x2e3f9cbe28cef875,0x2e60e3070ac6e642,0xdb42c4453b04f2a6)
+}
+
+test "RGB planar conversion, clipping and truncation" {
+    let bytes = Vec.with_capacity<u8>(768)
+    for i in 0..768 { bytes.push((i%256).to_u8()) }
+    assert rgb8(from_rgb8(bytes,16,16)) == bytes
+    let p = h3media.Picture { width: 2, height: 1, pixels: [-0.1,1.1,0.5,0.25,0.0,1.0] }
+    assert rgb8(png_pixels(p,2,1)) == [0,127,0,255,63,255]
+}
+
+test "Rust sizing and edit references" {
+    assert canvas_for(2400,1000) == (1568,640)
+    assert canvas_for(1080,1920) == (768,1344)
+    assert canvas_size(1920,1080,4194304) == (2720,1536)
+    assert reference_size(4000,3000,1344,768) == (1184,864)
+    assert reference_size(80,112,1344,768) == (64,128)
+    assert bound_short_edge(800,600,1024,2048,32) == (1376,1024)
+    assert bound_short_edge(6000,4000,1024,2048,32) == (3072,2048)
+    assert vision_size(8192,4096,32,65536,16777216) == (5792,2880)
+    assert vision_size(100,100,32,65536,16777216) == (256,256)
+    let .Some(r) = edit_reference(fixture(1500,1100)) else { assert false; return }
+    assert r.encoded.width == 1488 && r.encoded.height == 1088
+    assert r.vision.width == 1408 && r.vision.height == 1024
+    assert floats(to_tensor(r.vision)) == 0xa46f41d376d9bc23
+}
+
+test "Rust vision tower inputs" {
+    let (g,values) = patchify_picture(fixture(1344,768))
+    assert g.tokens() == 1008 && g.patches() == 4032
+    assert floats(values) == 0x5840db7152d0e468
+    let table = Vec.with_capacity<f32>(2304*72)
+    for i in 0..(2304*72) { table.push(((i*13%997).to_f32()-491.0)/123.0) }
+    assert floats(position_embeddings(table,g)) == 0x34f8c783dd460000
+    assert floats(rotary_angles(g)) == 0xb524ff36c8484360
+    let p = fixture(64,32)
+    let data = rgb8(p)
+    let reverse = Vec.with_capacity<u8>(data.len())
+    for i in 0..data.len() { reverse.push(data[data.len()-1-i]) }
+    let (_,frames) = patchify_frames(p,from_rgb8(reverse,64,32))
+    assert floats(frames) == 0xad7bc5938e850aac
+}
+
+priv fn prompt_hash(p: VisionPrompt) -> u64 {
+    let s: u64 = 0
+    for i in 0..p.ids.len() {
+        s = fold(s,p.ids[i].to_u64())
+        s = fold(s,match p.modalities[i] { .Video => 0, .Text => 1, .Audio => 2 })
+        let pos = p.positions[i]
+        s = fold(fold(fold(s,pos.time),pos.height),pos.width)
+    }
+    s
+}
+
+test "Rust token ids, blocks, modalities and MRoPE positions" {
+    provide { std.sys.Host } {
+        let merges = std.sys.Fs.read_text("../crates/mmh3-core/src/tokenizer/merges.txt")?
+        let t = h3tokens.Tokenizer.new(merges)?
+        let g = VisionGrid.for_picture(768,1344)
+        let small = VisionGrid.for_picture(32,64)
+        let refs: Vec<PromptReference> = [.Picture(g),.Sound,.Clip { grid: small, timestamps: [0.25,1.25,2.0,3.75] },.Sound,.Picture(small)]
+        let p = vision_prompt(t,"Rain.",refs)
+        assert p.picture_starts == [7,1034,1044,1054,1064,1079]
+        assert prompt_hash(p) == 0x55c3a78cfaaab0e1
+        let edit = picture_prompt(t,"Rain.",[g,small],3)
+        assert edit.picture_starts == [4,1017]
+        assert prompt_hash(edit) == 0xfc8079cb73a8043e
+    }
+}

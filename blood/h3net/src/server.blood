@@ -1,0 +1,202 @@
+namespace h3net
+
+pub struct Output<T> { value: T, payload: Vec<u8> }
+
+pub service Model {
+    fn select(device: u32, consistent: bool) -> h3wire.Welcome fails { Remote }
+    fn prepare(checkpoint: h3wire.Checkpoint)
+    fn encode_text(request: h3wire.EncodeText) -> Output<h3wire.TextStates> fails { Remote }
+    fn decode_audio(request: h3wire.DecodeAudio, latent: [u8]) -> Output<h3wire.Samples> fails { Remote }
+    fn decode_video(request: h3wire.DecodeVideo, latent: [u8]) -> Vec<u8> fails { Remote }
+    fn decode_whole(request: h3wire.DecodeVideo, latent: [u8]) -> Output<h3wire.Frames> fails { Remote }
+    fn open(request: h3wire.OpenSession, context: [u8]) -> Vec<h3wire.PeerLink> fails { Remote }
+    fn connect(peers: [h3wire.PeerLink]) -> h3wire.SessionReady fails { Remote }
+    fn join(table: h3wire.SessionTable) fails { Remote }
+    fn step(request: h3wire.StepShard, latents: [u8]) -> Output<h3wire.VelocityPart> fails { Remote }
+    fn close()
+}
+
+fn path_counts(links: [h3wire.PeerLink], rank: u32, ranks: u32) -> Vec<u64> fails { std.Malformed } {
+    check(rank < ranks && ranks <= 4096 && links.len() < ranks.to_u64())?
+    let counts = Vec.filled<u64>(ranks.to_u64(),0)
+    for link in links {
+        check(link.peer < ranks && link.peer != rank && !link.addresses.is_empty() && link.addresses.len() <= h3wire.RDMA_PATHS)?
+        let i = link.peer.to_u64()
+        check(counts[i] == 0)?
+        counts[i] = link.addresses.len()
+    }
+    counts
+}
+
+fn paired_paths(ours: [u64], theirs: [u64]) -> u64 fails { std.Malformed } {
+    check(ours.len() == theirs.len())?
+    let n = 0u64
+    for i in 0..ours.len() {
+        if ours[i] == 0 || theirs[i] == 0 { continue }
+        check(ours[i] == theirs[i] && (n == 0 || n == ours[i]))?
+        n = ours[i]
+    }
+    n
+}
+
+fn check_offer(offer: h3wire.SessionReady, rank: u32, paths: u64) fails { std.Malformed } {
+    check(offer.listen_port <= 65535)?
+    for entry in offer.regions {
+        check(entry.owner == rank && entry.keys.len() == paths && (entry.address == 0) == (paths == 0))?
+        check(entry.bytes <= std.u64.MAX-entry.address)?
+    }
+}
+
+fn shard(fd: std.os.Fd, body: [u8], limit: u64) needs { std.sys.Net, Model } fails { std.sys.IoError, std.Malformed, Remote } {
+    let open = h3wire.decode_open_session(body)?
+    let context = body[open.position..]
+    let size = session_size(open.value, context.len(), limit)?
+    let mine = Model.open(open.value, context)?
+    defer Model.close()
+    let ours = path_counts(mine,open.value.rank,open.value.ranks)?
+    send(fd, .SessionLinks, 0, h3wire.encode_peer_links(mine)?, [], CONTROL_LIMIT)?
+    let links = expect(fd, .SessionLinks, 0, CONTROL_LIMIT)?
+    let peers = h3wire.decode_peer_links(links)?
+    check(peers.position == links.len())?
+    let paths = paired_paths(ours,path_counts(peers.value,open.value.rank,open.value.ranks)?)?
+    let offer = Model.connect(peers.value)?
+    check_offer(offer,open.value.rank,paths)?
+    send(fd, .SessionReady, 0, h3wire.encode_session_ready(offer)?, [], CONTROL_LIMIT)?
+    let data = expect(fd, .SessionReady, 0, CONTROL_LIMIT)?
+    let table = h3wire.decode_session_table(data)?
+    check(table.position == data.len())?
+    Model.join(table.value)?
+    loop {
+        let raw = read_bytes(fd, h3wire.HEADER_BYTES, false)?
+        let header = h3wire.decode_header(raw, limit)?
+        check(header.request == 0)?
+        if header.kind == .CloseSession {
+            check(header.length == 0)?
+            return
+        }
+        check(header.kind == .StepShard && header.length == size + h3wire.STEP_SHARD_BYTES)?
+        let step = read_bytes(fd, header.length, false)?
+        let decoded = h3wire.decode_step_shard(step)?
+        let result = Model.step(decoded.value, step[decoded.position..])?
+        check(result.payload.len() == velocity_size(result.value)?)?
+        send(fd, .VelocityPart, 0, h3wire.encode_velocity_part(result.value), result.payload, limit)?
+    }
+}
+
+fn handshake(mut memory: SessionMemory, fd: std.os.Fd, token: str, body: [u8], id: u64) needs { h3rdma.Native, std.sys.Net, Model } fails { std.sys.IoError, std.Malformed, Remote } {
+    let hello = h3wire.decode_hello(body)?
+    check(hello.position == body.len())?
+    if !std.crypto.ct_eq(std.bytes.of_str(hello.value.token),std.bytes.of_str(token)) { fail Remote { message: "the token does not match" } }
+    if hello.value.protocol != h3wire.PROTOCOL { fail Remote { message: "incompatible worker protocol" } }
+    let welcome = Model.select(hello.value.device, hello.value.consistent)?
+    check(welcome.devices > hello.value.device && welcome.protocol == h3wire.PROTOCOL)?
+    memory.negotiate(hello.value.rdma,mut welcome)?
+    send(fd, .Welcome, id, h3wire.encode_welcome(welcome)?, [], CONTROL_LIMIT)?
+}
+
+fn dispatch(mut memory: SessionMemory, fd: std.os.Fd, header: h3wire.Header, body: [u8], limit: u64) needs { h3rdma.Native, std.sys.Net, std.sys.Poll, Model } fails { std.sys.IoError, std.Malformed, Remote } {
+    let id = header.request
+    match header.kind {
+        .Ping => {
+            check(body.len() == 0)?
+            send(fd, .Pong, id, [], [], limit)?
+        },
+        .Bandwidth => {
+            if memory.measurement(body,limit) is .Some(size) {
+                let .Some(canvas) = memory.offer(0,size,[]) else { fail Remote { message: "cannot register a measurement buffer" } }
+                send_registered(fd,id,canvas,limit)?
+            } else { send(fd,.BandwidthDone,id,[],body,limit)? }
+        },
+        .PrepareCheckpoint => {
+            let checkpoint = h3wire.decode_checkpoint(body)?
+            check(checkpoint.position == body.len())?
+            Model.prepare(checkpoint.value)
+        },
+        .EncodeText => {
+            let request = h3wire.decode_encode_text(body)?
+            check(request.position == body.len())?
+            let result = Model.encode_text(request.value)?
+            check(result.payload.len() == states_size(result.value)?)?
+            send(fd, .TextStates, id, h3wire.encode_text_states(result.value), result.payload, limit)?
+        },
+        .DecodeAudio => {
+            let request = h3wire.decode_decode_audio(body)?
+            let latent = body[request.position..]
+            check(latent.len() == floats(h3wire.elements(request.value.shape)?)?)?
+            let result = Model.decode_audio(request.value, latent)?
+            check(result.payload.len() == samples_size(result.value)?)?
+            send(fd, .Samples, id, h3wire.encode_samples(result.value)?, result.payload, limit)?
+        },
+        .DecodeVideo | .DecodeWhole => {
+            let request = h3wire.decode_decode_video(body)?
+            let latent = body[request.position..]
+            check(latent.len() == floats(h3wire.elements(request.value.shape)?)?)?
+            if request.value.hand_over { fail Remote { message: "TCP requires an inline canvas" } }
+            if header.kind == .DecodeVideo {
+                let payload = Model.decode_video(request.value, latent)?
+                if payload.len() > limit { fail Remote { message: "canvas exceeds transfer limit" } }
+                if memory.offer(request.value.chunk,payload.len(),payload) is .Some(remote) {
+                    send_registered(fd,id,remote,limit)?
+                    return
+                }
+                let canvas = h3wire.Canvas {
+                    chunk: request.value.chunk, bytes: payload.len(), remote_address: 0, remote_keys: [], handed: 0,
+                }
+                let descriptor = h3wire.encode_canvas(canvas)?
+                if descriptor.len() > limit - payload.len() { fail Remote { message: "canvas exceeds socket limit" } }
+                send(fd, .Canvas, id, descriptor, payload, limit)?
+            } else {
+                let result = Model.decode_whole(request.value, latent)?
+                check(result.payload.len() == frames_size(result.value)?)?
+                send(fd, .Frames, id, h3wire.encode_frames(result.value), result.payload, limit)?
+            }
+        },
+        .OpenSession => {
+            check(id == 0)?
+            shard(fd, body, limit)?
+        },
+        _ => fail Remote { message: "unexpected request" },
+    }
+}
+
+pub fn serve(fd: std.os.Fd, token: str, limit: u64) needs { h3rdma.Native, std.sys.Net, std.sys.Poll, Model } fails { std.sys.IoError, std.Malformed } {
+    check(limit > 0 && limit <= BODY_LIMIT)?
+    let memory = SessionMemory {}
+    defer SessionMemory.close(move memory)
+    let authenticated = false
+    loop {
+        let raw = read_bytes(fd, h3wire.HEADER_BYTES, true)?
+        if raw.len() == 0 { return }
+        let header = h3wire.decode_header(raw, if authenticated { limit } else { CONTROL_LIMIT })?
+        if !authenticated && header.kind != .Hello {
+            send(fd, .Error, header.request, "expected hello", [], CONTROL_LIMIT)?
+            return
+        }
+        if header.kind == .Ping { check(header.length == 0)? }
+        let body = read_bytes(fd, header.length, false)?
+        try {
+            if authenticated {
+                dispatch(mut memory, fd, header, body, limit)?
+            } else {
+                handshake(mut memory, fd, token, body, header.request)?
+                authenticated = true
+            }
+        } catch {
+            Remote { message } => {
+                send(fd, .Error, header.request, message, [], CONTROL_LIMIT)?
+                if !authenticated || header.kind == .OpenSession { return }
+            },
+            _ => ?,
+        }
+    }
+}
+
+pub fn listen(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(address, std.sys.ListenOptions {})?
+}
+
+pub fn serve_one(listener: std.os.Fd, token: str, limit: u64) needs { h3rdma.Native, std.sys.Net, std.sys.Poll, Model } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close(move fd)?
+    serve(fd, token, limit)?
+}

@@ -3,10 +3,10 @@
 use crate::{
     AttentionPrecision, Device, Error, Result,
     model::Weights,
-    ops::{Array, PackedRows, RowMap, attends_in_half},
+    ops::{Array, AttentionInputs, PackedRows, QkvLayout, RowMap, attends_in_half},
     shard::ShardContext,
     sparse::SparsePass,
-    streaming::{Pass, Stream, fits},
+    streaming::{Pass, RankShare, Stream, fits},
     vae::dwd::DwdFeatures,
     veda::{VedaPass, VedaWeights},
 };
@@ -16,7 +16,7 @@ use mmh3_core::{
         inputs::DitInputs,
         latent::{pack_audio, patchify_video, unpack_audio, unpatchify_video},
         layout::{PackedLayout, SegmentKind},
-        sparse::{SparseMethod, SparseSinks},
+        sparse::{SparseAttention, SparseMethod, SparseSinks},
         timestep::StepTimesteps,
         veda::VedaPredictor,
         vsa::VsaPlan,
@@ -27,6 +27,7 @@ use mmh3_core::{
     tensor::Tensor,
 };
 use std::cell::RefCell;
+use std::ops::Range;
 use std::time::Instant;
 
 /// A transport's failure in this backend's terms, since a block reports one error type.
@@ -50,9 +51,9 @@ pub struct MetalDit {
     sample_sigmas: Vec<f32>,
 }
 
-/// The block-sparse attention of one block.
 #[derive(Clone, Copy)]
-enum BlockSparse<'a> {
+enum BlockAttention<'a> {
+    Windows(usize),
     Pass(&'a SparsePass),
     /// Veda, with the block's index.
     Veda(&'a VedaPass<'a>, usize),
@@ -94,6 +95,55 @@ impl PreparedText<'_> {
         Ok((output, features.expect("a DWD step returns video features")))
     }
 
+    /// Runs one sampling step for independent seeds of the same text, shape and schedule.
+    /// Packed projections share rows across seeds. Each seed retains its own attention and routes.
+    pub fn forward_batch(
+        &self,
+        batch: &[DitInputs],
+        sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
+        dwd: bool,
+    ) -> Result<Vec<(DitOutput, Option<DwdFeatures>)>> {
+        let first = batch
+            .first()
+            .ok_or_else(|| Error::new("empty DiT batch".into()))?;
+        for item in batch {
+            self.check_context(item)?;
+            if item.video.shape != first.video.shape
+                || item.audio.shape != first.audio.shape
+                || item.sigma != first.sigma
+                || item.shift_video != first.shift_video
+                || item.shift_audio != first.shift_audio
+                || item.context_modalities != first.context_modalities
+                || !item.keyframes.is_empty()
+                || !item.references.is_empty()
+            {
+                return Err(Error::new(
+                    "a DiT batch needs the same shape and schedule and no references".into(),
+                ));
+            }
+        }
+        self.model
+            .forward_steps(batch, &[], sparse, &self.text, None, dwd)
+    }
+
+    /// Return the rank's packed projections for the leader to assemble.
+    pub fn forward_shard(
+        &self,
+        inputs: &DitInputs,
+        sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
+        context: &mut ShardContext,
+    ) -> Result<VelocityRows> {
+        self.check_context(inputs)?;
+        let (out, _) =
+            self.model
+                .forward_inner(inputs, &[], sparse, &self.text, Some(context), false)?;
+        Ok(VelocityRows {
+            rows: context.shard.own_tokens(),
+            video: out.video,
+            audio: out.audio,
+        })
+    }
+
     fn check_context(&self, inputs: &DitInputs) -> Result<()> {
         if inputs.context != *self.source {
             return Err(Error::new(
@@ -115,9 +165,7 @@ pub struct DitOutput {
 }
 
 impl MetalDit {
-    /// Loads the whole DiT, or fails as out of memory when it does not fit in the GPU's share,
-    /// which Metal would fill past by paging rather than refuse.
-    pub fn load(file: &SafeTensors, prefix: &str) -> Result<Self> {
+    fn check_room(file: &SafeTensors, prefix: &str) -> Result<()> {
         let bytes = file
             .tensors()
             .iter()
@@ -129,17 +177,27 @@ impl MetalDit {
                 "the DiT's {bytes} bytes do not fit in the GPU's share of memory"
             )));
         }
+        Ok(())
+    }
+
+    /// Loads the whole DiT, or fails as out of memory when it does not fit in the GPU's share,
+    /// which Metal would fill past by paging rather than refuse.
+    pub fn load(file: &SafeTensors, prefix: &str) -> Result<Self> {
+        Self::check_room(file, prefix)?;
         let config = DitConfig::of(file, prefix)?;
         Self::from_weights(Weights::load(file, prefix)?, config, None)
     }
 
-    /// `load`, or, without the room for the whole DiT, a DiT that reads its blocks on the way and
-    /// keeps back what fits once it knows the shape of its first call.
+    /// Checks room for the whole checkpoint so a worker can evict idle models first.
+    /// Reads blocks as in `load_fitting`, once patches have selected their tensors.
+    pub fn load_resident(file: &SafeTensors, prefix: &str) -> Result<Self> {
+        Self::check_room(file, prefix)?;
+        Self::load_fitting(file, prefix)
+    }
+
+    /// Reads blocks as the first step runs, keeping those that fit beside its working memory.
+    /// Keep the checkpoint and patches available for later reads. Use `load` to read up front.
     pub fn load_fitting(file: &SafeTensors, prefix: &str) -> Result<Self> {
-        match Self::load(file, prefix) {
-            Err(error) if error.is_out_of_memory() => {}
-            result => return result,
-        }
         let config = DitConfig::of(file, prefix)?;
         let mut files = Files::default();
         let mut units: Vec<Unit> = (0..config.refiner_layers)
@@ -326,6 +384,17 @@ impl MetalDit {
         tokens * (c.hidden * 32 + c.inner() * 30 + c.ffn * 16)
     }
 
+    fn max_projection_rows(&self) -> usize {
+        let c = &self.config;
+        i32::MAX as usize / (2 * c.ffn).max(3 * c.inner()).max(c.hidden)
+    }
+
+    /// Estimate how many copies of a layout fit together, allowing the model to stream.
+    pub fn batch_capacity(&self, layout: &PackedLayout) -> Result<usize> {
+        let rows = (crate::free_bytes()? / self.work_bytes(1)).min(self.max_projection_rows());
+        Ok((rows / layout.len().max(1)).max(1))
+    }
+
     /// Select the precision of attention over the DiT's heads.
     pub fn set_attention_precision(&mut self, precision: crate::AttentionPrecision) -> Result<()> {
         self.weights.set_attention_precision(precision)
@@ -404,18 +473,38 @@ impl MetalDit {
         Ok(added)
     }
 
-    /// A block's attention, block-sparse with `sparse`. `project` is a layer of the block's own
-    /// applied to the block's input, which is either rows as they are or rows already packed for
-    /// its products.
-    fn attention(
+    fn output_prefix(&self, layout: &PackedLayout, layer: usize) -> usize {
+        let audio = layout.segment(SegmentKind::Audio);
+        let video = layout.segment(SegmentKind::Video);
+        let first = if audio.is_empty() {
+            video.start
+        } else {
+            audio.start.min(video.start)
+        };
+        let skip = PackedRows::discardable(first, layout.len());
+        if skip > 0
+            && ["attn.out_proj", "mlp.fc1", "mlp.fc2"]
+                .into_iter()
+                .all(|part| {
+                    self.weights
+                        .can_stack_rows(&format!("blocks.{layer}.{part}"), layout.len())
+                })
+        {
+            skip
+        } else {
+            0
+        }
+    }
+
+    fn prepare_attention(
         &self,
-        project: &dyn Fn(&str) -> Result<Array>,
+        project: impl FnOnce(&str) -> Result<Array>,
+        prepacked: Option<(&PackedRows, Option<&Array>)>,
         prefix: &str,
         angles: Option<&Array>,
-        sparse: Option<BlockSparse>,
-    ) -> Result<Array> {
+        heads: usize,
+    ) -> Result<AttentionInputs> {
         let c = &self.config;
-        let qkv = project(&format!("{prefix}.attn.qkv_proj"))?;
         let norm = |name: &str| -> Result<Array> {
             let name = format!("{prefix}.attn.{name}_norm");
             if self.weights.contains(&format!("{name}.bias")) {
@@ -423,30 +512,97 @@ impl MetalDit {
             }
             self.weights.vector(&format!("{name}.weight"))
         };
+        let (q_norm, k_norm) = (norm("q")?, norm("k")?);
         let half = attends_in_half(self.device(), self.weights.attention_precision, c.head_dim);
-        let inputs = qkv.attention_inputs(
-            c.heads,
-            (&norm("q")?, &norm("k")?),
+        let int8 = half
+            && self.weights.attention_precision == AttentionPrecision::Int8
+            && c.head_dim == 128;
+        let qkv_name = format!("{prefix}.attn.qkv_proj");
+        if let (Some((packed, normed)), true, false, 128) = (prepacked, half, int8, c.head_dim)
+            && let Some(inputs) = self.weights.qkv_prepacked(
+                packed,
+                normed,
+                &qkv_name,
+                QkvLayout::Planar128(heads),
+                (&q_norm, &k_norm),
+                c.norm_eps,
+                angles,
+            )?
+        {
+            return Ok(inputs);
+        }
+        project(&qkv_name)?.attention_inputs(
+            heads,
+            (&q_norm, &k_norm),
             c.norm_eps,
             angles,
             half,
             false,
-            half && self.weights.attention_precision == AttentionPrecision::Int8
-                && c.head_dim == 128,
-        )?;
-        let attended = match sparse {
-            Some(BlockSparse::Pass(sparse)) => {
+            int8,
+        )
+    }
+
+    /// A block's attention, block-sparse with `sparse`. `project` is a layer of the block's own
+    /// applied to the block's input, which is either rows as they are or rows already packed for
+    /// its products.
+    fn attention(
+        &self,
+        project: &dyn Fn(&str) -> Result<Array>,
+        prepacked: Option<(&PackedRows, Option<&Array>)>,
+        prefix: &str,
+        angles: Option<&Array>,
+        attention: Option<BlockAttention>,
+        skip: usize,
+    ) -> Result<Array> {
+        let inputs =
+            self.prepare_attention(project, prepacked, prefix, angles, self.config.heads)?;
+        let attended = match attention {
+            Some(BlockAttention::Pass(sparse)) => {
                 let gate = format!("{prefix}.attn.to_gate_compress");
                 let gate = (sparse.is_vsa() && self.weights.contains(&format!("{gate}.weight")))
                     .then(|| project(&gate))
                     .transpose()?;
                 sparse.attend(&inputs, gate.as_ref())?
             }
-            Some(BlockSparse::Veda(veda, layer)) => veda.attend(&inputs, layer)?,
+            Some(BlockAttention::Veda(veda, layer)) => veda.attend(&inputs, layer)?,
+            Some(BlockAttention::Windows(count)) => inputs.attend_separately(count)?,
             None => inputs.attend()?,
+        };
+        let attended = if skip == 0 {
+            attended
+        } else {
+            attended.slice(skip, attended.rows - skip, 0, attended.cols)?
         };
         self.weights
             .linear(&attended, &format!("{prefix}.attn.out_proj"))
+    }
+
+    fn projection_rows(&self, heads: Range<usize>) -> Result<[Range<usize>; 3]> {
+        let c = &self.config;
+        if heads.is_empty() || heads.end > c.heads {
+            return Err(Error::new("invalid attention head range".into()));
+        }
+        // Q, K and V are stacked, so each rank needs the same span in three runs.
+        Ok(std::array::from_fn(|tensor| {
+            let offset = tensor * c.inner();
+            offset + heads.start * c.head_dim..offset + heads.end * c.head_dim
+        }))
+    }
+
+    fn partial_rows(&self, heads: Range<usize>) -> Result<Option<[Range<usize>; 3]>> {
+        let full = heads == (0..self.config.heads);
+        let rows = self.projection_rows(heads)?;
+        Ok((!full).then_some(rows))
+    }
+
+    fn select_heads(&self, stream: &mut Stream, rows: Option<[Range<usize>; 3]>) -> Result<()> {
+        let c = &self.config;
+        stream.select_rows(&self.weights, c.refiner_layers, rows, |t| {
+            (t.name.ends_with(".attn.qkv_proj.weight")
+                || t.name.ends_with(".attn.qkv_proj.weight_scale")
+                || t.name.ends_with(".attn.qkv_proj.bias"))
+                && t.shape.first() == Some(&(3 * c.inner()))
+        })
     }
 
     /// This rank's heads of a block's attention inputs, projected from the rotated INT8 rows the
@@ -459,19 +615,9 @@ impl MetalDit {
         input: &crate::shard::Memory,
         scales: &Array,
         tokens: usize,
-        own_heads: std::ops::Range<usize>,
+        own_heads: Range<usize>,
     ) -> Result<Array> {
-        let c = &self.config;
-        // The three tensors sit side by side in the projection's outputs, so this rank's heads are
-        // three runs of rows rather than one. Taking them here is what `pack` used to do after the
-        // whole product had been computed and all but these thrown away.
-        let whole = c.heads * c.head_dim;
-        let keep: Vec<_> = (0..3)
-            .map(|tensor| {
-                tensor * whole + own_heads.start * c.head_dim
-                    ..tensor * whole + own_heads.end * c.head_dim
-            })
-            .collect();
+        let keep = self.projection_rows(own_heads)?;
         self.weights.linear_quantized(
             input.buffer(),
             scales,
@@ -494,6 +640,17 @@ impl MetalDit {
         prefix: &str,
         angles: Option<&Array>,
         context: &mut ShardContext,
+    ) -> Result<Array> {
+        self.attend_rank(normalized, prefix, angles, context, None)
+    }
+
+    fn attend_rank(
+        &self,
+        normalized: &Array,
+        prefix: &str,
+        angles: Option<&Array>,
+        context: &mut ShardContext,
+        sparse: Option<&SparsePass>,
     ) -> Result<Array> {
         let c = &self.config;
         let shard = context.shard.clone();
@@ -567,29 +724,34 @@ impl MetalDit {
             tokens,
             own.clone(),
         )?;
-        let part = |offset: usize, name: &str| -> Result<Array> {
-            let x = qkv
-                .slice(0, tokens, offset, own_inner)?
-                .reshape(tokens * own.len(), c.head_dim)?;
-            let x = self
-                .weights
-                .norm(&x, &format!("{prefix}.attn.{name}_norm"), c.norm_eps)?
-                .reshape(tokens, own_inner)?;
-            match angles {
-                Some(angles) => x.rope(own.len(), angles),
-                None => Ok(x),
-            }
+        let attended = if let Some(pass) = sparse {
+            let inputs = self.prepare_attention(|_| Ok(qkv), None, prefix, angles, own.len())?;
+            pass.attend(&inputs, None)?
+        } else {
+            let part = |offset: usize, name: &str| -> Result<Array> {
+                let x = qkv
+                    .slice(0, tokens, offset, own_inner)?
+                    .reshape(tokens * own.len(), c.head_dim)?;
+                let x = self
+                    .weights
+                    .norm(&x, &format!("{prefix}.attn.{name}_norm"), c.norm_eps)?
+                    .reshape(tokens, own_inner)?;
+                match angles {
+                    Some(angles) => x.rope(own.len(), angles),
+                    None => Ok(x),
+                }
+            };
+            let (q, k) = (part(0, "q")?, part(own_inner, "k")?);
+            let v = qkv.slice(0, tokens, 2 * own_inner, own_inner)?;
+            q.attention_at(
+                &k,
+                &v,
+                own.len(),
+                own.len(),
+                false,
+                self.weights.attention_precision,
+            )?
         };
-        let (q, k) = (part(0, "q")?, part(own_inner, "k")?);
-        let v = qkv.slice(0, tokens, 2 * own_inner, own_inner)?;
-        let attended = q.attention_at(
-            &k,
-            &v,
-            own.len(),
-            own.len(),
-            false,
-            self.weights.attention_precision,
-        )?;
         self.weights.device.synchronize()?;
         context.timing.attend += started.elapsed();
 
@@ -752,6 +914,112 @@ impl MetalDit {
         )
     }
 
+    /// Check every step the leader may ask for before committing to the exchange.
+    pub fn check_shared_session(
+        &self,
+        sparse: Option<&SparseAttention>,
+        steps: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        if steps == 0 {
+            return Err(Error::new(
+                "a shared session needs at least one step".into(),
+            ));
+        }
+        let method = match sparse {
+            Some(settings) => {
+                if !(0.0..=1.0).contains(&settings.start_fraction) {
+                    return Err(Error::new("invalid sparse start fraction".into()));
+                }
+                // Sol can only turn on as the denoising step increases.
+                match settings.method {
+                    SparseMethod::Sol { tau } if !tau.is_finite() => {
+                        return Err(Error::new("invalid Sol threshold".into()));
+                    }
+                    SparseMethod::Sol { .. }
+                        if tokens < settings.min_tokens
+                            || !settings.applies_to_step(steps - 1, steps) =>
+                    {
+                        None
+                    }
+                    other => Some(other),
+                }
+            }
+            None => None,
+        };
+        self.check_shared_attention(method, tokens)
+    }
+
+    fn check_shared_attention(&self, method: Option<SparseMethod>, tokens: usize) -> Result<()> {
+        // Exchange regions are sized by the protocol, not by the checkpoint.
+        if self.config.head_dim != mmh3_core::shard::HEAD_DIM {
+            return Err(Error::new(
+                "multiple Metal ranks require 128-wide attention heads".into(),
+            ));
+        }
+        match method {
+            None => {}
+            Some(SparseMethod::Sol { .. }) => {
+                SparsePass::check_sol_tokens(tokens)?;
+            }
+            _ => {
+                return Err(Error::new(
+                    "multiple Metal ranks support dense attention or Sol".into(),
+                ));
+            }
+        }
+        // A rank exchanges the quantized block input, which only an INT8 projection has.
+        if let Some(layer) = (0..self.config.layers).find(|layer| {
+            !self
+                .weights
+                .is_int8(&format!("blocks.{layer}.attn.qkv_proj"))
+        }) {
+            return Err(Error::new(format!(
+                "a sharded step needs INT8 attention projections, and block {layer} has none"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Plans the patched model with the session's working memory and reads it
+    /// before accepting the first step when all blocks fit.
+    pub fn prepare_worker(&self, tokens: usize, release: &mut dyn FnMut() -> bool) -> Result<()> {
+        self.prepare_rank(tokens, 0..self.config.heads, release)
+    }
+
+    /// Prepares a worker for its assigned attention heads. A later session may
+    /// assign a different range without changing the checkpoint or adapters.
+    pub fn prepare_rank(
+        &self,
+        tokens: usize,
+        heads: Range<usize>,
+        release: &mut dyn FnMut() -> bool,
+    ) -> Result<()> {
+        self.prepare_shared_rank(tokens, heads, 1, release)
+    }
+
+    /// Shares this process's working set among the ranks that will run the step together.
+    pub fn prepare_shared_rank(
+        &self,
+        tokens: usize,
+        heads: Range<usize>,
+        local_ranks: usize,
+        release: &mut dyn FnMut() -> bool,
+    ) -> Result<()> {
+        let rows = self.partial_rows(heads)?;
+        if let Some(stream) = &self.stream {
+            let mut stream = stream.borrow_mut();
+            self.select_heads(&mut stream, rows)?;
+            let rank = (local_ranks > 1).then(|| RankShare {
+                slots: local_ranks,
+                fixed: self.weights.fixed_bytes()
+                    + self.veda.as_ref().map_or(0, VedaWeights::allocated_bytes),
+            });
+            stream.prepare_worker(&self.weights, self.work_bytes(tokens), rank, release)?;
+        }
+        Ok(())
+    }
+
     pub fn prepare_text<'a>(&'a self, context: &'a Tensor) -> Result<PreparedText<'a>> {
         let c = &self.config;
         let w = &self.weights;
@@ -772,10 +1040,17 @@ impl MetalDit {
                 pass.enter(layer)?;
             }
             let normed = w.norm(&text, &format!("{p}.norm1"), c.norm_eps)?;
-            text = text.add(&self.attention(&|name| w.linear(&normed, name), &p, None, None)?)?;
+            text = text.add(&self.attention(
+                &|name| w.linear(&normed, name),
+                None,
+                &p,
+                None,
+                None,
+                0,
+            )?)?;
             text = text.add(&self.mlp(&w.norm(&text, &format!("{p}.norm2"), c.norm_eps)?, &p)?)?;
             if let Some(pass) = &mut pass {
-                pass.leave(layer);
+                pass.leave();
             }
         }
         drop(pass);
@@ -811,15 +1086,8 @@ impl MetalDit {
         sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
         context: &mut ShardContext,
     ) -> Result<VelocityRows> {
-        let prepared = self.prepare_text(&inputs.context)?;
-        let rows = context.shard.own_tokens();
-        let (out, _) =
-            self.forward_inner(inputs, &[], sparse, &prepared.text, Some(context), false)?;
-        Ok(VelocityRows {
-            rows,
-            video: out.video,
-            audio: out.audio,
-        })
+        self.prepare_text(&inputs.context)?
+            .forward_shard(inputs, sparse, context)
     }
 
     /// Puts the parts of a shared-out step back together, which only the rank that answers to the
@@ -848,9 +1116,32 @@ impl MetalDit {
         capture: &[usize],
         sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
         text: &Array,
-        mut shard: Option<&mut ShardContext>,
+        shard: Option<&mut ShardContext>,
         dwd: bool,
     ) -> Result<(DitOutput, Option<DwdFeatures>)> {
+        let mut steps = self.forward_steps(
+            std::slice::from_ref(inputs),
+            capture,
+            sparse,
+            text,
+            shard,
+            dwd,
+        )?;
+        Ok(steps.pop().expect("one input"))
+    }
+
+    fn forward_steps(
+        &self,
+        batch: &[DitInputs],
+        capture: &[usize],
+        sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
+        text: &Array,
+        shard: Option<&mut ShardContext>,
+        dwd: bool,
+    ) -> Result<Vec<(DitOutput, Option<DwdFeatures>)>> {
+        let inputs = &batch[0];
+        let count = batch.len();
+        debug_assert!(capture.is_empty() || count == 1);
         let c = &self.config;
         if inputs.context.shape.len() != 2
             || inputs.context.shape[1] != c.text_dim
@@ -886,32 +1177,77 @@ impl MetalDit {
         let method = sparse
             .filter(|settings| layout.len() >= settings.min_tokens)
             .map(|settings| settings.method);
-        if method.is_some() && shard.is_some() {
-            return Err(Error::new(
-                "a share of a step on Metal attends densely".into(),
-            ));
+        // MPS may change the reduction order with the number of rows. Keep each
+        // seed's original product shape unless every joint projection is packed.
+        let packed = || {
+            (0..c.layers).all(|layer| {
+                let packed = |part: &str| {
+                    w.can_stack_rows(&format!("blocks.{layer}.{part}"), layout.len() * count)
+                };
+                ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"]
+                    .into_iter()
+                    .all(packed)
+                    && (!matches!(method, Some(SparseMethod::Vsa { .. }))
+                        || !w.contains(&format!("blocks.{layer}.attn.to_gate_compress.weight"))
+                        || packed("attn.to_gate_compress"))
+            })
+        };
+        if count > 1
+            && (matches!(method, Some(SparseMethod::Veda { .. }))
+                || layout.len() > self.max_projection_rows() / count
+                || !packed())
+        {
+            return batch
+                .iter()
+                .map(|item| self.forward_inner(item, capture, sparse, text, None, dwd))
+                .collect();
         }
+        // A sole worker still owes the leader packed rows. It has no peers, so
+        // sending activations through the exchange would only change rounding.
+        let return_rows = shard.is_some();
+        let mut shard = match shard {
+            Some(ctx) if ctx.shard.ranks() == 1 => {
+                if !ctx.shard.covers(layout.len(), c.heads) {
+                    return Err(Error::new(
+                        "a single rank must cover every token and head".into(),
+                    ));
+                }
+                None
+            }
+            other => other,
+        };
+        let heads = if let Some(context) = &shard {
+            if !context.shard.covers(layout.len(), c.heads) {
+                return Err(Error::new("a shard that does not cover the step".into()));
+            }
+            self.check_shared_attention(method, layout.len())?;
+            context.shard.own_heads().len()
+        } else {
+            c.heads
+        };
         // VSA runs the blocks on the sequence with the video in cube order.
         let plan =
             matches!(method, Some(SparseMethod::Vsa { .. })).then(|| VsaPlan::for_layout(&layout));
-        if dwd && (plan.is_some() || shard.is_some()) {
+        if dwd && (plan.is_some() || return_rows) {
             return Err(Error::new(
                 "DWD requires local video rows in canvas order".into(),
             ));
         }
         let sparse = match (method, &plan) {
-            (Some(SparseMethod::Sol { tau }), _) => Some(SparsePass::sol(
+            (Some(SparseMethod::Sol { tau }), _) => Some(SparsePass::sol_windows(
                 d,
                 layout.len(),
-                c.heads,
+                heads,
                 tau,
                 SparseSinks::for_layout(&layout),
+                count,
             )?),
-            (Some(SparseMethod::Vsa { sparsity }), Some(plan)) => Some(SparsePass::vsa(
+            (Some(SparseMethod::Vsa { sparsity }), Some(plan)) => Some(SparsePass::vsa_windows(
                 d,
                 plan,
                 c.heads,
                 plan.kept_video_tiles(sparsity),
+                count,
             )?),
             _ => None,
         };
@@ -934,41 +1270,25 @@ impl MetalDit {
             }
             _ => None,
         };
-        let block_sparse = |layer: usize| {
+        let block_attention = |layer: usize| {
+            if count > 1 && sparse.is_none() {
+                return Some(BlockAttention::Windows(count));
+            }
             sparse
                 .as_ref()
-                .map(BlockSparse::Pass)
-                .or(veda.as_ref().map(|veda| BlockSparse::Veda(veda, layer)))
+                .map(BlockAttention::Pass)
+                .or(veda.as_ref().map(|veda| BlockAttention::Veda(veda, layer)))
         };
         let video_rows = layout.segment(SegmentKind::Video);
         // The rows this rank carries. Without a shard that is every row, and nothing below knows
         // the difference.
-        let carried = match &shard {
+        let mut carried = match &shard {
             Some(context) => {
                 let shard = &context.shard;
-                let tokens = layout.len();
-                if shard.tokens.iter().map(|rows| rows.len()).sum::<usize>() != tokens
-                    || shard.heads.iter().map(|heads| heads.len()).sum::<usize>() != c.heads
-                {
-                    return Err(Error::new("a shard that does not cover the step".into()));
-                }
                 if !capture.is_empty() {
                     return Err(Error::new("a sharded step cannot capture blocks".into()));
                 }
-                // A rank exchanges the quantized block input, which only an INT8 projection has.
-                if let Some(layer) = (0..c.layers).find(|layer| {
-                    !self
-                        .weights
-                        .is_int8(&format!("blocks.{layer}.attn.qkv_proj"))
-                }) {
-                    return Err(Error::new(format!(
-                        "a sharded step needs INT8 attention projections, and block {layer} has none"
-                    )));
-                }
                 let rows = shard.own_tokens();
-                // The text rows are refined once, at the front of the sequence, so they fall to
-                // the first rank that carries anything. That is rank 0 while every rank takes a
-                // share, and is not once a rank keeps its number and stops taking one.
                 let first = shard.tokens.iter().position(|taken| !taken.is_empty());
                 if !rows.is_empty()
                     && Some(shard.rank) != first
@@ -988,56 +1308,64 @@ impl MetalDit {
             inputs.shift_video,
             inputs.shift_audio,
         );
-        let rows = RowMap::new(d, &layout.modulation_rows(&timesteps)[carried.clone()])?;
+        let modulation_rows = layout.modulation_rows(&timesteps);
+        let indices = &modulation_rows[carried.clone()];
+        let mut rows = if count == 1 {
+            RowMap::new(d, indices)?
+        } else {
+            RowMap::new(d, &indices.repeat(count))?
+        };
         let mut parts = Vec::new();
-
-        for segment in &layout.segments {
-            // The audio rows of a DiT without audio layers.
-            if segment.is_empty() {
-                continue;
-            }
-            let (latent, video) = match segment.kind {
-                SegmentKind::Text => {
-                    parts.push(text.clone());
+        for inputs in batch {
+            for segment in &layout.segments {
+                // The audio rows of a DiT without audio layers.
+                if segment.is_empty() {
                     continue;
                 }
+                let (latent, video) = match segment.kind {
+                    SegmentKind::Text => {
+                        parts.push(text.clone());
+                        continue;
+                    }
 
-                SegmentKind::Video => (&inputs.video, true),
-                SegmentKind::Audio => (&inputs.audio, false),
-                SegmentKind::KeyframeVideo(i) => {
-                    (inputs.keyframes[i].video.as_ref().unwrap(), true)
-                }
+                    SegmentKind::Video => (&inputs.video, true),
+                    SegmentKind::Audio => (&inputs.audio, false),
+                    SegmentKind::KeyframeVideo(i) => {
+                        (inputs.keyframes[i].video.as_ref().unwrap(), true)
+                    }
 
-                SegmentKind::KeyframeAudio(i) => {
-                    (inputs.keyframes[i].audio.as_ref().unwrap(), false)
-                }
+                    SegmentKind::KeyframeAudio(i) => {
+                        (inputs.keyframes[i].audio.as_ref().unwrap(), false)
+                    }
 
-                SegmentKind::ReferenceVideo(i) => (inputs.references[i].video().unwrap(), true),
-                SegmentKind::ReferenceAudio(i) => (inputs.references[i].audio().unwrap(), false),
-            };
+                    SegmentKind::ReferenceVideo(i) => (inputs.references[i].video().unwrap(), true),
+                    SegmentKind::ReferenceAudio(i) => {
+                        (inputs.references[i].audio().unwrap(), false)
+                    }
+                };
 
-            let (values, features, name) = if video {
-                (
-                    patchify_video(latent),
-                    c.video_patch_features(),
-                    "video_patch_proj",
-                )
-            } else {
-                (pack_audio(latent), c.audio_channels, "audio_patch_proj")
-            };
-            let values = match &plan {
-                Some(plan) if segment.kind == SegmentKind::Video => {
-                    plan.reorder_video(&values, features)
-                }
-                _ => values,
-            };
+                let (values, features, name) = if video {
+                    (
+                        patchify_video(latent),
+                        c.video_patch_features(),
+                        "video_patch_proj",
+                    )
+                } else {
+                    (pack_audio(latent), c.audio_channels, "audio_patch_proj")
+                };
+                let values = match &plan {
+                    Some(plan) if segment.kind == SegmentKind::Video => {
+                        plan.reorder_video(&values, features)
+                    }
+                    _ => values,
+                };
 
-            parts.push(w.linear(&upload(&values, features)?, name)?);
+                parts.push(w.linear(&upload(&values, features)?, name)?);
+            }
         }
-
         let mut hidden = Array::concat(&parts, false)?;
         drop(parts);
-        if carried.len() != hidden.shape()[0] {
+        if shard.is_some() && carried.len() != hidden.shape()[0] {
             hidden = hidden.slice(carried.start, carried.len(), 0, width)?;
         }
         let time = upload(&timesteps.time_embedding(&self.time_table), c.adaln_rank)?;
@@ -1047,6 +1375,9 @@ impl MetalDit {
             let video = video_rows.start * width..video_rows.end * width;
             let reordered = plan.reorder_video(&angles[video.clone()], width);
             angles[video].copy_from_slice(&reordered);
+        }
+        if count > 1 {
+            angles = angles.repeat(count);
         }
         let angles = upload(&angles, c.rope_dims() / 2)?;
         let modulation = |name: &str, chunks: usize| -> Result<Array> {
@@ -1058,7 +1389,11 @@ impl MetalDit {
 
         let mut stream = self.stream.as_ref().map(RefCell::borrow_mut);
         if let Some(stream) = &mut stream {
-            stream.settle(w, self.work_bytes(layout.len()))?;
+            let heads = shard
+                .as_ref()
+                .map_or(0..c.heads, |ctx| ctx.shard.own_heads());
+            self.select_heads(stream, self.partial_rows(heads)?)?;
+            stream.settle(w, self.work_bytes(layout.len() * count))?;
         }
         let refiner = c.refiner_layers;
         let mut pass: Option<Pass> = stream
@@ -1101,12 +1436,26 @@ impl MetalDit {
                 if let Some(updated) = updated {
                     hidden = updated;
                 }
+                // After the last attention no target can read a conditioning
+                // row again. A block capture still needs the full sequence.
+                let skip = if layer + 1 == c.layers && count == 1 && !capture.contains(&layer) {
+                    self.output_prefix(&layout, layer)
+                } else {
+                    0
+                };
                 let attended = self.attention(
                     &|name| w.linear_prepacked(&packed, normed.as_ref(), name),
+                    Some((&packed, normed.as_ref())),
                     &p,
                     Some(&angles),
-                    block_sparse(layer),
+                    block_attention(layer),
+                    skip,
                 )?;
+                if skip > 0 {
+                    carried.start = skip;
+                    hidden = hidden.slice(skip, carried.len(), 0, width)?;
+                    rows = RowMap::new(d, &indices[skip..])?;
+                }
                 let (updated, normed, packed) = hidden.add_norm_pack(
                     Some((&attended, &m, 2)),
                     &w.vector(&format!("{p}.norm2.weight"))?,
@@ -1116,9 +1465,7 @@ impl MetalDit {
                     keep(&["mlp.fc1"]),
                 )?;
                 hidden = updated.expect("a pass given a delta updates the residual");
-                let expanded =
-                    w.linear_prepacked(&packed, normed.as_ref(), &format!("{p}.mlp.fc1"))?;
-                pending = Some((w.linear_gated(&expanded, &format!("{p}.mlp.fc2"))?, m));
+                pending = Some((w.mlp_prepacked(&packed, normed.as_ref(), &p)?, m));
             } else {
                 let norm = w.norm_modulate(
                     &hidden,
@@ -1129,12 +1476,16 @@ impl MetalDit {
                     1,
                 )?;
                 let attended = match &mut shard {
-                    Some(context) => self.sharded_attention(&norm, &p, Some(&angles), context)?,
+                    Some(context) => {
+                        self.attend_rank(&norm, &p, Some(&angles), context, sparse.as_ref())?
+                    }
                     None => self.attention(
                         &|name| w.linear(&norm, name),
+                        None,
                         &p,
                         Some(&angles),
-                        block_sparse(layer),
+                        block_attention(layer),
+                        0,
                     )?,
                 };
                 hidden = hidden.add_gated(&attended, &m, &rows, 2)?;
@@ -1149,7 +1500,7 @@ impl MetalDit {
                 hidden = hidden.add_gated(&self.mlp(&norm, &p)?, &m, &rows, 5)?;
             }
             if let Some(pass) = &mut pass {
-                pass.leave(refiner + layer);
+                pass.leave();
             }
 
             if capture.contains(&layer) {
@@ -1170,101 +1521,117 @@ impl MetalDit {
             hidden = hidden.add_gated(&delta, &gates, &rows, 5)?;
         }
 
-        let features = if dwd {
+        let mut outputs = Vec::with_capacity(count);
+        let m = modulation("final_layer.adaln_proj.linear", 2)?;
+        let normalisation = if dwd {
             let time = time
                 .slice(timesteps.video, 1, 0, c.adaln_rank)?
                 .unary(1, 1.0)?;
-            let table = w.linear(&time, "dwd_norm_out.linear")?;
-            let target = hidden.slice(video_rows.start, video_rows.len(), 0, width)?;
-            let scale = Array::from_f32(d, 1, width, &vec![1.0; width])?;
-            let rows = RowMap::new(d, &vec![0; video_rows.len()])?;
-            let values = target
-                .norm(&scale, 1e-5, true)?
-                .modulate(&table, &rows, 1, 0)?;
-            let shape = &inputs.video.shape;
-            Some(DwdFeatures {
-                values,
-                grid: [shape[1], shape[2] / 2, shape[3] / 2],
-            })
+            Some((
+                w.linear(&time, "dwd_norm_out.linear")?,
+                Array::from_f32(d, 1, width, &vec![1.0; width])?,
+                RowMap::new(d, &vec![0; video_rows.len()])?,
+            ))
         } else {
             None
         };
+        for index in 0..count {
+            let offset = index * layout.len();
+            let features = if let Some((table, scale, rows)) = &normalisation {
+                let target = hidden.slice(
+                    offset + video_rows.start - carried.start,
+                    video_rows.len(),
+                    0,
+                    width,
+                )?;
+                let values = target
+                    .norm(scale, 1e-5, true)?
+                    .modulate(table, rows, 1, 0)?;
+                let shape = &inputs.video.shape;
+                Some(DwdFeatures {
+                    values,
+                    grid: [shape[1], shape[2] / 2, shape[3] / 2],
+                })
+            } else {
+                None
+            };
 
-        let m = modulation("final_layer.adaln_proj.linear", 2)?;
-        let project = |kind, name: &str| -> Result<Vec<f32>> {
-            let s = layout.segment(kind);
-            let (first, last) = (s.start.max(carried.start), s.end.min(carried.end));
-            if first >= last {
-                return Ok(Vec::new());
-            }
+            let project = |kind, name: &str| -> Result<Vec<f32>> {
+                let s = layout.segment(kind);
+                let (first, last) = (s.start.max(carried.start), s.end.min(carried.end));
+                if first >= last {
+                    return Ok(Vec::new());
+                }
 
-            let x = w.norm(
-                &hidden.slice(first - carried.start, last - first, 0, width)?,
-                "final_layer.norm",
-                c.norm_eps,
-            )?;
-            let m = m.slice(timesteps.index_of(kind), 1, 0, 2 * width)?;
-            let rows = RowMap::new(d, &vec![0; x.shape()[0]])?;
-            w.linear(&x.modulate(&m, &rows, 0, 1)?, name)?.to_f32()
-        };
+                let x = w.norm(
+                    &hidden.slice(offset + first - carried.start, last - first, 0, width)?,
+                    "final_layer.norm",
+                    c.norm_eps,
+                )?;
+                let m = m.slice(timesteps.index_of(kind), 1, 0, 2 * width)?;
+                let rows = RowMap::new(d, &vec![0; x.shape()[0]])?;
+                w.linear(&x.modulate(&m, &rows, 0, 1)?, name)?.to_f32()
+            };
 
-        let mut video = Vec::new();
-        if features.is_none() {
-            for (layer, weight) in self.video_outputs(inputs.sigma) {
-                let projected = project(SegmentKind::Video, &layer)?;
-                match video.is_empty() {
-                    true if weight == 1.0 => video = projected,
-                    true => video = projected.iter().map(|value| weight * value).collect(),
-                    false => {
-                        for (sum, value) in video.iter_mut().zip(projected) {
-                            *sum += weight * value;
+            let mut video = Vec::new();
+            if features.is_none() {
+                for (layer, weight) in self.video_outputs(inputs.sigma) {
+                    let projected = project(SegmentKind::Video, &layer)?;
+                    match video.is_empty() {
+                        true if weight == 1.0 => video = projected,
+                        true => video = projected.iter().map(|value| weight * value).collect(),
+                        false => {
+                            for (sum, value) in video.iter_mut().zip(projected) {
+                                *sum += weight * value;
+                            }
                         }
                     }
                 }
+                if !return_rows {
+                    if let Some(plan) = &plan {
+                        video = plan.restore_video(&video, c.video_patch_features());
+                    }
+                    video = unpatchify_video(&video, &inputs.video.shape)
+                        .into_iter()
+                        .map(|v| -v)
+                        .collect();
+                }
             }
-            if let Some(plan) = &plan {
-                video = plan.restore_video(&video, c.video_patch_features());
-            }
-            if shard.is_none() {
-                video = unpatchify_video(&video, &inputs.video.shape)
+            let audio = project(SegmentKind::Audio, "final_layer.audio_out")?;
+            // The rows of one rank cannot be unpatchified on their own, so a share answers with the
+            // parts as the projections left them and a leader puts them together.
+            //
+            // NOTE: a share is NOT negated. A whole step answers with the velocity, which is the
+            // negated projection, but `assemble_velocity` negates what the parts carry once it has
+            // gathered them. Negating here as well would send this rank's rows the wrong way, and a
+            // rank driven away from the data looks like a rank that never moved.
+            let audio = if return_rows {
+                audio
+            } else {
+                unpack_audio(&audio, &inputs.audio.shape)
                     .into_iter()
                     .map(|v| -v)
-                    .collect();
-            }
-        }
-        let audio = project(SegmentKind::Audio, "final_layer.audio_out")?;
-        // The rows of one rank cannot be unpatchified on their own, so a share answers with the
-        // parts as the projections left them and a leader puts them together.
-        //
-        // NOTE: a share is NOT negated. A whole step answers with the velocity, which is the
-        // negated projection, but `assemble_velocity` negates what the parts carry once it has
-        // gathered them. Negating here as well would send this rank's rows the wrong way, and a
-        // rank driven away from the data looks like a rank that never moved.
-        let audio = if shard.is_some() {
-            audio
-        } else {
-            unpack_audio(&audio, &inputs.audio.shape)
-                .into_iter()
-                .map(|v| -v)
-                .collect()
-        };
-        Ok((
-            DitOutput {
-                text_states: Vec::new(),
-                blocks,
-                video,
-                audio,
-                routed_fraction: match &veda {
-                    Some(veda) => veda.kept_fraction()?,
-                    None => sparse
-                        .as_ref()
-                        .map(SparsePass::routed_fraction)
-                        .transpose()?
-                        .flatten(),
+                    .collect()
+            };
+            outputs.push((
+                DitOutput {
+                    text_states: Vec::new(),
+                    blocks: std::mem::take(&mut blocks),
+                    video,
+                    audio,
+                    routed_fraction: match &veda {
+                        Some(veda) => veda.kept_fraction()?,
+                        None => sparse
+                            .as_ref()
+                            .map(|pass| pass.window_routed_fraction(index))
+                            .transpose()?
+                            .flatten(),
+                    },
                 },
-            },
-            features,
-        ))
+                features,
+            ));
+        }
+        Ok(outputs)
     }
 }
 
@@ -1280,6 +1647,13 @@ mod tests {
     /// The tiny fixture cannot stand in: ConvRot wants a multiple of 256 features and its weights
     /// are FP32 rather than INT8, so it fails the sharded path on both counts.
     fn checkpoint(with_lora: bool) -> Option<MetalDit> {
+        read_checkpoint(with_lora, MetalDit::load)
+    }
+
+    fn read_checkpoint(
+        with_lora: bool,
+        load: fn(&SafeTensors, &str) -> Result<MetalDit>,
+    ) -> Option<MetalDit> {
         let models = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models"));
         let path = models.join("diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors");
         if !path.exists() {
@@ -1288,7 +1662,7 @@ mod tests {
         }
 
         let started = std::time::Instant::now();
-        let mut dit = match MetalDit::load(&SafeTensors::open(&path).unwrap(), "") {
+        let mut dit = match load(&SafeTensors::open(&path).unwrap(), "") {
             Ok(dit) => dit,
             Err(error) if error.is_out_of_memory() => {
                 eprintln!("{error}, skipping");
@@ -1393,69 +1767,166 @@ mod tests {
         }
     }
 
-    /// How far apart two ordinary steps land when their inputs differ by a part in a million.
-    /// This is here to stop anyone, including me, reading a whole step's output as a check on a
-    /// path: at this sensitivity such a comparison measures the model and not the code. It asserts
-    /// that the sensitivity is large, so if the model ever stops behaving this way, the reasoning
-    /// the test beside it rests on stops being true and this says so.
+    #[test]
+    #[ignore = "loads a 20 GB checkpoint on Metal"]
+    fn output_rows_match_a_complete_last_block() {
+        let Some(mut dit) = checkpoint(true) else {
+            return;
+        };
+        let c = dit.config();
+        let mut inputs = sample_inputs(c);
+        inputs.context.data = inputs.context.data.repeat(33);
+        inputs.context.shape[0] *= 33;
+        let layout = PackedLayout::for_inputs(&inputs);
+        let last = c.layers - 1;
+        let elements = layout.len() * c.hidden;
+        for precision in [crate::LinearPrecision::Int8, crate::LinearPrecision::Fp16] {
+            dit.set_linear_precision(precision).unwrap();
+            assert!(dit.output_prefix(&layout, last) > 0);
+            let full = dit.forward(&inputs, &[last], None).unwrap();
+            assert_eq!(full.blocks[0].1.len(), elements);
+            let result = dit.forward(&inputs, &[], None).unwrap();
+            assert_eq!(result.video, full.video);
+            assert_eq!(result.audio, full.audio);
+        }
+    }
+
+    /// A step can amplify one rounding change enough to conceal a much smaller error in a block.
     #[test]
     #[ignore = "loads a 20 GB checkpoint; run with --ignored when the models are present"]
-    fn sensitivity_makes_a_whole_step_useless_as_a_comparison() {
+    fn a_rounding_boundary_can_move_a_whole_step() {
         let Some(mut dit) = checkpoint(true) else {
             return;
         };
         dit.set_linear_precision(crate::LinearPrecision::Int8)
             .unwrap();
-        let c = dit.config.clone();
-        let inputs = sample_inputs(&c);
-        let first = dit.forward(&inputs, &[], None).unwrap();
-        let largest = first.video.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-
-        let moved = |nudge: f32| -> f32 {
-            let mut inputs = sample_inputs(&c);
-            inputs.video.data[0] += nudge * inputs.video.data[0].abs().max(1e-3);
-            let second = dit.forward(&inputs, &[], None).unwrap();
-            second
-                .video
-                .iter()
-                .zip(first.video.iter())
-                .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()))
+        let mut inputs = sample_inputs(&dit.config);
+        let mut lo = inputs.video.data[0];
+        let mut hi = lo + 1e-4 * lo.abs();
+        let mut at = |value: f32| {
+            inputs.video.data[0] = value;
+            let video = dit.forward(&inputs, &[], None).unwrap().video;
+            assert!(video.iter().all(|x| x.is_finite()));
+            video
+        };
+        let distance = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b)
+                .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
         };
 
-        let (small, large) = (moved(1e-6), moved(1e-4));
-        eprintln!(
-            "of a largest of {largest:.6}: a part in a million moves {small:.6} ({:.2}%), a \
-             hundred times that moves {large:.6} ({:.2}%)",
-            100.0 * small / largest,
-            100.0 * large / largest
-        );
+        // The exact location of an INT8 rounding edge depends on the checkpoint and device.
+        // Narrow the original interval by following the larger change at each split.
+        let (mut left, mut right) = (at(lo), at(hi));
+        for _ in 0..7 {
+            let mid = lo.midpoint(hi);
+            let centre = at(mid);
+            if distance(&left, &centre) >= distance(&centre, &right) {
+                (hi, right) = (mid, centre);
+            } else {
+                (lo, left) = (mid, centre);
+            }
+        }
+        let delta = hi - lo;
+        assert!(delta > 0.0 && delta <= lo.abs() * 1e-6);
+        let far = lo + 100.0 * delta;
+        let wide = at(far);
+        for (value, expected) in [(lo, &left), (hi, &right), (far, &wide)] {
+            assert!(at(value) == *expected, "step at {value} was not repeatable");
+        }
+        let largest = left.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let small = distance(&left, &right);
+        let large = distance(&left, &wide);
+        eprintln!("input {lo} to {hi}, peak {largest}, changes {small} and {large}");
         assert!(
             small > largest * 0.1,
-            "a part in a million no longer moves the output, so a whole step may be a fair \
-             comparison after all: {small} of {largest}"
+            "a change of at most one part per million moved the output by only {small} of {largest}"
         );
-        // NOTE: the discriminating check. A model that were merely ill-conditioned would answer a
-        // nudge a hundred times larger with a response a hundred times larger. This one saturates,
-        // because what moves is discrete: one INT8 value crosses a rounding edge and fifty blocks
-        // later most of the velocity has changed, and crossing it by more changes no more. Without
-        // this the test would read as "the model is delicate", which is the wrong lesson and would
-        // send the next person looking for conditioning rather than for a boundary.
+        // Smooth amplification would also scale the response to the larger nudge.
         assert!(
             large < small * 10.0,
-            "the response scales with the nudge, so this is conditioning and not a boundary: \
-             {small} against {large}"
+            "the response scales with the nudge: {small} against {large}"
         );
     }
 
-    /// Two ranks against one, which is the first time the branches a single rank never enters do
-    /// anything: the writes to a peer, the `Received(peer)` regions, and the offsets each rank
-    /// addresses the others' rows by.
-    ///
-    /// NOTE: one thread runs one rank at a time, so a rank reaching a barrier cannot wait for one
-    /// that has not been called yet. The sweep is run twice and the second is read: everything
-    /// here depends only on the rows the ranks publish, which are fixed, so the second sweep sees
-    /// what two machines would have seen at the first. What this cannot show is a transport that
-    /// would deadlock, since nothing here ever waits.
+    #[test]
+    fn sol_routes_uneven_head_shares_over_the_whole_sequence() {
+        let file = SafeTensors::open(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/dit_tiny.safetensors"
+        )))
+        .unwrap();
+        let mut dit = MetalDit::load(&file, "weight.").unwrap();
+        let device = dit.device().clone();
+        let (tokens, heads, dim) = (193, 5, 128);
+        let rows = |cols| {
+            let values = (0..tokens * cols)
+                .map(|i| ((i * 71 + i / 19) % 1009) as f32 / 1009.0 - 0.5)
+                .collect::<Vec<_>>();
+            Array::from_f32(&device, tokens, cols, &values).unwrap()
+        };
+        let qkv = rows(3 * heads * dim);
+        let angles = rows(48);
+        let sinks = SparseSinks {
+            key_blocks: (0, 1),
+            query_blocks: (1, 2),
+        };
+        dit.config.head_dim = 64;
+        let error = dit.check_shared_session(None, 2, tokens).unwrap_err();
+        assert!(error.to_string().contains("128-wide"), "{error}");
+        dit.config.head_dim = dim;
+        // Synthetic QKV below bypasses the tiny checkpoint's floating-point projection.
+        let sol = SparseAttention {
+            min_tokens: 0,
+            ..Default::default()
+        };
+        let error = dit.check_shared_session(Some(&sol), 2, tokens).unwrap_err();
+        assert!(
+            error.to_string().contains("INT8 attention projections"),
+            "{error}"
+        );
+        let error = dit
+            .check_shared_session(Some(&sol), 2, 4096 * 64 + 1)
+            .unwrap_err();
+        assert!(error.to_string().contains("too many tokens"), "{error}");
+        let error = dit
+            .check_shared_session(Some(&SparseAttention::vsa(0.5)), 2, tokens)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("multiple Metal ranks"),
+            "{error}"
+        );
+        for precision in [
+            AttentionPrecision::Fp32,
+            AttentionPrecision::Fp16,
+            AttentionPrecision::Int8,
+        ] {
+            if precision != AttentionPrecision::Fp32 && !device.supports_tensor_ops() {
+                continue;
+            }
+            dit.set_attention_precision(precision).unwrap();
+            let attend = |own: Range<usize>| {
+                let part = crate::shard::pack(&qkv, 3, heads, own.clone(), dim).unwrap();
+                let inputs = dit
+                    .prepare_attention(|_| Ok(part), None, "blocks.0", Some(&angles), own.len())
+                    .unwrap();
+                let pass = SparsePass::sol(&device, tokens, own.len(), 1.3, sinks).unwrap();
+                let out = pass.attend(&inputs, None).unwrap();
+                let fraction = pass.routed_fraction().unwrap().unwrap();
+                assert!(fraction > 0.0 && fraction < 1.0);
+                out
+            };
+            let all = attend(0..heads);
+            for own in [0..2, 2..heads] {
+                let want = crate::shard::pack(&all, 1, heads, own.clone(), dim).unwrap();
+                assert_eq!(attend(own).to_f32().unwrap(), want.to_f32().unwrap());
+            }
+        }
+    }
+
+    /// Exercise peer writes and offsets on one thread. Sweep until both ranks see
+    /// the other's published data. This cannot detect transport deadlocks.
     #[test]
     #[ignore = "loads a 20 GB checkpoint; run with --ignored when the models are present"]
     fn two_ranks_attend_a_block_as_one_rank_does() {
@@ -1465,8 +1936,25 @@ mod tests {
         dit.set_linear_precision(crate::LinearPrecision::Int8)
             .unwrap();
 
+        let mut sol = SparseAttention::default();
+        let limit = 4096 * 64;
+        dit.check_shared_session(Some(&sol), 2, limit).unwrap();
+        assert!(dit.check_shared_session(Some(&sol), 2, limit + 1).is_err());
+        dit.check_shared_session(Some(&sol), 1, limit + 1).unwrap();
+        sol.min_tokens = limit + 2;
+        dit.check_shared_session(Some(&sol), 2, limit + 1).unwrap();
+
+        check_rank_block(&dit, 64, false);
+        check_rank_block(&dit, 193, true);
+    }
+
+    fn check_rank_block(dit: &MetalDit, tokens: usize, sol: bool) {
         let (c, device) = (dit.config.clone(), dit.weights.device.clone());
-        let tokens = 64;
+        let pass = |heads| {
+            sol.then(|| {
+                SparsePass::sol(&device, tokens, heads, 1.3, SparseSinks::default()).unwrap()
+            })
+        };
         let x = Array::from_f32(
             &device,
             tokens,
@@ -1484,13 +1972,17 @@ mod tests {
             timing: Default::default(),
         };
         let whole = dit
-            .sharded_attention(&x, "blocks.0", None, &mut alone)
+            .attend_rank(&x, "blocks.0", None, &mut alone, pass(c.heads).as_ref())
             .unwrap()
             .to_f32()
             .unwrap();
 
         let shards: Vec<Shard> = (0..2)
             .map(|r| Shard::even(r, 2, tokens, c.heads, 1))
+            .collect();
+        let passes: Vec<_> = shards
+            .iter()
+            .map(|shard| pass(shard.own_heads().len()))
             .collect();
         let mut exchanges = crate::shard::PairExchange::pair(&device, 2);
         let mut parts = vec![Vec::new(), Vec::new()];
@@ -1510,7 +2002,7 @@ mod tests {
                     timing: Default::default(),
                 };
                 parts[rank] = dit
-                    .sharded_attention(&mine, "blocks.0", None, &mut context)
+                    .attend_rank(&mine, "blocks.0", None, &mut context, passes[rank].as_ref())
                     .unwrap()
                     .to_f32()
                     .unwrap();
@@ -1695,25 +2187,20 @@ mod tests {
         );
     }
 
-    /// A whole step through the sharded path, one rank sharing with nobody, against the same step
-    /// through the ordinary one. This is every block rather than one, so it is where a mistake in
-    /// the rows a rank carries or in the tables sliced to them would show, which attending a
-    /// single block cannot see.
-    ///
-    /// NOTE: no adapter here, and that is not laziness. Without one the two paths are the same
-    /// arithmetic on the same bytes and this is an equality, which is the strongest thing it could
-    /// be. With one they differ by the INT8 the exchange carries a block's input in, and
-    /// `sensitivity_makes_a_whole_step_useless_as_a_comparison` beside this shows that a
-    /// difference that small does not stay small. A threshold here would measure the model and not
-    /// the code. What the adapted path is worth is asserted where it can be, one layer at a time.
+    /// An adapted checkpoint exposes any extra quantisation between a local
+    /// step and a step sent to a single worker.
     #[test]
     #[ignore = "loads a 20 GB checkpoint; run with --ignored when the models are present"]
     fn one_rank_runs_a_whole_step_as_a_whole_one_does() {
-        let Some(mut dit) = checkpoint(false) else {
+        for with_lora in [false, true] {
+            check_single_rank(with_lora);
+        }
+    }
+
+    fn check_single_rank(with_lora: bool) {
+        let Some(mut dit) = checkpoint(with_lora) else {
             return;
         };
-        // The exchange carries a block's input as INT8. A step that is not shared runs its
-        // activations at whatever road it is on, so only the INT8 road is the same arithmetic.
         dit.set_linear_precision(crate::LinearPrecision::Int8)
             .unwrap();
 
@@ -1807,6 +2294,76 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "loads a 20 GB checkpoint and the turbo adapter"]
+    fn streaming_uneven_heads_matches_gathering_from_the_complete_weight() {
+        let Some(mut full) = checkpoint(true) else {
+            return;
+        };
+        let mut split = read_checkpoint(true, MetalDit::load_fitting).unwrap();
+        split.stream.as_mut().unwrap().get_mut().keep_none();
+        let tokens = 19;
+        let cols = full.config.hidden;
+        let device = full.device().clone();
+        let input = crate::shard::Memory::zeroed(&device, tokens * cols).unwrap();
+        let x = Array::from_f32(
+            &device,
+            tokens,
+            cols,
+            &(0..tokens * cols)
+                .map(|i| ((i * 29) % 197) as f32 / 197.0 - 0.5)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let scales = input.write_quantized(0, &x).unwrap();
+        for precision in [
+            crate::LinearPrecision::Int8,
+            crate::LinearPrecision::Fp16,
+            crate::LinearPrecision::Fp32,
+        ] {
+            if !device.supports_tensor_ops() && precision != crate::LinearPrecision::Fp32 {
+                continue;
+            }
+            full.set_linear_precision(precision).unwrap();
+            split.set_linear_precision(precision).unwrap();
+            let layer = split.config.refiner_layers;
+            for heads in [
+                3..20,
+                3..20,
+                20..split.config.heads,
+                0..split.config.heads,
+                0..3,
+            ] {
+                split
+                    .prepare_rank(tokens, heads.clone(), &mut || false)
+                    .unwrap();
+                let mut stream = split.stream.as_ref().unwrap().borrow_mut();
+                let mut pass = stream.pass(&split.weights, [layer]).unwrap();
+                pass.enter(layer).unwrap();
+                let project = |model: &MetalDit| {
+                    model
+                        .project_exchanged_inputs(
+                            "blocks.0",
+                            &input,
+                            &scales,
+                            tokens,
+                            heads.clone(),
+                        )
+                        .unwrap()
+                        .to_f32()
+                        .unwrap()
+                };
+                let expected = project(&full);
+                let found = project(&split);
+                assert!(
+                    found == expected,
+                    "{precision:?} projection differs for heads {heads:?}"
+                );
+                pass.leave();
+            }
+        }
+    }
+
     /// One rank sharing a step with nobody has to come out as a block that never went near a
     /// shard. It is not an equality: the exchange carries a block's attention output in bf16 and
     /// an ordinary block keeps it in FP32, so the two differ by that rounding and nothing else.
@@ -1828,7 +2385,14 @@ mod tests {
         let x = Array::from_f32(&device, tokens, c.hidden, &values).unwrap();
 
         let whole = dit
-            .attention(&|name| dit.weights.linear(&x, name), "blocks.0", None, None)
+            .attention(
+                &|name| dit.weights.linear(&x, name),
+                None,
+                "blocks.0",
+                None,
+                None,
+                0,
+            )
             .unwrap()
             .to_f32()
             .unwrap();

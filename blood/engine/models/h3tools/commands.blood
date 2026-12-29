@@ -1,0 +1,128 @@
+namespace h3tools
+
+struct Request {
+    mode: str, values: Map<str,str> = Map.new<str,str>(), dir: str = "", weights: str = ""
+    iterations: u64 = 1, megabytes: u64 = 2048
+    options: h3cli.Options
+}
+
+fn Request.number(r: Request, key: str, fallback: u64) -> u64 fails { h3graph.Problem } {
+    let .Some(value) = r.values.lookup(key) else { return fallback }
+    std.num.parse_u64(value) ?? fail problem("invalid --$key")
+}
+
+fn request(command: str, args: [str]) -> Request fails { h3graph.Problem, h3cli.Error } {
+    if args.is_empty() { fail problem(USAGE) }
+    let mode = args[0]
+    let bench = command == "bench"
+    if bench {
+        match mode {
+            "encoder" | "attention" | "vsa" | "memory" | "gemm" | "mma" => ()
+            _ => fail problem(USAGE)
+        }
+    } else {
+        match mode {
+            "video-vae" | "audio-vae" | "keyframes" | "clips" | "sounds" | "text-encoder" | "dit" | "sample" => ()
+            "shard" => fail problem("check shard requires the CUDA shard exchange kernel")
+            _ => fail problem(USAGE)
+        }
+    }
+    let values = Map.new<str,str>()
+    let common: Vec<str> = ["--prompt","golden","--out","golden.mp4"]
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if !flag.starts_with("--") { fail problem("expected option, got $flag") }
+        let key = flag[2..]
+        let dit = mode == "dit" || mode == "sample"
+        let valid = match key {
+            "models" | "weights" => !bench || mode == "encoder"
+            "golden" => !bench
+            "width" | "height" | "frames" => mode == "encoder" || mode == "vsa"
+            "tokens" => mode == "attention" || mode == "gemm"
+            "heads" => mode == "attention" || mode == "vsa"
+            "megabytes" => mode == "memory"
+            "kinds" => mode == "gemm"
+            "attention-precision" => dit || mode == "vsa"
+            "iterations" => bench
+            "tile-size" => mode == "encoder" || mode == "video-vae"
+            "tile-overlap" | "reference-tile-size" | "reference-tile-overlap" => mode == "video-vae"
+            "reference" => mode == "video-vae" || mode == "keyframes"
+            "file" => mode == "clips"
+            "vram-budget" => mode == "text-encoder" || mode == "dit"
+            "patch" | "lora" | "lora-strength" | "lora-mode" | "attention" |
+            "linear-precision" | "sparse-tau" | "vsa-sparsity" => dit
+            "sparse-start" => mode == "sample"
+            "shard" | "consistent" | "no-tma" => fail problem("the Blood graph does not expose $flag")
+            _ => false
+        }
+        if !valid || values.contains(key) { fail problem("unknown or duplicate $flag for $mode") }
+        if i+1 >= args.len() || args[i+1].starts_with("--") || args[i+1].is_empty() { fail problem("missing value for $flag") }
+        values.insert(key.clone(),args[i+1].clone())
+        if key == "models" || key == "vram-budget" || (dit && key != "golden" && key != "weights") {
+            common.push(flag.clone())
+            common.push(args[i+1].clone())
+        }
+        i += 2
+    }
+    let dir = if bench { "" } else { values.get("golden") ?? fail problem("missing --golden") }
+    let r = Request { mode: mode.clone(), dir, values: move values, options: h3cli.parse("generate",common)? }
+    if mode == "encoder" && r.number("tile-size",256)? != 256 { fail problem("h3reference requires --tile-size 256") }
+    if bench {
+        let runs: u64 = match mode {
+            "mma" => 4096
+            "memory" => 20
+            "encoder" => 1
+            "attention" => 3
+            _ => 10
+        }
+        r.iterations = r.number("iterations",runs)?
+        if r.iterations == 0 { fail problem("iterations must be positive") }
+        if mode == "memory" {
+            r.megabytes = r.number("megabytes",r.megabytes)?
+            if r.megabytes == 0 || r.megabytes > std.u64.MAX/2/1048576 {
+                fail problem("invalid copy size for two buffers")
+            }
+        }
+    }
+    r
+}
+
+fn Request.resolve(mut r: Request, name: str) needs { std.sys.Fs, std.sys.Env } fails { h3graph.Problem } {
+    r.weights = if r.values.lookup("weights") is .Some(path) { path.clone() } else {
+        let dir = h3cli.models_directory(r.options) ?? fail problem("give --weights, --models or MMH3_MODELS")
+        let file = match name {
+            "video-vae" => h3cli.VIDEO_VAE_FILE
+            "audio-vae" => h3cli.AUDIO_VAE_FILE
+            "text-encoder" => h3cli.TEXT_ENCODER_FILE
+            "reference-dit" => h3cli.REFERENCE_DIT_FILE
+            _ => h3cli.DIT_FILE
+        }
+        std.path.join(dir,file)
+    }
+    if !(std.sys.Fs.exists(r.weights) ?? false) { fail problem("cannot find $name checkpoint ${r.weights}") }
+}
+
+fn run_tool(root: str, command: str, args: [str])
+    needs { h3codec.Media, h3numeric.HostMath, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+    fails { h3media.Error, h3cli.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let r = request(command,args)?
+    match r.mode {
+        "sample" | "dit" => diffusion(root,mut r)?
+        "text-encoder" => text_encoder(root,mut r)?
+        "mma" | "memory" => {
+            if native_bench(r,h3gpu.Gpu.backend())? { cuda_bench(r)? }
+            else { graph_bench(root,r)? }
+        }
+        "attention" | "gemm" | "vsa" => graph_bench(root,r)?
+        _ => {
+            let audio = r.mode == "sounds" || r.mode == "audio-vae"
+            r.resolve(if audio { "audio-vae" } else { "video-vae" })?
+            match r.mode {
+                "audio-vae" | "video-vae" => decode(root,r)?
+                "encoder" => encoder_bench(root,r)?
+                _ => references(root,r)?
+            }
+        }
+    }
+}

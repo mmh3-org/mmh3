@@ -1,0 +1,196 @@
+namespace h3
+
+pub struct ResultRows {
+    outputs: Vec<h3graph.Buffer>
+    weights: Vec<f32>
+    vsa: Option<h3layout.VsaPlan>
+}
+
+fn closest(grid: [f32], value: f32) -> u64 {
+    let index: u64 = 0
+    for i in 1..grid.len() {
+        if (grid[i] - value).abs() < (grid[index] - value).abs() { index = i }
+    }
+    index
+}
+
+pub fn heads(sigmas: [f32], sigma: f32, next: f32) -> Vec<(u64, f32)> fails { h3graph.Problem } {
+    if sigmas.len() < 2 { return [(0, 1.0)] }
+    let grid = Vec.with_capacity<f32>(sigmas.len() + 1)
+    for s in sigmas {
+        if !(s > 0.0 && s <= 1.0) || (!grid.is_empty() && grid[grid.len()-1] <= s) {
+            fail h3graph.Problem { message: "invalid output head grid" }
+        }
+        grid.push(s)
+    }
+    grid.push(0.0)
+    let start = std.num.min(closest(grid, sigma), sigmas.len() - 1)
+    let end = std.num.max(closest(grid, next), start + 1)
+    let result = Vec.with_capacity<(u64,f32)>(end - start)
+    let total = grid[start].to_f64() - grid[end].to_f64()
+    for i in start..end {
+        result.push((i, ((grid[i].to_f64() - grid[i+1].to_f64()) / total).to_f32()))
+    }
+    result
+}
+
+fn split_head(mut g: h3graph.Graph, x: h3graph.Buffer, head: u64, cols: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let name = "final_layer.video_out"
+    let base = g.array("${name}.weight")?
+    let w = g.slice(base, 0, cols, 0, x.cols)?
+    if head != 0 {
+        let offset = g.slice(base, head * cols, cols, 0, x.cols)?
+        w = g.add(w, offset)?
+    }
+    let y = g.matmul(x, w)?
+    if g.has("${name}.bias") {
+        let bank = g.vector("${name}.bias")?
+        let b = g.slice(bank, 0, 1, 0, cols)?
+        if head != 0 {
+            let offset = g.slice(bank, 0, 1, head * cols, cols)?
+            b = g.add(b, offset)?
+        }
+        y = g.add(y, b)?
+    }
+    y
+}
+
+fn output_state(mut g: h3graph.Graph, state: h3graph.Buffer, table: h3graph.Buffer, segment: h3layout.Segment, idx: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let x = g.slice(state, segment.start, segment.len(), 0, state.cols)?
+    let norm = normal(mut g, x, "final_layer.norm")?
+    let m = g.slice(table, idx, 1, 0, state.cols * 2)?
+    let rows = g.words(Vec.filled<u32>(segment.len(), 0))?
+    adjust(mut g, norm, m, rows, 0, 1, .None)?
+}
+
+fn dwd_output(mut g: h3graph.Graph, state: h3graph.Buffer, time: h3graph.Buffer, segment: h3layout.Segment, video: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let t = g.slice(time, video, 1, 0, time.cols)?
+    let activated = g.unary(t, 1, 1.0)?
+    let m = h3linear.linear(mut g, activated, "dwd_norm_out.linear")?
+    let x = g.slice(state, segment.start, segment.len(), 0, state.cols)?
+    let ones = g.floats(1, state.cols, Vec.filled<f32>(state.cols, 1.0))?
+    let norm = g.norm(x, ones, 0.00001, true)?
+    let rows = g.words(Vec.filled<u32>(segment.len(), 0))?
+    adjust(mut g, norm, m, rows, 1, 0, .None)?
+}
+
+fn at_window(segment: h3layout.Segment, offset: u64) -> h3layout.Segment {
+    h3layout.Segment { start: segment.start + offset, end: segment.end + offset, ..segment }
+}
+
+fn carried(s: h3layout.Segment, rank: Option<h3wire.ShardSpan>, skipped: u64) -> h3layout.Segment {
+    let (lo,hi) = if rank is .Some(span) {
+        (span.tokens[0].to_u64(),span.tokens[1].to_u64())
+    } else { (skipped,std.u64.MAX) }
+    let first = std.num.min(std.num.max(s.start,lo),hi)
+    let last = std.num.min(std.num.max(s.end,lo),hi)
+    h3layout.Segment { start: first-lo,end: last-lo,kind: s.kind }
+}
+
+pub fn step(mut g: h3graph.Graph, model: h3lead.Model, layout: h3layout.PackedLayout, cfg: h3lead.Step, text: h3graph.Buffer) -> ResultRows fails { h3graph.Problem } {
+    if !(cfg.sigma >= 0.0 && cfg.sigma <= 1.0) || !(cfg.next >= 0.0 && cfg.next < cfg.sigma) ||
+        !(cfg.video_shift > 0.0 && cfg.audio_shift > 0.0) || text.rows != layout.segment(.Text).len() || text.cols != model.width ||
+        (model.audio_cols == 0) != (layout.audio_frames == 0) {
+        fail h3graph.Problem { message: "incompatible transformer step" }
+    }
+    let parts = Vec.new<h3graph.Buffer>()
+    if cfg.windows == 0 || cfg.windows > 4294967295 / layout.len() ||
+        (cfg.windows > 1 && (layout.has_conditions() || cfg.sparse is .Some(.Veda { .. }))) {
+        fail h3graph.Problem { message: "expected independent attention windows" }
+    }
+    for window in 0..cfg.windows {
+        for i in 0..layout.segments.len() {
+            let s = layout.segments[i]
+            if s.is_empty() { continue }
+            if s.kind == .Text { parts.push(text); continue }
+            let video = s.kind.modality() == .Video
+            let key = match s.kind { .Video => "video", .Audio => "audio", _ => "condition.$i" }
+            let values = g.input("$key.$window", s.len(), if video { model.video_cols } else { model.audio_cols })?
+            parts.push(h3linear.linear(mut g, values, if video { "video_patch_proj" } else { "audio_patch_proj" })?)
+        }
+    }
+    let hidden = g.concat(parts, false)?
+    let steps = h3layout.StepTimesteps.for_layout(layout, cfg.sigma, cfg.video_shift, cfg.audio_shift)
+    let indices = layout.modulation_rows(steps)
+    if cfg.windows > 1 {
+        let one = indices.clone()
+        for _ in 1..cfg.windows { indices.append_copy(one) }
+    }
+    if indices.len() != hidden.rows || hidden.rows != layout.len() * cfg.windows { fail h3graph.Problem { message: "layout does not cover transformer rows" } }
+    for idx in indices { if idx.to_u64() >= steps.values.len() * 3 { fail h3graph.Problem { message: "unknown modality index" } } }
+    if cfg.rank is .Some(span) {
+        let lo = span.tokens[0].to_u64()
+        let hi = span.tokens[1].to_u64()
+        if lo >= hi || hi > hidden.rows || cfg.windows != 1 || cfg.dwd ||
+            (cfg.sparse.is_some() && !(cfg.sparse is .Some(.Sol { .. }))) ||
+            span.heads[0] >= span.heads[1] || span.heads[1].to_u64() > model.heads || model.head_dim != h3shard.HEAD_DIM {
+            fail h3graph.Problem { message: "invalid distributed step" }
+        }
+        hidden = g.slice(hidden,lo,hi-lo,0,hidden.cols)?
+        let local = Vec.with_capacity<u32>(hi-lo)
+        for idx in indices[lo..hi] { local.push(idx) }
+        indices = move local
+    }
+    let time = g.floats(steps.values.len(), model.rank, steps.time_embedding(model.table, model.grid, model.rank))?
+    let mode = Attention { precision: cfg.precision, windows: cfg.windows, rank: cfg.rank,
+        quantised_rank_adapter: cfg.quantised_rank_adapter, fused_qkv: cfg.fused_qkv }
+    let plan: Option<h3layout.VsaPlan> = .None
+    if cfg.sparse is .Some(method) {
+        match method {
+            .Sol { tau } => {
+                let sinks = h3layout.SparseSinks.for_layout(layout)
+                // Routing sees the full sequence after the exchange, but only the heads this rank projects.
+                let heads = if cfg.rank is .Some(span) { (span.heads[1]-span.heads[0]).to_u64() } else { model.heads }
+                mode.sparse = .Some(h3attn.sol_windows(mut g, layout.len(), heads, tau, sinks.key_blocks, sinks.query_blocks, cfg.windows)?)
+            }
+            .Vsa { sparsity } => {
+                if cfg.dwd { fail h3graph.Problem { message: "DWD requires canvas order" } }
+                let p = h3layout.VsaPlan.for_layout(layout)
+                mode.vsa = true
+                mode.sparse = .Some(h3attn.vsa_windows(mut g, model.heads, p.tile_starts, p.tile_lengths, p.prefix_tiles, p.kept_video_tiles(sparsity), cfg.windows)?)
+                plan = .Some(move p)
+            }
+            .Veda { sparsity, reference_sparsity } => {
+                mode.veda = .Some(veda_pass(mut g, layout, model, sparsity, reference_sparsity)?)
+            }
+        }
+    }
+    let rotation = if plan is .Some(p) { p.rope_angles(layout, model.freq) } else { layout.rope_angles(model.freq) }
+    if cfg.windows > 1 {
+        let one = rotation.clone()
+        for _ in 1..cfg.windows { rotation.append_copy(one) }
+    }
+    let angles = g.floats(layout.len()*cfg.windows, model.freq.len() * 3, move rotation)?
+    let first = std.num.min(layout.segment(.Audio).start,layout.segment(.Video).start)
+    let before = hidden.rows
+    hidden = layers(mut g, model, hidden, time, move indices, angles, mode, first)?
+    let skipped = before - hidden.rows
+    let table = h3linear.linear(mut g, time, "final_layer.adaln_proj.linear")?
+    let m = table.reshape(table.len() / (2 * model.width), 2 * model.width)?
+    let outputs = Vec.new<h3graph.Buffer>()
+    let weights = Vec.new<f32>()
+    for window in 0..cfg.windows {
+        let offset = window * layout.len()
+        let video = carried(at_window(layout.segment(.Video), offset),cfg.rank,skipped)
+        if cfg.dwd {
+            outputs.push(dwd_output(mut g, hidden, time, video, steps.video)?)
+        } else if !video.is_empty() {
+            let x = output_state(mut g, hidden, m, video, steps.video)?
+            if model.sigmas.len() < 2 {
+                outputs.push(h3linear.linear(mut g, x, "final_layer.video_out")?)
+                if window == 0 { weights.push(1.0) }
+            } else {
+                for item in heads(model.sigmas, cfg.sigma, cfg.next)? {
+                    outputs.push(split_head(mut g, x, item.0, model.video_cols)?)
+                    if window == 0 { weights.push(item.1) }
+                }
+            }
+        }
+        let audio = carried(at_window(layout.segment(.Audio),offset),cfg.rank,skipped)
+        if !audio.is_empty() {
+            let a = output_state(mut g, hidden, m, audio, steps.audio)?
+            outputs.push(h3linear.linear(mut g, a, "final_layer.audio_out")?)
+        }
+    }
+    ResultRows { outputs: move outputs, weights: move weights, vsa: move plan }
+}

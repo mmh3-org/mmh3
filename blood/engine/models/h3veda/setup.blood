@@ -1,0 +1,80 @@
+namespace h3veda
+
+@derive(Copy)
+priv struct Projection { weight: h3graph.Buffer, scale: h3graph.Buffer }
+@derive(Copy)
+priv struct Group { shape: u64, heads: h3graph.Buffer }
+priv struct Layer { q: Projection, k: Projection, groups: Vec<Group> }
+
+pub struct Pass {
+    priv rows: u64, priv heads: u64, priv layers: Vec<Layer>, priv tables: Vec<Shape>
+    priv pool_q: h3graph.Buffer, priv pool_k: h3graph.Buffer
+    priv projected_q: h3graph.Buffer, priv projected_k: h3graph.Buffer
+    priv routes: h3graph.Buffer, priv counts: h3graph.Buffer
+    kept: h3graph.Buffer, pairs: u64, plan_index: u64, transposed: bool
+}
+
+priv fn projection(mut g: h3graph.Graph, name: str, heads: u64) -> Projection fails { h3graph.Problem } {
+    let t = g.spec(name)?
+    let key = "${name}.__scale"
+    let s = g.spec(key)?
+    if (t.dtype != "F8_E4M3" && t.dtype != "F8_E4M3FN") || t.shape.len() != 3 || t.shape[0] != heads || t.shape[1] != 384 || t.shape[2] != 128 ||
+        t.bytes != heads * 49152 || s.dtype != "F32" || s.shape.len() != 1 || s.shape[0] != heads || s.bytes != heads * 4 {
+        fail h3graph.Problem { message: "invalid Veda projection $name" }
+    }
+    let weight = g.bind(heads, 49152, t.bytes, .Checkpoint { key: name.clone(), file: t.file, offset: t.offset })?
+    let scale = g.weight(key)?
+    Projection { weight, scale }
+}
+
+pub fn setup(mut g: h3graph.Graph, prefix: str, layers: u64, heads: u64, plans: [Plan], rows: u64, target: Span, references: [Span], sparsity: f64, reference_sparsity: f64) -> Pass fails { h3graph.Problem } {
+    if rows == 0 || rows > 4194176 || heads == 0 || heads > 4294967295 / rows / 128 || layers == 0 || layers > 4294967295 / heads ||
+        !(sparsity >= 0.0 && sparsity <= 1.0 && reference_sparsity >= 0.0 && reference_sparsity <= 1.0) {
+        fail h3graph.Problem { message: "invalid Veda dimensions or sparsity" }
+    }
+    let choice = choose(plans, target.grid, layers * heads)?
+    let plan = plans[choice.0]
+    let indices = Map.new<u64, u64>()
+    let tables = Vec.new<Shape>()
+    let blocks = Vec.with_capacity<Layer>(layers)
+    let pairs: u64 = 0
+    let pooled: u64 = 0
+    let routes: u64 = 0
+    let counts: u64 = 0
+    for layer in 0..layers {
+        let groups = Vec.new<Group>()
+        for id in 0..plan.shapes.len() {
+            let members = Vec.new<u32>()
+            for head in 0..heads {
+                if plan.head_shape[layer * heads + head] == id { members.push(head.to_u32()) }
+            }
+            if members.len() > 0 {
+                if !indices.contains(id) {
+                    let s = shape(mut g, rows, target, references, transpose(plan.shapes[id], choice.1), sparsity, reference_sparsity)?
+                    indices.insert(id, tables.len())
+                    tables.push(move s)
+                }
+                let .Some(index) = indices.lookup(id) else { fail h3graph.Problem { message: "missing Veda shape" } }
+                let s = tables[index]
+                let small = s.small_starts.len()
+                pairs += members.len() * s.video * s.video
+                pooled = std.num.max(pooled, members.len() * s.video)
+                counts = std.num.max(counts, members.len() * small)
+                routes = std.num.max(routes, members.len() * small * small)
+                let ids = g.words(move members)?
+                groups.push(Group { shape: index, heads: ids })
+            }
+        }
+        let q = projection(mut g, "${prefix}layers.${layer}.proj_q", heads)?
+        let k = projection(mut g, "${prefix}layers.${layer}.proj_k", heads)?
+        blocks.push(Layer { q, k, groups: move groups })
+    }
+    let pool_q = g.empty(pooled, 384)?
+    let pool_k = g.empty(pooled, 384)?
+    let projected_q = g.empty(pooled, 128)?
+    let projected_k = g.empty(pooled, 128)?
+    let route_buffer = g.raw(routes * 2)?
+    let count_buffer = g.empty(counts, 1)?
+    let kept = g.words([0])?
+    Pass { rows, heads, layers: move blocks, tables: move tables, pool_q, pool_k, projected_q, projected_k, routes: route_buffer, counts: count_buffer, kept, pairs, plan_index: choice.0, transposed: choice.1 }
+}

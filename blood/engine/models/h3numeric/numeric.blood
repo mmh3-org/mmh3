@@ -1,0 +1,57 @@
+namespace h3numeric
+
+// Rounding differences in the platform FP32 exponential can change a half-precision
+// posterior sample or survive seven stages of SnakeBeta upsampling.
+pub shareable extern service HostMath {
+    fn exponential(x: f32) -> f32 = "expf"
+}
+
+pub fn f16_value(v: u32) -> f32 {
+    let sign = (v & 32768) << 16
+    let exp = (v >> 10) & 31
+    let fraction = v & 1023
+    if exp == 0 {
+        let magnitude: f32 = fraction.to_f32() / 16777216.0
+        return std.f32.from_bits(sign | magnitude.to_bits())
+    }
+    let e = if exp == 31 { 255 } else { exp + 112 }
+    std.f32.from_bits(sign | (e << 23) | (fraction << 13))
+}
+
+fn rounded(x: u32, shift: u32) -> u32 {
+    let mid = 1u32 << (shift - 1)
+    let rest = x & (2 * mid - 1)
+    let kept = x >> shift
+    if rest > mid || (rest == mid && kept & 1 != 0) { kept + 1 } else { kept }
+}
+
+pub fn f16_bits(x: f32) -> u32 {
+    let bits = x.to_bits()
+    let sign = (bits >> 16) & 0x8000
+    let e = (bits >> 23) & 255
+    let m = bits & 0x7fffff
+    if e == 255 && m != 0 { return sign | 0x7e00 }
+    if e >= 143 { return sign | 0x7c00 }
+    if e < 102 { return sign }
+    if e <= 112 { return sign | rounded(m | 0x800000, 126 - e) }
+    sign | (((e - 112) << 10) + rounded(m, 13))
+}
+
+pub fn as_half(x: f32) -> f32 { f16_value(f16_bits(x)) }
+
+test "every finite half and both infinities survive a round trip" {
+    for i in 0..65536 {
+        let bits = i.to_u32()
+        if (bits & 0x7fff) <= 0x7c00 { assert f16_bits(f16_value(bits)) == bits }
+        else { assert (f16_bits(f16_value(bits)) & 0x7fff) == 0x7e00 }
+    }
+}
+
+test "half ties select the even neighbour including the subnormal boundary" {
+    assert f16_bits(1.00048828125) == 0x3c00
+    assert f16_bits(1.00146484375) == 0x3c02
+    assert f16_bits(-65520.0) == 0xfc00
+    assert f16_bits(1.0 / 33554432.0) == 0
+    assert f16_bits(3.0 / 33554432.0) == 2
+    assert f16_bits(2047.0 / 33554432.0) == 1024
+}

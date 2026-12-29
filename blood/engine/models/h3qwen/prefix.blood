@@ -1,0 +1,53 @@
+namespace h3qwen
+
+pub fn prefix_bytes(g: h3graph.Graph, rows: u64, tokens: u64) -> Option<u64> fails { h3graph.Problem } {
+    let limit: u64 = 268435456
+    if rows == 0 || rows > tokens || rows > limit / 4 { return .None }
+    let embedding = g.shape("embed_tokens.weight")?
+    if embedding.len() != 2 || embedding[1] == 0 || embedding[1] > limit / (4 * rows) { return .None }
+    let hidden = embedding[1]
+    let count = layer_count(g)?
+    let stride: u64 = 0
+    for i in 0..count {
+        // A floating-point projection can change its reduction order when
+        // the suffix alone selects a different matrix multiplication tile.
+        for part in ["self_attn.q_proj","self_attn.k_proj","self_attn.v_proj","self_attn.o_proj","mlp.gate_proj","mlp.up_proj","mlp.down_proj"] {
+            if !h3linear.can_stack_rows(g,"layers.${i}.${part}",tokens)? { return .None }
+        }
+        let name = "layers.${i}.self_attn"
+        let q = g.shape("${name}.q_proj.weight")?
+        let k = g.shape("${name}.k_proj.weight")?
+        let v = g.shape("${name}.v_proj.weight")?
+        if q.len() != 2 || k.len() != 2 || v.len() != 2 || q[1] != hidden || k[1] != hidden ||
+            v[1] != hidden || k[0] != v[0] { return .None }
+        let .Some(bytes) = h3attn.prefix_layer_bytes(rows, q[0], k[0]) else { return .None }
+        if i > 0 && bytes != stride { return .None }
+        stride = bytes
+    }
+    if stride > (limit - rows * hidden * 4) / count { return .None }
+    .Some(stride * count)
+}
+
+pub fn save_prefix(mut g: h3graph.Graph, ids: [u32], positions: [Position], pictures: [Picture], rows: u64) -> (h3graph.Buffer, h3graph.Buffer) fails { h3graph.Problem } {
+    let .Some(bytes) = prefix_bytes(g, rows, ids.len())? else { fail h3graph.Problem { message: "unsupported picture prefix" } }
+    if rows > ids.len() || pictures.len() == 0 { fail h3graph.Problem { message: "invalid picture prefix" } }
+    for pic in pictures {
+        if pic.start >= rows || pic.merged.rows >= rows - pic.start {
+            fail h3graph.Problem { message: "picture exceeds prefix" }
+        }
+    }
+    let store = g.empty(1, bytes / 4)?
+    let pass = h3attn.Prefix { store, rows, resume: false }
+    let result = encode_pass(mut g, ids, positions, pictures, [], true, .Some(pass))?
+    g.touch(store)?
+    (result.context, store)
+}
+
+pub fn resume_prefix(mut g: h3graph.Graph, ids: [u32], positions: [Position], rows: u64) -> (h3graph.Buffer, h3graph.Buffer) fails { h3graph.Problem } {
+    if rows > std.u64.MAX-ids.len() { fail h3graph.Problem { message: "invalid prefix length" } }
+    let .Some(bytes) = prefix_bytes(g, rows, rows+ids.len())? else { fail h3graph.Problem { message: "unsupported picture prefix" } }
+    let store = g.bind(1, bytes / 4, bytes, .Input("picture_prefix"))?
+    let pass = h3attn.Prefix { store, rows, resume: true }
+    let result = encode_pass(mut g, ids, positions, [], [], true, .Some(pass))?
+    (result.context, store)
+}

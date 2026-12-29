@@ -1,0 +1,49 @@
+namespace h3cli
+
+@derive(Eq, Hash)
+struct Destination {
+    dev: u64,
+    low: u64,
+    high: u64,
+    name: str,
+}
+
+priv fn identity(meta: std.sys.Stat, name: str, path: str) -> Destination fails { Error } {
+    let id = meta.file_id() ?? fail bad("cannot identify $path")
+    Destination { dev: id.dev, low: id.low, high: id.high, name: name.clone() }
+}
+
+priv fn destination(path: str) -> Destination needs { std.sys.Fs } fails { Error } {
+    let entry: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound { fail bad("cannot access $path") }
+            .None
+        },
+    }
+    if entry is .Some(meta) {
+        let target = if meta.kind == .Symlink {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail bad("cannot follow $path")
+        } else { meta }
+        return identity(target, "", path)?
+    }
+    let name = std.path.file_name(path) ?? fail bad("missing output name")
+    let parent = std.path.parent(path) ?? fail bad("missing output directory")
+    let dir = if parent.is_empty() { "." } else { parent.clone() }
+    let meta = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir)) ?? fail bad("cannot access $dir")
+    if meta.kind != .Dir { fail bad("expected a directory at $dir") }
+    identity(meta, name, path)?
+}
+
+pub fn check_destinations(o: Options) needs { std.sys.Fs } fails { Error } {
+    if o.seeds.is_empty() { return }
+    let seen = Set.new<Destination>()
+    if o.raw.contains("save-context") {
+        let _ = seen.insert(destination(o.save_context)?)
+    }
+    for seed in o.seeds {
+        let path = seed_path(o.out, seed)
+        if !seen.insert(destination(path)?) { fail bad("$path shares a file with another output") }
+    }
+}

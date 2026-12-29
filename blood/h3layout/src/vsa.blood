@@ -1,0 +1,126 @@
+namespace h3layout
+
+pub const VSA_TILE: u64 = 64
+pub const VSA_CUBE: u64 = 4
+pub const FASTH3_SPARSITY: f64 = 0.9
+
+pub struct VsaPlan {
+    tile_starts: Vec<u32>
+    tile_lengths: Vec<u32>
+    prefix_tiles: u64
+    video_start: u64
+    video_order: Vec<u32>
+}
+
+pub fn VsaPlan.tiles(plan: VsaPlan) -> u64 { plan.tile_starts.len() }
+pub fn VsaPlan.video_tiles(plan: VsaPlan) -> u64 { plan.tiles() - plan.prefix_tiles }
+
+pub fn VsaPlan.kept_video_tiles(plan: VsaPlan, sparsity: f64) -> u64 {
+    let tiles = plan.video_tiles()
+    let keep = ((1.0 - sparsity) * tiles.to_f64()).ceil()
+    if !(keep > 1.0) { 1 } else { keep.min(tiles.to_f64()).to_u64() }
+}
+
+priv fn VsaPlan.tile(mut plan: VsaPlan, start: u64, length: u64) {
+    plan.tile_starts.push(start.to_u32())
+    plan.tile_lengths.push(length.to_u32())
+}
+
+pub fn VsaPlan.for_layout(layout: PackedLayout) -> VsaPlan {
+    let video = layout.segment(.Video)
+    assert layout.len() <= std.u32.MAX.to_u64()
+    let plan = VsaPlan {
+        tile_starts: [], tile_lengths: [], prefix_tiles: 0,
+        video_start: video.start, video_order: Vec.with_capacity<u32>(video.len())
+    }
+    for segment in layout.segments {
+        if segment.kind == .Video { continue }
+        let start = segment.start
+        while start < segment.end {
+            plan.tile(start, std.num.min(segment.end - start, VSA_TILE))
+            start = start + VSA_TILE
+        }
+    }
+    plan.prefix_tiles = plan.tiles()
+    let frames = layout.latent_frames
+    let rows = layout.latent_height / 2
+    let columns = layout.latent_width / 2
+    assert frames * rows * columns == video.len()
+    let f: u64 = 0
+    while f < frames {
+        let y: u64 = 0
+        while y < rows {
+            let x: u64 = 0
+            while x < columns {
+                let before = plan.video_order.len()
+                for frame in f..std.num.min(f + VSA_CUBE, frames) {
+                    for row in y..std.num.min(y + VSA_CUBE, rows) {
+                        for column in x..std.num.min(x + VSA_CUBE, columns) {
+                            plan.video_order.push(((frame * rows + row) * columns + column).to_u32())
+                        }
+                    }
+                }
+                let length = plan.video_order.len() - before
+                plan.tile(video.start + before, length)
+                x = x + VSA_CUBE
+            }
+            y = y + VSA_CUBE
+        }
+        f = f + VSA_CUBE
+    }
+    plan
+}
+
+pub fn VsaPlan.sequence_order(plan: VsaPlan, tokens: u64) -> Vec<u32> {
+    let end = plan.video_start + plan.video_order.len()
+    assert tokens >= end && tokens <= std.u32.MAX.to_u64()
+    let order = Vec.with_capacity<u32>(tokens)
+    for i in 0..plan.video_start { order.push(i.to_u32()) }
+    for i in plan.video_order { order.push(plan.video_start.to_u32() + i) }
+    for i in end..tokens { order.push(i.to_u32()) }
+    order
+}
+
+pub fn VsaPlan.reorder_video(plan: VsaPlan, rows: [f32], width: u64) -> Vec<f32> {
+    assert rows.len() == plan.video_order.len() * width
+    let result = Vec.with_capacity<f32>(rows.len())
+    for index in plan.video_order {
+        for j in 0..width { result.push(rows[index.to_u64() * width + j]) }
+    }
+    result
+}
+
+pub fn VsaPlan.restore_video(plan: VsaPlan, rows: [f32], width: u64) -> Vec<f32> {
+    assert rows.len() == plan.video_order.len() * width
+    let result = Vec.with_capacity<f32>(rows.len())
+    for _ in 0..rows.len() { result.push(0.0) }
+    for i in 0..plan.video_order.len() {
+        let index = plan.video_order[i].to_u64()
+        for j in 0..width { result[index * width + j] = rows[i * width + j] }
+    }
+    result
+}
+
+// High bits sort by descending IEEE total order, low bits break ties by ascending tile index.
+priv fn score_key(score: f32, index: u64) -> u64 {
+    let bits = score.to_bits()
+    let descending = if bits >= 0x80000000 { bits } else { 0x7fffffff - bits }
+    (descending.to_u64() << 32) | index
+}
+
+pub fn select_tiles(scores: [f32], query_tile: u64, prefix_tiles: u64, kept: u64) -> Vec<u32> {
+    let tiles = scores.len()
+    assert prefix_tiles <= tiles && tiles <= std.u32.MAX.to_u64()
+    let dense = query_tile < prefix_tiles || kept >= tiles - prefix_tiles
+    let count = if dense { tiles } else { prefix_tiles + kept }
+    let selected = Vec.with_capacity<u32>(count)
+    let prefix = if dense { tiles } else { prefix_tiles }
+    for i in 0..prefix { selected.push(i.to_u32()) }
+    if dense { return selected }
+    let keys = Vec.with_capacity<u64>(tiles - prefix_tiles)
+    for i in prefix_tiles..tiles { keys.push(score_key(scores[i], i)) }
+    keys.sort()
+    for i in 0..kept { selected.push((keys[i] & 0xffffffff).to_u32()) }
+    selected.sort()
+    selected
+}

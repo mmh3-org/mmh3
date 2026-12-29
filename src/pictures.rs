@@ -22,3 +22,12 @@ pub fn load_picture(path: &Path) -> Result<Picture, Box<dyn Error>> {
         pixels: rgb.into_raw(),
     })
 }
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+pub(crate) fn digest(picture: &Picture) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    (picture.width, picture.height, &picture.pixels).hash(&mut hasher);
+    hasher.finish()
+}

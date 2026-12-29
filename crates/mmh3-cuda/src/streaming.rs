@@ -157,6 +157,11 @@ struct Request {
     gated: bool,
 }
 
+struct RegionPlan {
+    bytes: usize,
+    reader: Option<UnitReader>,
+}
+
 /// The thread that reads units and copies them to the device.
 struct Loader {
     handles: Arc<Handles>,
@@ -166,15 +171,15 @@ struct Loader {
 }
 
 impl Loader {
-    /// Starts a thread that reads through `region_bytes` bytes of pinned memory for each region.
-    fn start(files: &Files, region_bytes: usize) -> Result<Self, Error> {
+    fn start(plan: &mut RegionPlan) -> Result<Self, Error> {
+        let region_bytes = plan.bytes;
         let mut device = 0;
         // SAFETY: a valid out pointer.
         check(unsafe { mmh3_cuda_get_device(&mut device) })?;
         let handles = Arc::new(Handles::new()?);
         let mut pinned = PinnedBuffer::new(2 * region_bytes)?;
-        let mut reader = UnitReader::new(files)
-            .map_err(|error| Error::Model(format!("reading weights: {error}")))?;
+        // Keep the same open files while the caller frees memory for CUDA allocations.
+        let mut reader = plan.reader.take().expect("new regions have a reader");
         let (requests, received) = channel::<Request>();
         let (answer, answers) = channel();
         let thread_handles = Arc::clone(&handles);
@@ -387,8 +392,9 @@ impl Stream {
         }
         if copy.kept.iter().any(|kept| matches!(kept, Kept::Read(_))) {
             // The regions go where the last units copied were, when there is no other room.
+            let mut plan = copy.plan_regions()?;
             loop {
-                let error = match copy.size_regions() {
+                let error = match copy.install_regions(&mut plan) {
                     Ok(()) => break,
                     Err(Error::Cuda(error)) if error.is_out_of_memory() => error,
                     Err(error) => return Err(error),
@@ -495,6 +501,7 @@ impl Stream {
     /// Reads on the way the next unit, in the order they are given up, of those a whole load left,
     /// and as many more as it takes to find room for the regions they are read into.
     fn read_one_more(&mut self, tensors: &mut DeviceTensors) -> Result<(), Error> {
+        let mut plan = self.plan_regions()?;
         loop {
             let Some(index) = self
                 .give_up
@@ -503,14 +510,16 @@ impl Stream {
                 .find(|&index| matches!(self.kept[index], Kept::Tensors))
             else {
                 // Every unit is read on the way and there is still no room for the regions.
-                return self.size_regions().map(|()| self.assign(tensors));
+                return self
+                    .install_regions(&mut plan)
+                    .map(|()| self.assign(tensors));
             };
             for tensor in self.units[index].tensors() {
                 tensors.remove(&tensor.name);
             }
             self.kept[index] = Kept::Read(Region::Both);
             self.settled = false;
-            match self.size_regions() {
+            match self.install_regions(&mut plan) {
                 Ok(()) => {
                     self.assign(tensors);
                     return Ok(());
@@ -524,6 +533,7 @@ impl Stream {
     /// Lets go of every unit kept back, sizes the regions for the units as they are now and points
     /// the tensors of every unit at them. The next call keeps back what fits again.
     fn let_go(&mut self, tensors: &mut DeviceTensors) -> Result<(), Error> {
+        let mut plan = self.plan_regions()?;
         // The views go before what they point into, so that a model that fails to size the
         // regions below is missing the tensors rather than reading memory it no longer holds.
         for (unit, kept) in self.units.iter().zip(&mut self.kept) {
@@ -532,15 +542,15 @@ impl Stream {
             }
             *kept = Kept::Read(Region::Both);
         }
-        self.size_regions()?;
+        self.install_regions(&mut plan)?;
         self.assign(tensors);
         self.settled = false;
         Ok(())
     }
 
-    /// Makes the regions the units read on the way go through, unless those there are the size
-    /// the units need now.
-    fn size_regions(&mut self) -> Result<(), Error> {
+    /// Open any new reader before evicting tensors. A replacement checkpoint can
+    /// invalidate the plan while the cached weights still serve smaller requests.
+    fn plan_regions(&self) -> Result<RegionPlan, Error> {
         let largest = self.units.iter().map(Unit::bytes).max().unwrap_or(0);
         let bytes = self.units[self.sized.clone()]
             .iter()
@@ -550,19 +560,31 @@ impl Stream {
             .max(largest.div_ceil(2))
             .next_multiple_of(mmh3_core::streaming::UNIT_ALIGNMENT);
         let files = self.files.paths().len();
-        if self
+        let reader = if self
             .regions
             .as_ref()
-            .is_none_or(|regions| regions.bytes != bytes || regions.files != files)
+            .is_some_and(|r| r.bytes == bytes && r.files == files)
         {
+            None
+        } else {
+            Some(
+                UnitReader::new(&self.files)
+                    .map_err(|error| Error::Model(format!("reading weights: {error}")))?,
+            )
+        };
+        Ok(RegionPlan { bytes, reader })
+    }
+
+    fn install_regions(&mut self, plan: &mut RegionPlan) -> Result<(), Error> {
+        if plan.reader.is_some() {
             // The old regions and their thread go first, so that their memory is there for these.
             self.regions = None;
-            let device = DeviceBuffer::new(2 * bytes)?;
+            let device = DeviceBuffer::new(2 * plan.bytes)?;
             self.regions = Some(Regions {
-                bytes,
-                loader: Loader::start(&self.files, bytes)?,
+                bytes: plan.bytes,
+                loader: Loader::start(plan)?,
                 device,
-                files,
+                files: self.files.paths().len(),
                 holds: [None; 2],
             });
         }
@@ -836,5 +858,47 @@ impl Drop for Pass<'_> {
                 regions.holds[half] = held;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mmh3_core::safetensors::{SafeTensors, write_f32};
+
+    #[test]
+    fn a_rejected_reader_preserves_the_next_pass() {
+        let dir = std::env::temp_dir().join(format!("mmh3-evict-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("selected");
+        let next = dir.join("next");
+        write_f32(&path, &[("x", &[1], &[1.0])], &[]).unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+        let mut files = Files::default();
+        let piece = files.piece(&file, file.get("x").unwrap());
+        let mut unit = Unit::new("layer");
+        unit.insert(
+            "x",
+            DType::F32,
+            vec![1],
+            vec![piece],
+            Arrangement::Contiguous,
+        );
+        let mut stream = Stream::new("layers", files, vec![unit], vec![0], 0..1);
+        let mut tensors = DeviceTensors::default();
+        write_f32(&next, &[("x", &[1], &[2.0])], &[]).unwrap();
+        std::fs::rename(next, &path).unwrap();
+
+        let partial = stream.make_room(&mut tensors);
+        let full = stream.give_up(&mut tensors);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        for result in [partial, full] {
+            assert!(matches!(result, Err(Error::Model(s)) if s.contains("checkpoint changed")));
+        }
+        assert!(matches!(stream.kept[0], Kept::Tensors));
+        let mut pass = stream.pass([0]).unwrap();
+        pass.enter(0).unwrap();
+        pass.leave(0).unwrap();
     }
 }

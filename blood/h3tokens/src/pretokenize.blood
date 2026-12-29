@@ -1,0 +1,68 @@
+namespace h3tokens
+
+priv fn letter(c: u32) -> bool {
+    if c < 128 { return (65 <= c && c <= 90) || (97 <= c && c <= 122) }
+    range_value(letters(), c) != 0
+}
+
+priv fn number(c: u32) -> bool {
+    if c < 128 { return 48 <= c && c <= 57 }
+    range_value(numbers(), c) != 0
+}
+
+priv fn whitespace(c: u32) -> bool {
+    if c < 128 { return c == 32 || (9 <= c && c <= 13) }
+    range_value(spaces(), c) != 0
+}
+
+priv fn newline(c: u32) -> bool { c == 13 || c == 10 }
+priv fn symbol(c: u32) -> bool { !whitespace(c) && !letter(c) && !number(c) }
+
+priv fn lower(c: u32) -> u32 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    c
+}
+
+priv fn piece_end(cs: Vec<u32>, start: u64) -> u64 {
+    let first = cs[start]
+    let end = start + 1
+    if first == 39 && end < cs.len() {
+        let a = lower(cs[end])
+        if a == 115 || a == 116 || a == 109 || a == 100 { return end + 1 }
+        if end + 1 < cs.len() {
+            let b = lower(cs[end + 1])
+            if ((a == 114 || a == 118) && b == 101) || (a == 108 && b == 108) { return end + 2 }
+        }
+    }
+    if number(first) { return end }
+    if letter(first) || (!newline(first) && end < cs.len() && letter(cs[end])) {
+        while end < cs.len() && letter(cs[end]) { end += 1 }
+        return end
+    }
+    if symbol(first) || (first == 32 && end < cs.len() && symbol(cs[end])) {
+        while end < cs.len() && symbol(cs[end]) { end += 1 }
+        while end < cs.len() && newline(cs[end]) { end += 1 }
+        return end
+    }
+    end = start
+    let last = start
+    while end < cs.len() && whitespace(cs[end]) {
+        if newline(cs[end]) { last = end + 1 }
+        end += 1
+    }
+    if last > start { return last }
+    if end < cs.len() && end > start + 1 { return end - 1 }
+    end
+}
+
+priv fn encode_segment(t: Tokenizer, text: str, mut ids: Vec<u32>) {
+    let cs = normalise(text)
+    let start: u64 = 0
+    while start < cs.len() {
+        let end = piece_end(cs, start)
+        let piece = ""
+        for i in start..end { std.text.push_scalar(mut piece, cs[i]) }
+        encode_piece(t, piece, mut ids)
+        start = end
+    }
+}

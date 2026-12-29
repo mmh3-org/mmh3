@@ -1,0 +1,253 @@
+namespace h3
+
+// Fs.write swaps in a new file, so writing over one takes a descriptor.
+fn overwrite(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path,.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,bytes)?
+}
+
+@derive(Copy)
+priv enum Ending { Complete, Unused, Failed, Replaced, Overwritten, Different, Stale }
+
+priv fn worker_fixture(d: h3gpu.Device, path: str, ending: Ending, o: h3cli.Options)
+    -> (StepState,h3graph.Graph,h3graph.Buffer,ModelIdentity)
+    needs { std.sys.Fs, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
+    std.sys.Fs.write(path,[0,0,128,63])?
+    let identity = model_identity(o)?
+    let media = MediaCache.new(d,true)
+    errdefer MediaCache.close(move media)
+    let file = media.weights.files.add(path)?
+    let g = h3graph.Graph.new()
+    let out = g.bind(1,1,4,.Checkpoint { file,offset: 0,key: "weight" })?
+    assert media.weights.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    let dit = sample_denoiser()?
+    let shape = h3layout.GenerationShape.new(64,32,22)?
+    let layout = dit.conditions.layout(shape,dit.tokens)?
+    let shard = mesh_shard(0,1)?
+    let offer = Offer { checkpoint: h3wire.Checkpoint { role: "text",digest: 1 }, path: path.clone(),
+        version: identity.files[0].version, unit: h3wire.CAPABILITY_ENCODE_TEXT }
+    let prompt = WorkerPrompt { source: move offer, ids: [1],
+        output: h3net.Output { value: h3wire.TextStates { tokens: 1,hidden: 5120 }, payload: [] } }
+    let mesh = open_mesh(shard,8,"",std.sys.SocketAddr.localhost(0))?
+    let active = ActiveStep { mesh: move mesh, span: shard.own(), whole: true, hits: 0, reads: 0, shape,
+        layout: move layout, precision: .Fp16, sparse: sample_request(shape,3,[]).sparse, video_shift: 1.0,
+        audio_shift: 1.0, steps: 2, reusable: !(ending is .Unused) }
+    let m = ResidentModel { identity: identity.clone(), first: file, end: file+1, dit: move dit }
+    let state = StepState { media: move media, session: .Some(move active), model: .Some(move m) }
+    state.prompt.keep(move prompt,{ p => p.ids.len() })
+    (move state,move g,out,move identity)
+}
+
+priv fn worker_lifetime(d: h3gpu.Device, path: str, ending: Ending)
+    needs { h3rdma.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
+    let o = h3cli.Options { command: "generate", out: "", dit: path.clone() }
+    let (state,g,out,identity) = worker_fixture(d,path,ending,o)?
+    defer StepState.close(move state)
+    state.unload()
+    assert state.model.is_some() && !state.prompt.entries.is_empty()
+    match ending {
+        .Failed => assert (try current_step(mut state,d,h3wire.StepShard { step: 2,sigma: 0.2 },[])).is_err()
+        .Replaced => std.sys.Fs.write(path,[1,2])?
+        .Overwritten => overwrite(path,[1,2])?
+        _ => {}
+    }
+    state.finish()
+    assert state.session.is_none() && !state.prompt.entries.is_empty()
+    if ending is .Complete {
+        let cached = worker_model(mut state.model,mut state.media.weights,o,identity.clone())?
+        defer close_model(mut state.media.weights,std.mem.replace(mut state.model,.Some(move cached)))
+        assert cached.dit.tokens == 0 && cached.dit.conditions.rows.is_empty()
+        assert state.media.weights.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+        assert state.media.weights.stats().1 == 1 && state.media.weights.stats().2 == 4
+    } else if ending is .Different || ending is .Stale {
+        assert state.model.is_some()
+        let other = identity.clone()
+        if ending is .Stale { overwrite(path,[1,2])? } else { other.strength += 1 }
+        // The four-byte fixture cannot be parsed as a new diffusion checkpoint.
+        let refused = try {
+            let loaded = worker_model(mut state.model,mut state.media.weights,o,move other)?
+            close_model(mut state.media.weights,.Some(move loaded))
+            false
+        } catch {
+            h3graph.Problem { .. } => true
+            std.sys.IoError { .. } => true
+            std.Malformed { .. } => true
+        }
+        assert refused && state.model.is_none()
+    } else { assert state.model.is_none() }
+    if ending is .Complete { assert state.model.is_some() }
+    state.unload()
+    assert state.model.is_none() && state.prompt.entries.is_empty()
+    assert state.media.weights.held() == 0 && state.media.sources.is_empty()
+}
+
+priv fn decoder_fixture(value: f32) -> Vec<u8> {
+    let header = r#"{"bias":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(header.len())
+    bytes.push_str(header)
+    bytes.push_u32_le(value.to_bits())
+    bytes.into_vec()
+}
+
+priv fn MediaCache.probe_source(mut media: MediaCache, path: str, role: h3server.Model, expected: Option<std.sys.Stat>) -> u64
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Disk, h3gpu.Gpu } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let g = h3graph.Graph.new()
+    let (i,_) = media.plan(path,role,expected,{ header,id =>
+        try g.bind(1,1,4,.Checkpoint { file: id,offset: header.data_offset,key: "bias" })
+    })?
+    i
+}
+
+priv fn probe_yuv(d: h3gpu.Device, path: str)
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    for keep in [false,true] {
+        let media = MediaCache.new(d,keep)
+        defer MediaCache.close(move media)
+        let i = media.probe_source(path,.VideoVae,.None)?
+        for (w,h,f) in [(2u64,2u64,1u64),(34u64,18u64,3u64),(256u64,144u64,4u64)] {
+            let n = w*h*f
+            let rgb = Vec.filled<f32>(n*3,0.0)
+            let state = 1551u64
+            for k in 0..rgb.len() {
+                state = (state*1664525+1013904223)%4294967296
+                rgb[k] = (state >> 8).to_f32()/16777216.0
+            }
+            rgb[0] = 0.22483397
+            rgb[n] = 0.24240828
+            rgb[2*n] = 0.5099826
+            let expected = h3media.yuv420(rgb,w,h,f) ?? fail h3graph.Problem { message: "invalid RGB fixture" }
+            let g = h3graph.Graph.new()
+            let pixels = g.floats(3,n,move rgb)?
+            let actual = media.yuv(d,i,g,pixels,w,h,f)?
+            assert actual == expected && actual[0] == 72
+        }
+        for bits in [0x7fc00000u32,0x7f800000u32,0xff800000u32] {
+            let index = media.probe_source(path,.VideoVae,.None)?
+            let g = h3graph.Graph.new()
+            let rgb = Vec.filled<f32>(12,0.0)
+            rgb[11] = std.f32.from_bits(bits)
+            let pixels = g.floats(3,4,move rgb)?
+            assert (try media.yuv(d,index,g,pixels,2,2,1)).is_err()
+            assert media.sources.is_empty() && media.weights.held() == 0
+        }
+    }
+}
+
+priv fn decoder_lifetime(d: h3gpu.Device, path: str)
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let media = MediaCache.new(d,true)
+    defer MediaCache.close(move media)
+    let previous = 0u64
+    for k in 0..3 {
+        let expected = if k == 0 { 1.0f32 } else if k == 1 { 2.0f32 } else { 3.0f32 }
+        let data = decoder_fixture(expected)
+        if k == 2 { overwrite(path,data)? } else { std.sys.Fs.write(path,data)? }
+        let i = media.probe_source(path,.VideoVae,.None)?
+        let file = media.sources[i].id
+        if k > 0 { assert file > previous && !media.weights.retained(previous) }
+        previous = file
+        assert media.loaded().is_empty()
+        let g = h3graph.Graph.new()
+        let offset = media.sources[i].header.data_offset
+        let out = g.bind(1,1,4,.Checkpoint { file,offset,key: "bias" })?
+        for _n in 0..2 {
+            let j = media.probe_source(path,.VideoVae,.None)?
+            assert j == i && media.sources[j].id == file
+            assert media.run(d,i,g,Map.new(),out)?[0] == expected
+        }
+        assert media.loaded() == [h3server.Model.VideoVae]
+        assert media.weights.held() == 4 && media.sources.len() == 1
+    }
+    assert media.weights.decoder_stats().1 == 3 && media.weights.decoder_stats().2 == 12
+    let j = media.probe_source(path,.ImageVae,.None)?
+    assert media.sources[j].id > previous && media.sources.len() == 2
+    media.forget(.ImageVae)
+    assert media.weights.retained(previous)
+    let g = h3graph.Graph.new()
+    let out = g.bind(1,1,4,.Checkpoint { file: previous,offset: media.sources[0].header.data_offset,key: "bias" })?
+    let checkpoint = h3wire.Checkpoint { role: "video", digest: 1 }
+    let offer = Offer { path: path.clone(), checkpoint: checkpoint.clone(), version: media.sources[0].file.version, unit: h3wire.CAPABILITY_DECODE_VIDEO }
+    let request = h3wire.DecodeVideo { checkpoint, chunk: 0, tile_size: 0, tile_overlap: 0, shape: [24,1,1,1], hand_over: false }
+    let other = "$path.alt"
+    std.sys.Fs.write(other,decoder_fixture(5.0))?
+    let alt = h3wire.Checkpoint { role: "video.fp16",digest: 2 }
+    let stale = Offer { path: other.clone(), checkpoint: alt.clone(), version: model_file("decoder",other)?.version, unit: offer.unit }
+    let alternate = h3wire.DecodeVideo { checkpoint: alt, ..request.clone() }
+    let invalid = h3wire.DecodeVideo { chunk: 99, ..alternate.clone() }
+    let cold = MediaCache.new(d,true)
+    defer MediaCache.close(move cold)
+    assert (try worker_video(mut cold,d,[stale.clone()],invalid,Vec.filled<u8>(96,0),false)).is_err()
+    assert cold.sources.is_empty() && cold.weights.held() == 0
+    assert (try worker_video(mut media,d,[offer.clone(),stale.clone()],invalid,Vec.filled<u8>(96,0),false)).is_err()
+    assert media.weights.retained(previous) && media.sources.len() == 1
+    probe_yuv(d,path)?
+    let bad = h3graph.Graph.new()
+    let index = cold.probe_source(path,.VideoVae,.Some(offer.version))?
+    let short = bad.floats(1,1,[0.0])?
+    assert (try cold.yuv(d,index,bad,short,2,2,1)).is_err()
+    let cleaned = cold.sources.is_empty()
+    std.sys.Fs.write(other,decoder_fixture(6.0))?
+    let refused = try {
+        let _ = media.probe_source(other,.VideoVae,.Some(stale.version))?
+        false
+    } catch {
+        h3graph.Problem { .. } => true
+        _ => ?
+    }
+    assert cleaned
+    assert refused
+    assert media.weights.retained(previous) && media.sources.len() == 1
+    assert (try worker_video(mut media,d,[offer.clone(),stale],alternate,Vec.filled<u8>(96,0),false)).is_err()
+    assert media.weights.retained(previous) && media.sources.len() == 1
+    assert (try worker_video(mut media,d,[offer.clone()],request,[0,0,192,127],false)).is_err()
+    assert (try worker_video(mut media,d,[offer],request,Vec.filled<u8>(96,0),false)).is_err()
+    assert media.weights.retained(previous) && media.sources.len() == 1
+    std.sys.Fs.write(path,decoder_fixture(4.0))?
+    let replaced = std.sys.Fs.open(path,.Read)?
+    defer std.sys.Fs.close_quiet(move replaced)
+    let mismatch = try {
+        media.sources[0].file.verify_descriptor(replaced)?
+        false
+    } catch {
+        h3graph.Problem { .. } => true
+        _ => ?
+    }
+    assert mismatch
+    assert (try media.run(d,0,g,Map.new(),out)).is_err()
+    assert media.sources.is_empty() && !media.weights.retained(previous)
+    media.unload()
+    assert media.sources.is_empty() && media.loaded().is_empty() && media.weights.held() == 0
+}
+
+priv fn probe_tight_video(mut d: h3gpu.Device, path: str)
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.write(path,decoder_fixture(2.0))?
+    let media = MediaCache.new(d,false)
+    defer MediaCache.close(move media)
+    let i = media.probe_source(path,.VideoVae,.None)?
+    let g = h3graph.Graph.new()
+    let rgb = Vec.filled<f32>(3*2*256*256,0.25)
+    let expected = h3media.yuv420(rgb,256,256,2) ?? fail h3graph.Problem { message: "invalid RGB fixture" }
+    let pixels = g.floats(3,2*256*256,move rgb)?
+    d.limit(1.5/1024.0)?
+    assert pixels.bytes == d.budget
+    let actual = media.yuv(d,i,g,pixels,256,256,2)?
+    d.limit(0.0)?
+    assert actual == expected
+}
+
+pub fn probe_worker_lifetime(mut d: h3gpu.Device, path: str)
+    needs { h3rdma.Native, h3numeric.HostMath, std.sys.Fs, std.sys.Stdio, std.sys.Net, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3net.Remote } {
+    decoder_lifetime(d,path)?
+    probe_tight_video(mut d,path)?
+    for ending in [Ending.Complete, .Unused, .Failed, .Replaced, .Overwritten, .Different, .Stale] {
+        worker_lifetime(d,path,ending)?
+    }
+}

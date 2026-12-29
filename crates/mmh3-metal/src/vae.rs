@@ -3,7 +3,7 @@
 use crate::{
     AttentionPrecision, Device, Error, LinearPrecision, Result,
     model::Weights,
-    ops::{Array, PackedRows, RowMap, attends_in_half},
+    ops::{Array, AttentionInputs, PackedRows, QkvLayout, RowMap, attends_in_half},
 };
 use mmh3_core::{
     media::Yuv420,
@@ -20,9 +20,46 @@ pub mod dwd;
 
 pub use mmh3_core::vae::{DEFAULT_TILE_OVERLAP_MIN, DEFAULT_TILE_SIZE};
 
-/// Tokens of a picture's tiles that decode together: about sixty tiles of 256 pixels, well past the
-/// sixteen or so beyond which a larger batch is hardly faster, at about a gigabyte of activations.
+/// Bound the number of rows across spatial tiles. Each tile has its own attention heads.
 const BATCH_TOKENS: usize = 16384;
+const MAX_VIDEO_TILES: usize = 6;
+
+// Changing the row count can change how MPS rounds a dot product. Only the packed
+// transformer products can take all video tiles together.
+fn project_tiles(
+    x: &Array,
+    tiles: usize,
+    project: impl Fn(&Array) -> Result<Array>,
+) -> Result<Array> {
+    if tiles == 1 {
+        return project(x);
+    }
+    let rows = x.rows / tiles;
+    let flat = x.reshape(rows, tiles * x.cols)?;
+    let parts = (0..tiles)
+        .map(|tile| project(&flat.slice(0, rows, tile * x.cols, x.cols)?))
+        .collect::<Result<Vec<_>>>()?;
+    Array::concat(&parts, true)?.reshape(x.rows, parts[0].cols)
+}
+
+fn video_capacity(
+    tokens: usize,
+    dim: usize,
+    expanded: usize,
+    channels: usize,
+    columns: usize,
+    free: usize,
+) -> usize {
+    // The blend keeps one tile per column while the next row is decoded. A narrow
+    // model can spend more on the separate RGB projections and their concatenation
+    // than on the transformer itself.
+    let rgb = 3 * TEMPORAL_RATIO * SPATIAL_RATIO * SPATIAL_RATIO * size_of::<f32>();
+    let held = columns.saturating_mul(tokens).saturating_mul(rgb);
+    let per_row =
+        (32 * dim + 8 * expanded + 3 * rgb).saturating_add(16usize.saturating_mul(channels));
+    let rows = free.saturating_sub(held) / per_row;
+    (rows.min(BATCH_TOKENS) / tokens).clamp(1, MAX_VIDEO_TILES)
+}
 
 /// What a decode is told when it asks for a chunk: the canvas another machine decoded, nothing
 /// when the chunk was never handed out and this machine is to decode it, or why a chunk that was
@@ -87,6 +124,35 @@ impl MetalVideoFrames {
         Ok(Tensor::new(self.shape().to_vec(), self.pixels.to_f32()?))
     }
 
+    /// Converts a complete clip or a streamed chunk to per-frame Y, Cb and Cr planes.
+    pub fn to_yuv420(&self) -> Result<Yuv420> {
+        let [_, frames, height, width] = self.shape();
+        let count = self.pixels.len() / 3;
+        let device = self.pixels.device();
+        let output = match device.scratch(count + count / 2) {
+            Ok(buffer) => buffer,
+            // Decoding can leave no room for a second buffer at a tight device limit.
+            Err(error) if error.is_out_of_memory() => {
+                return Yuv420::from_pixels(&self.to_pixels()?)
+                    .map_err(|e| Error::new(e.to_string()));
+            }
+            Err(error) => return Err(error),
+        };
+        device.run(
+            "video_yuv420",
+            &[&self.pixels.buffer, &output],
+            &[width as u32, height as u32, frames as u32],
+            count / 4,
+            false,
+        )?;
+        Ok(Yuv420 {
+            frames,
+            height,
+            width,
+            data: output.to_bytes()?,
+        })
+    }
+
     /// Uploads planar RGB for native-output tests and callers with existing host frames.
     pub fn from_pixels(device: &crate::Device, pixels: &Tensor) -> Result<Self> {
         Self::from_pixels_at(device, pixels, 0)
@@ -129,6 +195,8 @@ impl MetalVideoFrames {
 
     /// Borrowed MTLBuffer object for native adapters. The caller must keep these frames alive,
     /// must not release or mutate the object, and must finish GPU reads before dropping them.
+    /// Read only the FP32 elements described by [Self::shape]. Extra capacity can contain data
+    /// from a previous use of the buffer.
     pub fn as_metal_buffer(&self) -> Result<*mut std::ffi::c_void> {
         self.pixels.device().synchronize()?;
         Ok(self.pixels.buffer.0.pointer.as_ptr())
@@ -215,7 +283,7 @@ impl MetalVideoDecoder {
 
         Ok(Self {
             device: Device::shared()?,
-            file: SafeTensors::open(file.path()).map_err(|error| Error::new(error.to_string()))?,
+            file: file.clone(),
             prefix: prefix.to_owned(),
             weights: OnceCell::new(),
             channels,
@@ -276,11 +344,59 @@ impl MetalVideoDecoder {
         self.patch_frames == 1
     }
 
+    fn tile_batch(&self, tokens: usize, count: usize, columns: usize) -> Result<usize> {
+        if self.is_picture() {
+            return Ok((BATCH_TOKENS / tokens).max(1));
+        }
+        if count <= 1
+            || tokens > BATCH_TOKENS / 2
+            || self.precision.0 != LinearPrecision::Int8
+            || QkvLayout::Interleaved64(self.dim / 64)
+                .fused_width(tokens, self.dim)
+                .is_none()
+        {
+            return Ok(1);
+        }
+        let w = self.weights()?;
+        if !attends_in_half(&w.device, w.attention_precision, 64)
+            || !PackedRows::fit(self.dim, w.linear_precision)
+        {
+            return Ok(1);
+        }
+        let mut limit = count.min(MAX_VIDEO_TILES).min(BATCH_TOKENS / tokens);
+        let mut expanded = 0;
+        for i in 0..self.layers {
+            let p = format!("decoder.transformer_blocks.{i}");
+            if w.contains(&format!("{p}.norm1.bias")) || w.contains(&format!("{p}.norm2.bias")) {
+                return Ok(1);
+            }
+            for part in ["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"] {
+                let name = format!("{p}.{part}");
+                while !w.can_stack_rows(&name, tokens * limit) {
+                    limit -= 1;
+                    if limit == 1 {
+                        return Ok(1);
+                    }
+                }
+            }
+            expanded = expanded.max(w.shape(&format!("{p}.ff.w1.weight"))?[0]);
+        }
+        Ok(video_capacity(
+            tokens,
+            self.dim,
+            expanded,
+            self.channels,
+            columns,
+            crate::free_bytes()?,
+        )
+        .min(limit))
+    }
+
     /// Decodes `tiles` tiles of `frames × height × width` latent tokens together. `latent_rows`
     /// holds each token's channels for every tile in turn, `[token][tile][channel]`, which is how
-    /// the transformer keeps them: every product takes all the tiles' rows at once, and a token's
-    /// rows of all the tiles side by side make one row of the attention, whose heads are then
-    /// every tile's. Returns the pixels `[tile][3][frames × height × 16 × width × 16]`.
+    /// the transformer keeps them. Its projections take rows from every tile. Attention treats
+    /// the tiles as independent groups of heads at each token. Returns the pixels
+    /// `[tile][3][frames × height × 16 × width × 16]`.
     fn tiles(
         &self,
         latent_rows: &[f32],
@@ -292,7 +408,10 @@ impl MetalVideoDecoder {
         let w = self.weights()?;
         let patches = frames * height * width;
         let rows = Array::from_f32(&w.device, patches * tiles, self.channels, latent_rows)?;
-        let rows = w.linear(&w.linear(&rows, "post_quant_conv")?, "decoder.x_embedder")?;
+        let separate = if self.is_picture() { 1 } else { tiles };
+        let rows = project_tiles(&rows, separate, |rows| {
+            w.linear(&w.linear(rows, "post_quant_conv")?, "decoder.x_embedder")
+        })?;
         let registers = w
             .array("decoder.register_tokens")?
             .reshape(self.registers, self.dim)?;
@@ -327,21 +446,21 @@ impl MetalVideoDecoder {
         };
         // Each head's query, key and value lie side by side, and the query and key norms have no
         // weights of their own.
-        let attend = |qkv: &Array, p: &str| -> Result<Array> {
-            let attended = qkv
-                .reshape(tokens, tiles * 3 * self.dim)?
-                .attention_inputs(
-                    tiles * heads,
-                    (&ones, &ones),
-                    1e-5,
-                    Some(&angles),
-                    attends_in_half(&w.device, w.attention_precision, 64),
-                    true,
-                    false,
-                )?
-                .attend()?;
+        let half = attends_in_half(&w.device, w.attention_precision, 64);
+        let inputs = |qkv: &Array| -> Result<AttentionInputs> {
+            qkv.reshape(tokens, tiles * 3 * self.dim)?.attention_inputs(
+                tiles * heads,
+                (&ones, &ones),
+                1e-5,
+                Some(&angles),
+                half,
+                true,
+                false,
+            )
+        };
+        let attend = |inputs: AttentionInputs, p: &str| -> Result<Array> {
             linear(
-                &attended.reshape(tokens * tiles, self.dim)?,
+                &inputs.attend()?.reshape(tokens * tiles, self.dim)?,
                 &format!("{p}.attn.to_out"),
             )
         };
@@ -359,6 +478,23 @@ impl MetalVideoDecoder {
                     && !w.contains(&format!("{p}.norm2.bias"))
             });
         if fused {
+            let layout = QkvLayout::Interleaved64(heads);
+            let packed_angles = if !self.is_picture()
+                && half
+                && w.linear_precision == LinearPrecision::Int8
+                && layout.fused_width(x.rows, x.cols).is_some()
+            {
+                // The product sees one row per (token, tile), while attention sees one
+                // row per token with all tiles' heads side by side.
+                Some(if tiles == 1 {
+                    angles.clone()
+                } else {
+                    Array::concat(&vec![angles.clone(); tiles], true)?
+                        .reshape(x.rows, angles.cols)?
+                })
+            } else {
+                None
+            };
             let zeros = Array::zeros(&w.device, 1, self.dim)?;
             let rows = RowMap::new(&w.device, &vec![0; x.rows])?;
             let mut pending: Option<(Array, Array)> = None;
@@ -375,9 +511,29 @@ impl MetalVideoDecoder {
                 if let Some(updated) = updated {
                     x = updated;
                 }
-                let qkv =
-                    w.linear_prepacked(&packed, normed.as_ref(), &format!("{p}.attn.to_qkv"))?;
-                let attended = attend(&qkv, &p)?;
+                let name = format!("{p}.attn.to_qkv");
+                let prepared = if let Some(rotation) = &packed_angles {
+                    w.qkv_prepacked(
+                        &packed,
+                        normed.as_ref(),
+                        &name,
+                        layout,
+                        (&ones, &ones),
+                        1e-5,
+                        Some(rotation),
+                    )?
+                } else {
+                    None
+                };
+                let qkv = match prepared {
+                    Some(parts) => AttentionInputs {
+                        rows: tokens,
+                        heads: tiles * heads,
+                        ..parts
+                    },
+                    None => inputs(&w.linear_prepacked(&packed, normed.as_ref(), &name)?)?,
+                };
+                let attended = attend(qkv, &p)?;
                 let (updated, normed, packed) = x.add_norm_pack(
                     Some((&attended, &w.vector(&format!("{p}.scale1"))?, 0)),
                     &w.vector(&format!("{p}.norm2.weight"))?,
@@ -404,14 +560,14 @@ impl MetalVideoDecoder {
                     &w.norm(&x, &format!("{p}.norm1"), 1e-5)?,
                     &format!("{p}.attn.to_qkv"),
                 )?;
-                let attended = attend(&qkv, &p)?;
+                let attended = attend(inputs(&qkv)?, &p)?;
                 x = x.add_scaled(&attended, &w.vector(&format!("{p}.scale1"))?)?;
                 let normed = w.norm(&x, &format!("{p}.norm2"), 1e-5)?;
                 let (w1, w2) = (format!("{p}.ff.w1"), format!("{p}.ff.w2"));
                 let delta = if w.is_int8(&w1) {
                     w.linear(&w.linear_swiglu(&normed, &w1)?, &w2)?
                 } else if fp16 && w.is_half(&w2) {
-                    linear(&linear(&normed, &w1)?.swiglu()?, &w2)?
+                    w.linear_fp16_gated(&linear(&normed, &w1)?, &w2)?
                 } else {
                     w.linear_gated(&linear(&normed, &w1)?, &w2)?
                 };
@@ -420,12 +576,10 @@ impl MetalVideoDecoder {
         }
 
         let features = 3 * self.patch_frames * SPATIAL_RATIO * SPATIAL_RATIO;
-        let projected = linear(&w.norm(&x, "decoder.norm_out", 1e-5)?, "decoder.proj_out")?.slice(
-            0,
-            patches * tiles,
-            0,
-            features,
-        )?;
+        let projected = project_tiles(&x, separate, |x| {
+            linear(&w.norm(x, "decoder.norm_out", 1e-5)?, "decoder.proj_out")
+        })?
+        .slice(0, patches * tiles, 0, features)?;
         let (f, h, wp) = (frames * self.patch_frames, height * 16, width * 16);
         let pixels = Array::empty(&w.device, tiles * 3, f * h * wp)?;
         w.device.run(
@@ -456,13 +610,8 @@ impl MetalVideoDecoder {
 
     /// The whole video as YUV 4:2:0, which is what a machine with no device of its own asks for.
     /// It cannot blend the chunks, so the blending happens here, where they already are.
-    ///
-    /// The conversion runs on the host rather than on the device, unlike the CUDA one. It costs a
-    /// pass over the pixels once per video, against a kernel that does not exist yet, and what
-    /// goes back on the wire is an eighth of what the pixels are either way.
     pub fn decode_yuv420(&self, latent: &Tensor) -> Result<Yuv420> {
-        let pixels = self.decode_device(latent)?.to_pixels()?;
-        Yuv420::from_pixels(&pixels).map_err(|error| Error::new(error.to_string()))
+        self.decode_device(latent)?.to_yuv420()
     }
 
     pub fn decode_device(&self, latent: &Tensor) -> Result<MetalVideoFrames> {
@@ -659,14 +808,12 @@ impl MetalVideoDecoder {
         let mut previous: Vec<Option<Array>> = vec![None; columns.starts.len()];
         let mut left_tile: Option<Array> = None;
 
-        // A picture's tiles of a few hundred tokens each leave most of the matrix units idle, so
-        // they decode as many at a time as fill BATCH_TOKENS. A video's go one at a time.
-        let per_batch = if self.is_picture() {
-            let tokens = cf * (th / 16) * (tw / 16) + self.registers + 1;
-            (BATCH_TOKENS / tokens).max(1)
-        } else {
-            1
-        };
+        let tokens = cf * (th / 16) * (tw / 16) + self.registers + 1;
+        let per_batch = self.tile_batch(
+            tokens,
+            rows.starts.len() * columns.starts.len(),
+            columns.starts.len(),
+        )?;
         let places: Vec<(usize, usize)> = (0..rows.starts.len())
             .flat_map(|row| (0..columns.starts.len()).map(move |column| (row, column)))
             .collect();
@@ -899,4 +1046,149 @@ struct Geometry {
     cf: usize,
     canvas_frames: usize,
     output_frames: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_planes_match_the_host_across_frames_and_rounding_boundaries() {
+        let device = Device::new().unwrap();
+        for (rgb, byte, value) in [
+            ([0.484_289, 0.39858466, 0.67268753], 4, 157),
+            ([0.58291304, 0.3579136, 0.23132306], 5, 154),
+        ] {
+            let data = rgb.into_iter().flat_map(|v| [v; 4]).collect();
+            let pixels = Tensor::new(vec![3, 1, 2, 2], data);
+            let clip = MetalVideoFrames::from_pixels(&device, &pixels).unwrap();
+            let expected = Yuv420::from_pixels(&pixels).unwrap();
+            assert_eq!(expected.data[byte], value);
+            assert_eq!(clip.to_yuv420().unwrap(), expected);
+        }
+        for (frames, height, width) in [(1, 2, 2), (3, 18, 34), (4, 144, 256)] {
+            let mut seed = 0x37fa2b13u32;
+            let n = frames * height * width;
+            let mut data: Vec<_> = (0..3 * n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 8) as f32 / 16777216.0
+                })
+                .collect();
+            // Contracting a multiply and add moves these samples across a half-integer.
+            data[..2].copy_from_slice(&[0.22483397, 0.95890087]);
+            data[n..n + 2].copy_from_slice(&[0.24240828, 0.24037594]);
+            data[2 * n..2 * n + 2].copy_from_slice(&[0.5099826, 0.771851]);
+            let pixels = Tensor::new(vec![3, frames, height, width], data);
+            let clip = MetalVideoFrames::from_pixels_at(&device, &pixels, 17).unwrap();
+            let expected = Yuv420::from_pixels(&pixels).unwrap();
+            assert_eq!(&expected.data[..2], &[72, 111]);
+            let actual = clip.to_yuv420().unwrap();
+            assert_eq!(actual.data.len(), expected.data.len());
+            for (i, (got, want)) in actual.data.iter().zip(&expected.data).enumerate() {
+                assert_eq!(got, want, "{width} x {height} x {frames}, byte {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn output_projections_and_the_previous_tile_row_share_the_budget() {
+        let tokens = 7 * 8 * 8 + 5;
+        let projected = tokens * 3 * TEMPORAL_RATIO * SPATIAL_RATIO * SPATIAL_RATIO * 4;
+        let room = 4 * projected;
+        assert_eq!(video_capacity(tokens, 256, 2048, 24, 0, room), 1);
+        let room = 14 * projected;
+        assert!(video_capacity(tokens, 256, 2048, 24, 2, room) >= 2);
+        assert_eq!(video_capacity(tokens, 256, 2048, 24, 12, room), 1);
+    }
+
+    #[test]
+    fn video_batches_fit_the_rows_and_the_available_working_set() {
+        let tokens = 7 * 16 * 16 + 5;
+        let bytes = tokens * (32 * 2048 + 8 * 16384 + 3 * 3072 * 4 + 16 * 24);
+        assert_eq!(video_capacity(tokens, 2048, 16384, 24, 0, 0), 1);
+        assert_eq!(video_capacity(tokens, 2048, 16384, 24, 0, 2 * bytes - 1), 1);
+        assert_eq!(video_capacity(tokens, 2048, 16384, 24, 0, 2 * bytes), 2);
+        assert_eq!(
+            video_capacity(tokens, 2048, 16384, 24, 0, usize::MAX),
+            MAX_VIDEO_TILES
+        );
+        assert_eq!(video_capacity(4096, 2048, 16384, 24, 0, usize::MAX), 4);
+        assert_eq!(
+            video_capacity(BATCH_TOKENS + 1, 2048, 16384, 24, 0, usize::MAX),
+            1
+        );
+    }
+
+    #[test]
+    fn edge_projections_see_one_tile_and_reassemble_interleaved_rows() {
+        let device = Device::new().unwrap();
+        for tiles in [1, 2, 3, 6] {
+            let values: Vec<_> = (0..17 * tiles * 8).map(|i| i as f32).collect();
+            let x = Array::from_f32(&device, 17 * tiles, 8, &values).unwrap();
+            let y = project_tiles(&x, tiles, |one| {
+                assert_eq!(one.shape(), [17, 8]);
+                one.slice(0, 17, 2, 4)
+            })
+            .unwrap();
+            let expected: Vec<_> = values
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .flat_map(|r| &r[2..6])
+                .copied()
+                .collect();
+            assert_eq!(y.shape(), [17 * tiles, 4]);
+            assert_eq!(y.to_f32().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the INT8 video VAE and a Metal device with tensor operations"]
+    fn packed_video_tiles_match_separate_decodes() {
+        let path = std::env::var("MMH3_VIDEO_VAE").unwrap();
+        let file = SafeTensors::open(std::path::Path::new(&path)).unwrap();
+        let mut decoder =
+            MetalVideoDecoder::load(&file, "", DEFAULT_TILE_SIZE, DEFAULT_TILE_OVERLAP_MIN)
+                .unwrap();
+        decoder
+            .set_precision(LinearPrecision::Int8, AttentionPrecision::Fp16)
+            .unwrap();
+        let (frames, h, w) = (7, 16, 16);
+        let patches = frames * h * w;
+        let channels = decoder.channels;
+        let n = decoder
+            .tile_batch(patches + decoder.registers + 1, 3, 3)
+            .unwrap();
+        assert!(n > 1);
+        let rows = (0..n * patches * channels)
+            .map(|i| ((i * 137 + i / 17) % 1741) as f32 / 512.0 - 1.7)
+            .collect::<Vec<_>>();
+        let together = decoder
+            .tiles(&rows, n, frames, h, w)
+            .unwrap()
+            .to_f32()
+            .unwrap();
+        for tile in 0..n {
+            let offset = tile * channels;
+            let values = rows
+                .chunks_exact(n * channels)
+                .flat_map(|row| &row[offset..offset + channels])
+                .copied()
+                .collect::<Vec<_>>();
+            let single = decoder
+                .tiles(&values, 1, frames, h, w)
+                .unwrap()
+                .to_f32()
+                .unwrap();
+            let start = tile * single.len();
+            for (i, expected) in single.iter().enumerate() {
+                assert_eq!(
+                    together[start + i].to_bits(),
+                    expected.to_bits(),
+                    "tile {tile} at {i}"
+                );
+            }
+        }
+    }
 }

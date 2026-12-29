@@ -1,0 +1,54 @@
+namespace h3layout
+
+pub const SPARSE_BLOCK: u64 = 64
+
+@derive(Copy)
+pub enum SparseMethod {
+    Sol { tau: f32 }
+    Vsa { sparsity: f64 }
+    Veda { sparsity: f64, reference_sparsity: f64 }
+}
+
+@derive(Copy)
+pub struct SparseAttention { method: SparseMethod, start_fraction: f32, min_tokens: u64 }
+
+pub fn SparseAttention.default() -> SparseAttention {
+    SparseAttention { method: .Sol { tau: 1.3 }, start_fraction: 0.2, min_tokens: 12288 }
+}
+
+pub fn SparseAttention.vsa(sparsity: f64) -> SparseAttention {
+    SparseAttention { method: .Vsa { sparsity }, start_fraction: 0.0, min_tokens: 0 }
+}
+
+pub fn SparseAttention.veda(sparsity: f64, reference_sparsity: f64) -> SparseAttention {
+    SparseAttention { method: .Veda { sparsity, reference_sparsity }, start_fraction: 0.0, min_tokens: 0 }
+}
+
+pub fn SparseAttention.applies_to_step(settings: SparseAttention, step: u64, steps: u64) -> bool {
+    step.to_f32() >= settings.start_fraction * steps.to_f32()
+}
+
+@derive(Copy, std.Eq)
+pub struct SparseSinks { key_blocks: (u64, u64), query_blocks: (u64, u64) }
+
+pub fn SparseSinks.for_layout(layout: PackedLayout) -> SparseSinks {
+    let prefix = (layout.segment(.Video).start + SPARSE_BLOCK - 1) / SPARSE_BLOCK
+    let audio = layout.segment(.Audio).start / SPARSE_BLOCK
+    SparseSinks { key_blocks: (0, prefix), query_blocks: (audio, prefix) }
+}
+
+pub struct SolPlan { tile_starts: Vec<u32>, tile_lengths: Vec<u32>, sinks: SparseSinks }
+
+pub fn SolPlan.for_layout(layout: PackedLayout) -> SolPlan {
+    let tokens = layout.len()
+    assert tokens <= std.u32.MAX.to_u64()
+    let blocks = (tokens + SPARSE_BLOCK - 1) / SPARSE_BLOCK
+    let tile_starts = Vec.with_capacity<u32>(blocks)
+    let tile_lengths = Vec.with_capacity<u32>(blocks)
+    for i in 0..blocks {
+        let start = i * SPARSE_BLOCK
+        tile_starts.push(start.to_u32())
+        tile_lengths.push(std.num.min(tokens - start, SPARSE_BLOCK).to_u32())
+    }
+    SolPlan { tile_starts, tile_lengths, sinks: SparseSinks.for_layout(layout) }
+}

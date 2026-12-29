@@ -1,0 +1,62 @@
+namespace h3tools
+
+pub fn format_count(value: u64) -> str {
+    let digits = "$value"
+    let s = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { s.push(",") }
+        s.push(digits[i..i+1])
+    }
+    s
+}
+
+fn scaled(value: u64, unit: u64, places: u64) -> str {
+    let factor: u64 = if places == 1 { 10 } else if places == 2 { 100 } else { 1000 }
+    let step = unit / factor
+    let n = value / step
+    let rem = value % step
+    if rem > step / 2 || (rem == step / 2 && n % 2 == 1) { n += 1 }
+    let tail = "${factor + n % factor}"
+    "${n / factor}.${tail[1..]}"
+}
+
+pub fn format_bytes(value: u64) -> str {
+    if value >= 1000000000 { return "${scaled(value, 1000000000, 2)} GB" }
+    if value >= 1000000 { return "${scaled(value, 1000000, 2)} MB" }
+    if value >= 1000 { return "${scaled(value, 1000, 1)} KB" }
+    "$value B"
+}
+
+fn format_elements(value: u64) -> str {
+    if value >= 1000000000 { return "${scaled(value, 1000000000, 3)}B" }
+    if value >= 1000000 { return "${scaled(value, 1000000, 2)}M" }
+    if value >= 1000 { return "${scaled(value, 1000, 1)}K" }
+    "$value"
+}
+
+fn format_shape(shape: [u64]) -> str {
+    let s = "["
+    for n in shape {
+        if s.len() > 1 { s.push(", ") }
+        s.push("$n")
+    }
+    s.push("]")
+    s
+}
+
+fn pad(s: str, width: u64, right: bool) -> str {
+    let spaces = ""
+    while spaces.len() + s.len() < width { spaces.push(" ") }
+    if right { "$spaces$s" } else { "$s$spaces" }
+}
+
+fn truncate(s: str, limit: u64) -> str {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.is_char_boundary(i) {
+            if n == limit { return "${s[..i]}…" }
+            n += 1
+        }
+    }
+    s.clone()
+}

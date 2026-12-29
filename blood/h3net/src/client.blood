@@ -1,0 +1,321 @@
+namespace h3net
+
+pub linear struct Worker {
+    fd: std.os.Fd,
+    address: std.sys.SocketAddr,
+    welcome: h3wire.Welcome,
+    request: u64,
+    limit: u64,
+    phase: Phase,
+    step_bytes: u64,
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Idle, Links, Ready, Table, Active, Waiting, Broken }
+
+pub struct Reply<T> {
+    value: T,
+    body: Vec<u8>,
+    position: u64,
+}
+
+pub fn connect(address: std.sys.SocketAddr, hello: h3wire.Hello, limit: u64) -> Worker needs { std.sys.Net, Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(hello.rdma.is_empty())?
+    greet(address,hello,limit)?
+}
+
+fn greet(address: std.sys.SocketAddr, hello: h3wire.Hello, limit: u64) -> Worker
+    needs { std.sys.Net, Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(limit > 0 && limit <= BODY_LIMIT && hello.protocol == h3wire.PROTOCOL)?
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 10, nsec: 0 }))?
+    errdefer std.sys.Net.close(move fd) ?? ()
+    std.sys.Net.set_nonblocking(fd,true)?
+    Requests.write(fd, .Hello, 1, h3wire.encode_hello(hello)?, [], CONTROL_LIMIT)?
+    let body = Requests.read(fd, .Welcome, 1, CONTROL_LIMIT)?
+    let reply = h3wire.decode_welcome(body)?
+    check(reply.position == body.len() && reply.value.protocol == h3wire.PROTOCOL)?
+    check((reply.value.transports & h3wire.TRANSPORT_TCP) != 0 && hello.device < reply.value.devices)?
+    check(reply.value.rdma.is_empty() || (!hello.rdma.is_empty() &&
+        (reply.value.transports & h3wire.TRANSPORT_RDMA) != 0 && reply.value.rdma.len() == hello.rdma.len()))?
+    Worker { fd, address, welcome: reply.value, request: 1, limit, phase: .Idle, step_bytes: 0 }
+}
+
+pub fn disconnect(move worker: Worker) needs { std.sys.Net } fails { std.sys.IoError } {
+    let Worker { fd, .. } = move worker
+    std.sys.Net.close(move fd)?
+}
+
+fn call(mut w: Worker, kind: h3wire.Kind, descriptor: [u8], payload: [u8], answer: h3wire.Kind, limit: u64) -> Vec<u8> needs { Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(w.phase == .Idle && w.request < std.u64.MAX)?
+    w.phase = .Broken
+    w.request += 1
+    Requests.write(w.fd, kind, w.request, descriptor, payload, w.limit)?
+    let body = try { Requests.read(w.fd, answer, w.request, limit)? } catch {
+        Remote { message } => {
+            w.phase = .Idle
+            fail Remote { message }
+        },
+        _ => ?,
+    }
+    w.phase = .Idle
+    body
+}
+
+pub fn ping(mut w: Worker) -> u64 needs { Requests, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Remote } {
+    let start = std.sys.Clock.now()
+    let _ = call(mut w, .Ping, [], [], .Pong, 0)?
+    std.sys.Clock.now() - start
+}
+
+pub fn bandwidth(mut w: Worker, size: u64) -> f64 needs { Requests, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(size <= w.limit)?
+    let data = std.bytes.Bytes.zeroed(size)
+    let start = std.sys.Clock.now()
+    let echo = call(mut w, .Bandwidth, [], data, .BandwidthDone, size)?
+    let elapsed = std.num.max(1, std.sys.Clock.now() - start)
+    check(std.bytes.cmp(data, echo) == .Equal)?
+    (size * 2).to_f64() / elapsed.to_f64()
+}
+
+pub fn prepare(mut w: Worker, checkpoint: h3wire.Checkpoint) needs { Requests } fails { std.sys.IoError, std.Malformed } {
+    check(w.phase == .Idle)?
+    w.phase = .Broken
+    Requests.write(w.fd, .PrepareCheckpoint, 0, h3wire.encode_checkpoint(checkpoint)?, [], w.limit)?
+    w.phase = .Idle
+}
+
+pub fn encode_text(mut w: Worker, request: h3wire.EncodeText) -> Reply<h3wire.TextStates> needs { Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    let limit = w.limit
+    let body = call(mut w, .EncodeText, h3wire.encode_encode_text(request)?, [], .TextStates, limit)?
+    let decoded = h3wire.decode_text_states(body)?
+    check(body.len() - decoded.position == states_size(decoded.value)?)?
+    Reply { value: decoded.value, body, position: decoded.position }
+}
+
+pub fn decode_audio(mut w: Worker, request: h3wire.DecodeAudio, latent: [u8]) -> Reply<h3wire.Samples> needs { Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(latent.len() == floats(h3wire.elements(request.shape)?)?)?
+    let limit = w.limit
+    let body = call(mut w, .DecodeAudio, h3wire.encode_decode_audio(request)?, latent, .Samples, limit)?
+    let decoded = h3wire.decode_samples(body)?
+    check(body.len() - decoded.position == samples_size(decoded.value)?)?
+    Reply { value: decoded.value, body, position: decoded.position }
+}
+
+pub fn decode_video(mut w: Worker, request: h3wire.DecodeVideo, latent: [u8]) -> Reply<h3wire.Canvas> needs { Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    let reply = request_chunk(mut w,request,latent)?
+    check(reply.value.remote_keys.is_empty())?
+    move reply
+}
+
+fn request_chunk(mut w: Worker, request: h3wire.DecodeVideo, latent: [u8]) -> Reply<h3wire.Canvas>
+    needs { Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(!request.hand_over && latent.len() == floats(h3wire.elements(request.shape)?)?)?
+    let limit = w.limit
+    let body = call(mut w, .DecodeVideo, h3wire.encode_decode_video(request)?, latent, .Canvas, limit)?
+    w.phase = .Broken
+    let decoded = h3wire.decode_canvas(body)?
+    check(decoded.value.chunk == request.chunk && decoded.value.handed == 0)?
+    if decoded.value.remote_keys.is_empty() {
+        check(decoded.value.remote_address == 0 && body.len() - decoded.position == decoded.value.bytes)?
+        w.phase = .Idle
+    } else {
+        check(decoded.position == body.len() && decoded.value.bytes > 0 && decoded.value.bytes <= limit)?
+    }
+    Reply { value: decoded.value, body, position: decoded.position }
+}
+
+pub fn decode_whole(mut w: Worker, request: h3wire.DecodeVideo, latent: [u8]) -> Reply<h3wire.Frames> needs { Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(!request.hand_over && latent.len() == floats(h3wire.elements(request.shape)?)?)?
+    let limit = w.limit
+    let body = call(mut w, .DecodeWhole, h3wire.encode_decode_video(request)?, latent, .Frames, limit)?
+    let decoded = h3wire.decode_frames(body)?
+    check(body.len() - decoded.position == frames_size(decoded.value)?)?
+    Reply { value: decoded.value, body, position: decoded.position }
+}
+
+pub fn open_session(mut w: Worker, request: h3wire.OpenSession, context: [u8]) needs { Requests } fails { std.sys.IoError, std.Malformed } {
+    check(w.phase == .Idle)?
+    w.step_bytes = session_size(request, context.len(), w.limit)?
+    w.phase = .Broken
+    Requests.write(w.fd, .OpenSession, 0, h3wire.encode_open_session(request)?, context, w.limit)?
+    w.phase = .Links
+}
+
+priv fn receive_links(mut w: Worker) -> Vec<h3wire.PeerLink> needs { Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(w.phase == .Links)?
+    w.phase = .Broken
+    let data = Requests.read(w.fd, .SessionLinks, 0, CONTROL_LIMIT)?
+    let offers = h3wire.decode_peer_links(data)?
+    check(offers.position == data.len())?
+    move offers.value
+}
+
+priv fn send_links(mut w: Worker, links: Vec<h3wire.PeerLink>) needs { Requests } fails { std.sys.IoError, std.Malformed } {
+    check(w.phase == .Broken)?
+    Requests.write(w.fd, .SessionLinks, 0, h3wire.encode_peer_links(links)?, [], CONTROL_LIMIT)?
+    w.phase = .Ready
+}
+
+pub fn exchange_links(mut w: Worker) needs { Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    let _ = receive_links(mut w)?
+    send_links(mut w, [])?
+}
+
+fn route_links(mut inbox: [Vec<h3wire.PeerLink>], source: u64, links: [h3wire.PeerLink]) fails { std.Malformed } {
+    check(source < inbox.len() && links.len() < inbox.len())?
+    for link in links {
+        let peer = link.peer.to_u64()
+        check(peer < inbox.len() && peer != source && !link.addresses.is_empty())?
+        // Offers arrive in rank order. A repeated destination would see the same sender twice.
+        let n = inbox[peer].len()
+        check(n == 0 || inbox[peer][n-1].peer.to_u64() < source)?
+        inbox[peer].push(h3wire.PeerLink { peer: source.to_u32(), addresses: link.addresses.clone() })
+    }
+}
+
+/// Each rank offers connection addresses for specific peers. The leader only relays
+/// these offers, so two RDMA workers can pair even when the leader uses TCP.
+pub fn relay_links(mut workers: [Worker]) needs { Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    let ranks = workers.len()
+    check(ranks > 0 && ranks <= 4096)?
+    let inbox = Vec.filled<Vec<h3wire.PeerLink>>(ranks, [])
+    for i in 0..ranks {
+        let offers = receive_links(mut workers[i])?
+        route_links(mut inbox, i, offers)?
+    }
+    for i in 0..ranks { send_links(mut workers[i], inbox[i])? }
+}
+
+pub fn ready(mut w: Worker) -> h3wire.SessionReady needs { Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(w.phase == .Ready)?
+    w.phase = .Broken
+    let data = Requests.read(w.fd, .SessionReady, 0, CONTROL_LIMIT)?
+    let result = h3wire.decode_session_ready(data)?
+    check(result.position == data.len() && result.value.listen_port <= 65535)?
+    w.phase = .Table
+    result.value
+}
+
+pub fn send_table(mut w: Worker, table: h3wire.SessionTable) needs { Requests } fails { std.sys.IoError, std.Malformed } {
+    send_table_parts(mut w,h3wire.encode_peer_listens(table.listens)?,h3wire.encode_remote_regions(table.regions)?)?
+}
+
+priv fn send_table_parts(mut w: Worker, listens: [u8], regions: [u8]) needs { Requests } fails { std.sys.IoError, std.Malformed } {
+    check(w.phase == .Table)?
+    w.phase = .Broken
+    Requests.write(w.fd, .SessionReady, 0, listens, regions, CONTROL_LIMIT)?
+    w.phase = .Active
+}
+
+fn canonical(addr: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    let .V6(ip) = addr.ip() else { return addr }
+    let b = ip.octets()
+    if b != [0,0,0,0,0,0,0,0,0,0,255,255,b[12],b[13],b[14],b[15]] { return addr }
+    .V4 { ip: std.sys.Ipv4Addr.from_octets([b[12],b[13],b[14],b[15]]), port: addr.port() }
+}
+
+fn loopback(addr: std.sys.SocketAddr) -> bool {
+    match addr.ip() {
+        .V4(ip) => ip.octets()[0] == 127
+        .V6(ip) => ip.octets() == [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]
+    }
+}
+
+pub fn listener_flags(bind: std.sys.SocketAddr) -> u32 {
+    if loopback(canonical(bind)) { h3wire.PEER_LISTENER_LOOPBACK } else { 0u32 }
+}
+
+fn check_route(addresses: [std.sys.SocketAddr], flags: [u32], rank: u64, source: std.sys.SocketAddr) fails { Remote } {
+    // Only the lower rank dials. A remote caller needs a matching interface.
+    for peer in rank+1..addresses.len() {
+        let addr = addresses[peer]
+        if addr.port() == 0 || !loopback(addr) { continue }
+        if flags[peer] & h3wire.PEER_LISTENER_LOOPBACK != 0 {
+            fail Remote { message: "rank $rank cannot dial loopback-only rank $peer, use a reachable worker interface" }
+        }
+        if source.is_v4() != addr.is_v4() {
+            fail Remote { message: "rank $rank needs a matching address family for local rank $peer" }
+        }
+    }
+}
+
+pub service Route {
+    fn local_address(fd: std.os.Fd) -> std.sys.SocketAddr fails { std.sys.IoError }
+}
+
+fn peer_listens(addresses: [std.sys.SocketAddr], rank: u64, local: std.sys.SocketAddr) -> Vec<h3wire.PeerListen> {
+    let nearby = loopback(addresses[rank])
+    let result = Vec.new<h3wire.PeerListen>()
+    for i in 0..addresses.len() {
+        let addr = addresses[i]
+        if addr.port() == 0 { continue }
+        // Loopback names the recipient itself. A remote rank needs the address
+        // the leader uses on its connection to that rank.
+        let host = if loopback(addr) {
+            if i == rank || (!nearby && i < rank) { continue }
+            if nearby { addr.text() } else { local.with_port(addr.port()).text() }
+        } else { addr.text() }
+        result.push(h3wire.PeerListen { rank: i.to_u32(), address: host })
+    }
+    result
+}
+
+pub fn relay_regions(mut workers: [Worker]) needs { Requests, Route } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(workers.len() > 0 && workers.len() <= 4096)?
+    let addresses = Vec.new<std.sys.SocketAddr>()
+    let flags = Vec.new<u32>()
+    let regions = Vec.new<h3wire.RemoteRegion>()
+    let here = false
+    for i in 0..workers.len() {
+        let info = ready(mut workers[i])?
+        for entry in info.regions {
+            check(entry.owner.to_u64() == i)?
+            regions.push(entry.clone())
+        }
+        let addr = canonical(workers[i].address.with_port(info.listen_port.to_u16()))
+        if addr.port() > 0 && loopback(addr) { here = true }
+        addresses.push(addr)
+        flags.push(workers[i].welcome.capabilities)
+    }
+    // The region bytes are identical for every recipient. Only the listeners
+    // can depend on which interface the leader uses to reach a rank.
+    let payload = h3wire.encode_remote_regions(regions)?
+    let routes = Vec.new<std.sys.SocketAddr>()
+    for i in 0..workers.len() {
+        let mine = addresses[i]
+        let local = if here && !loopback(mine) {
+            let source = canonical(Route.local_address(workers[i].fd)?)
+            check_route(addresses,flags,i,source)?
+            source
+        } else { mine }
+        routes.push(local)
+    }
+    for i in 0..workers.len() {
+        let prefix = h3wire.encode_peer_listens(peer_listens(addresses,i,routes[i]))?
+        send_table_parts(mut workers[i],prefix,payload)?
+    }
+}
+
+pub fn step_shard(mut w: Worker, step: h3wire.StepShard, latents: [u8]) needs { Requests } fails { std.sys.IoError, std.Malformed } {
+    check(w.phase == .Active && latents.len() == w.step_bytes)?
+    w.phase = .Broken
+    Requests.write(w.fd, .StepShard, 0, h3wire.encode_step_shard(step), latents, w.limit)?
+    w.phase = .Waiting
+}
+
+pub fn velocity(mut w: Worker) -> Reply<h3wire.VelocityPart> needs { Requests } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(w.phase == .Waiting)?
+    w.phase = .Broken
+    let body = Requests.read(w.fd, .VelocityPart, 0, w.limit)?
+    let result = h3wire.decode_velocity_part(body)?
+    check(velocity_size(result.value)? == body.len() - result.position)?
+    w.phase = .Active
+    Reply { value: result.value, body, position: result.position }
+}
+
+pub fn close_session(mut w: Worker) needs { Requests } fails { std.sys.IoError, std.Malformed } {
+    check(w.phase == .Active)?
+    w.phase = .Broken
+    Requests.write(w.fd, .CloseSession, 0, [], [], w.limit)?
+    w.phase = .Idle
+}

@@ -1,0 +1,108 @@
+namespace h3reference
+
+pub struct Posterior {
+    mean: h3graph.Buffer, log_scale: h3graph.Buffer, frames: u64, height: u64, width: u64,
+    priv centre: h3graph.Buffer, priv scale: h3graph.Buffer
+}
+
+pub fn latent_frames(frames: u64) -> u64 {
+    if frames == 0 { 0 } else { (frames - 1) / 17 * 5 + 2 }
+}
+
+fn statistics(mut g: h3graph.Graph, name: str, mean: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    if g.has(name) { return vector(mut g, name, 24)? }
+    let shape = g.shape("decoder.proj_out.weight")?
+    if shape.len() != 2 || shape[0] != 768 { fail h3graph.Problem { message: "missing $name" } }
+    let values = if mean { picture_mean() } else { picture_std() }
+    g.floats(1, 24, move values)?
+}
+
+pub fn encode_picture(mut g: h3graph.Graph, pixels: h3graph.Buffer, height: u64, width: u64) -> Posterior fails { h3graph.Problem } {
+    encode(mut g, pixels, 1, height, width, false)?
+}
+
+pub fn encode_clip(mut g: h3graph.Graph, pixels: h3graph.Buffer, frames: u64, height: u64, width: u64) -> Posterior fails { h3graph.Problem } {
+    encode(mut g, pixels, frames, height, width, true)?
+}
+
+pub fn Posterior.outputs(p: Posterior) -> Vec<h3graph.Buffer> {
+    [p.mean, p.log_scale, p.centre, p.scale]
+}
+
+pub fn Posterior.latent(p: Posterior, values: [Vec<f32>], noise: [f32]) -> Vec<f32>
+    needs { h3numeric.HostMath } fails { h3graph.Problem } {
+    let n = p.mean.len()
+    if values.len() != 4 || values[0].len() != n || values[1].len() != n ||
+        values[2].len() != 24 || values[3].len() != 24 || (!noise.is_empty() && noise.len() != n) {
+        fail h3graph.Problem { message: "invalid posterior, channel statistics or noise length" }
+    }
+    let result = Vec.with_capacity<f32>(n)
+    for c in 0..24 {
+        let centre = values[2][c]
+        let scale = values[3][c]
+        if !centre.is_finite() || !scale.is_finite() || scale <= 0.0 {
+            fail h3graph.Problem { message: "invalid latent statistics" }
+        }
+        for i in (c * p.mean.cols)..((c + 1) * p.mean.cols) {
+            let raw = values[0][i]
+            if !noise.is_empty() {
+                let delta = h3numeric.HostMath.exponential(values[1][i]) * noise[i]
+                raw = h3numeric.as_half(raw + delta)
+            }
+            result.push((raw - centre) / scale)
+        }
+    }
+    result
+}
+
+fn encode(mut g: h3graph.Graph, pixels: h3graph.Buffer, frames: u64, height: u64, width: u64, clip: bool) -> Posterior fails { h3graph.Problem } {
+    if frames == 0 || height < 32 || width < 32 || height % 16 != 0 || width % 16 != 0 ||
+        pixels.cols != 3 || pixels.bytes != pixels.len() * 4 || frames > pixels.rows / height / width || frames * height * width != pixels.rows {
+        fail h3graph.Problem { message: "expected FP32 RGB frames with both axes divisible by 16 and at least 32" }
+    }
+    let h = height / 16
+    let w = width / 16
+    let tokens = if clip { latent_frames(frames) } else { 1 }
+    let centre = statistics(mut g, "latents_mean", true)?
+    let scale = statistics(mut g, "latents_std", false)?
+    let net = network(mut g, clip)?
+    let mean = g.empty(24, tokens * h * w)?
+    let log_scale = g.empty(24, mean.cols)?
+    let rows = split(h)
+    let cols = split(w)
+    let th = std.num.min(h, 16)
+    let tw = std.num.min(w, 16)
+    let area = th * tw
+    let map = g.words(blend_map(rows, cols, h, w))?
+    let tiles = rows.len() * cols.len()
+    let chunks = (frames - 1) / 17 + 1
+    for chunk in 0..chunks {
+        let kept = std.num.min(tokens - chunk * 5, 5)
+        let span = 4 * (kept - 1) + 1
+        let batch = std.num.max(1, 1024 / (span * area))
+        let moments = half_buffer(mut g, tiles * kept * area, 48)?
+        if moments.bytes > 4294967295 { fail h3graph.Problem { message: "tile byte offset overflow" } }
+        let first: u64 = 0
+        while first < tiles {
+            let count = std.num.min(batch, tiles - first)
+            let starts = Vec.with_capacity<u32>(3 * count)
+            for i in first..(first + count) {
+                starts.push((chunk * 17).to_u32())
+                starts.push((rows[i / cols.len()].start * 16).to_u32())
+                starts.push((cols[i % cols.len()].start * 16).to_u32())
+            }
+            let offsets = g.words(move starts)?
+            let data = half_buffer(mut g, count * span * area * 256, 16)?
+            g.run("video_encoder_tile_input", [pixels, offsets, data], [data.len().to_u32(), frames.to_u32(),
+                height.to_u32(), width.to_u32(), span.to_u32(), (th * 16).to_u32(), (tw * 16).to_u32(), 16], data.len(), false)?
+            let encoded = forward(mut g, net, Activation { data, frames: span, h: th * 16, w: tw * 16 })?
+            if encoded.rows != count * kept * area { fail h3graph.Problem { message: "invalid moment count" } }
+            g.run("copy_bytes", [encoded, moments], [encoded.bytes.to_u32(), 0, (first * kept * area * 96).to_u32()], encoded.bytes, false)?
+            first += count
+        }
+        let n = kept * h * w * 24
+        g.run("h3_reference_blend", [moments, map, mean, log_scale], [n.to_u32(), (h * w).to_u32(), area.to_u32(),
+            kept.to_u32(), (chunk * 5).to_u32(), mean.cols.to_u32()], n, false)?
+    }
+    Posterior { mean, log_scale, frames: tokens, height: h, width: w, centre, scale }
+}

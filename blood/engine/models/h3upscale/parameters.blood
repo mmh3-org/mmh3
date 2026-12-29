@@ -1,0 +1,29 @@
+namespace h3upscale
+
+// CPU checkpoints use the sum in input order, then add the bias. A tree reduction
+// changes half-precision activations several convolutions later.
+pub fn project(input: [f32], weight: [f32], bias: [f32]) -> Vec<f32> fails { h3graph.Problem } {
+    let width = input.len()
+    if width == 0 || bias.len() == 0 || weight.len() % width != 0 || weight.len() / width != bias.len() {
+        fail h3graph.Problem { message: "invalid upscaler projection" }
+    }
+    let y = Vec.with_capacity<f32>(bias.len())
+    for row in 0..bias.len() {
+        let sum: f32 = 0.0
+        for i in 0..width { sum += weight[row * width + i] * input[i] }
+        y.push(bias[row] + sum)
+    }
+    y
+}
+
+pub fn fold(modulation: [f32], mut weight: Vec<f32>, mut bias: Vec<f32>) fails { h3graph.Problem } {
+    let c = weight.len()
+    if c == 0 || c != bias.len() || modulation.len() != 2 * c {
+        fail h3graph.Problem { message: "invalid upscaler modulation" }
+    }
+    for i in 0..c {
+        let scale = 1.0 + modulation[i]
+        weight[i] *= scale
+        bias[i] = bias[i] * scale + modulation[c + i]
+    }
+}

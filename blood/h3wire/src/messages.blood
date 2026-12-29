@@ -1,0 +1,952 @@
+namespace h3wire
+
+@derive(Copy)
+pub struct Speed {
+    gemm_tops: f32,
+    bandwidth_gbytes: f32,
+    attention_tops: f32,
+}
+
+priv fn put_speed(mut b: std.bytes.Bytes, value: Speed) {
+    b.push_u32_le(std.f32.to_bits(value.gemm_tops))
+    b.push_u32_le(std.f32.to_bits(value.bandwidth_gbytes))
+    b.push_u32_le(std.f32.to_bits(value.attention_tops))
+}
+
+priv fn read_speed(mut r: std.bytes.Reader) -> Speed fails { std.Malformed } {
+    Speed {
+        gemm_tops: std.f32.from_bits(read32(mut r)?),
+        bandwidth_gbytes: std.f32.from_bits(read32(mut r)?),
+        attention_tops: std.f32.from_bits(read32(mut r)?),
+    }
+}
+
+pub struct Checkpoint {
+    role: str,
+    digest: u64,
+}
+
+priv fn put_checkpoint(mut b: std.bytes.Bytes, value: Checkpoint) fails { std.Malformed } {
+    put_string(mut b, value.role)?
+    b.push_u64_le(value.digest)
+}
+
+priv fn read_checkpoint(mut r: std.bytes.Reader) -> Checkpoint fails { std.Malformed } {
+    Checkpoint {
+        role: read_string(mut r)?,
+        digest: read64(mut r)?,
+    }
+}
+
+pub fn encode_checkpoint(value: Checkpoint) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_checkpoint(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_checkpoint(data: [u8]) -> Decoded<Checkpoint> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_checkpoint(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+pub struct Hello {
+    leader: str,
+    token: str,
+    rdma: Vec<[u8; 26]>,
+    protocol: u32,
+    consistent: bool,
+    device: u32,
+}
+
+priv fn put_hello(mut b: std.bytes.Bytes, value: Hello) fails { std.Malformed } {
+    put_string(mut b, value.leader)?
+    put_string(mut b, value.token)?
+    put_addresses(mut b, value.rdma)?
+    b.push_u32_le(value.protocol)
+    b.push_byte(if value.consistent { 1 } else { 0 })
+    b.push_u32_le(value.device)
+}
+
+priv fn read_hello(mut r: std.bytes.Reader) -> Hello fails { std.Malformed } {
+    Hello {
+        leader: read_string(mut r)?,
+        token: read_string(mut r)?,
+        rdma: read_addresses(mut r)?,
+        protocol: if r.remaining() == 0 { 0 } else { read32(mut r)? },
+        consistent: r.remaining() != 0 && read8(mut r)? != 0,
+        device: if r.remaining() == 0 { 0 } else { read32(mut r)? },
+    }
+}
+
+pub fn encode_hello(value: Hello) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_hello(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_hello(data: [u8]) -> Decoded<Hello> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_hello(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+pub struct Welcome {
+    backend: u8,
+    device: str,
+    memory_bytes: u64,
+    capabilities: u32,
+    transports: u32,
+    speed: Option<Speed>,
+    checkpoints: Vec<Checkpoint>,
+    rdma: Vec<[u8; 26]>,
+    protocol: u32,
+    devices: u32,
+    card: u32,
+    process: u64,
+}
+
+priv fn put_welcome(mut b: std.bytes.Bytes, value: Welcome) fails { std.Malformed } {
+    b.push_byte(value.backend)
+    put_string(mut b, value.device)?
+    b.push_u64_le(value.memory_bytes)
+    b.push_u32_le(value.capabilities)
+    b.push_u32_le(value.transports)
+    if value.speed is .Some(speed) {
+        b.push_byte(1)
+        put_speed(mut b, speed)
+    } else { b.push_byte(0) }
+    put_checkpoints(mut b, value.checkpoints)?
+    put_addresses(mut b, value.rdma)?
+    b.push_u32_le(value.protocol)
+    b.push_u32_le(value.devices)
+    b.push_u32_le(value.card)
+    b.push_u64_le(value.process)
+}
+
+priv fn read_welcome(mut r: std.bytes.Reader) -> Welcome fails { std.Malformed } {
+    Welcome {
+        backend: read8(mut r)?,
+        device: read_string(mut r)?,
+        memory_bytes: read64(mut r)?,
+        capabilities: read32(mut r)?,
+        transports: read32(mut r)?,
+        speed: if read8(mut r)? == 0 { .None } else { .Some(read_speed(mut r)?) },
+        checkpoints: read_checkpoints(mut r)?,
+        rdma: read_addresses(mut r)?,
+        protocol: if r.remaining() == 0 { 0 } else { read32(mut r)? },
+        devices: if r.remaining() == 0 { 1 } else { std.num.max(1, read32(mut r)?) },
+        card: if r.remaining() == 0 { 0 } else { read32(mut r)? },
+        process: if r.remaining() == 0 { 0 } else { read64(mut r)? },
+    }
+}
+
+pub fn encode_welcome(value: Welcome) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_welcome(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_welcome(data: [u8]) -> Decoded<Welcome> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_welcome(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+pub struct EncodeText {
+    checkpoint: Checkpoint,
+    ids: Vec<u32>,
+}
+
+priv fn put_encode_text(mut b: std.bytes.Bytes, value: EncodeText) fails { std.Malformed } {
+    put_checkpoint(mut b, value.checkpoint)?
+    put_words(mut b, value.ids)?
+}
+
+priv fn read_encode_text(mut r: std.bytes.Reader) -> EncodeText fails { std.Malformed } {
+    EncodeText {
+        checkpoint: read_checkpoint(mut r)?,
+        ids: read_words(mut r)?,
+    }
+}
+
+pub fn encode_encode_text(value: EncodeText) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_encode_text(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_encode_text(data: [u8]) -> Decoded<EncodeText> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_encode_text(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+@derive(Copy)
+pub struct TextStates {
+    tokens: u64,
+    hidden: u64,
+}
+
+priv fn put_text_states(mut b: std.bytes.Bytes, value: TextStates) {
+    b.push_u64_le(value.tokens)
+    b.push_u64_le(value.hidden)
+}
+
+priv fn read_text_states(mut r: std.bytes.Reader) -> TextStates fails { std.Malformed } {
+    TextStates {
+        tokens: read64(mut r)?,
+        hidden: read64(mut r)?,
+    }
+}
+
+pub fn encode_text_states(value: TextStates) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_text_states(mut b, value)
+    b.into_vec()
+}
+
+pub fn decode_text_states(data: [u8]) -> Decoded<TextStates> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_text_states(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+pub struct DecodeVideo {
+    checkpoint: Checkpoint,
+    chunk: u32,
+    tile_size: u32,
+    tile_overlap: u32,
+    shape: [u32; 4],
+    hand_over: bool,
+}
+
+priv fn put_decode_video(mut b: std.bytes.Bytes, value: DecodeVideo) fails { std.Malformed } {
+    put_checkpoint(mut b, value.checkpoint)?
+    b.push_u32_le(value.chunk)
+    b.push_u32_le(value.tile_size)
+    b.push_u32_le(value.tile_overlap)
+    for extent in value.shape { b.push_u32_le(extent) }
+    b.push_byte(if value.hand_over { 1 } else { 0 })
+}
+
+priv fn read_decode_video(mut r: std.bytes.Reader) -> DecodeVideo fails { std.Malformed } {
+    DecodeVideo {
+        checkpoint: read_checkpoint(mut r)?,
+        chunk: read32(mut r)?,
+        tile_size: read32(mut r)?,
+        tile_overlap: read32(mut r)?,
+        shape: [read32(mut r)?, read32(mut r)?, read32(mut r)?, read32(mut r)?],
+        hand_over: read8(mut r)? != 0,
+    }
+}
+
+pub fn encode_decode_video(value: DecodeVideo) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_decode_video(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_decode_video(data: [u8]) -> Decoded<DecodeVideo> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_decode_video(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+pub struct DecodeAudio {
+    checkpoint: Checkpoint,
+    shape: [u32; 3],
+}
+
+priv fn put_decode_audio(mut b: std.bytes.Bytes, value: DecodeAudio) fails { std.Malformed } {
+    put_checkpoint(mut b, value.checkpoint)?
+    for extent in value.shape { b.push_u32_le(extent) }
+}
+
+priv fn read_decode_audio(mut r: std.bytes.Reader) -> DecodeAudio fails { std.Malformed } {
+    DecodeAudio {
+        checkpoint: read_checkpoint(mut r)?,
+        shape: [read32(mut r)?, read32(mut r)?, read32(mut r)?],
+    }
+}
+
+pub fn encode_decode_audio(value: DecodeAudio) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_decode_audio(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_decode_audio(data: [u8]) -> Decoded<DecodeAudio> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_decode_audio(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+pub struct Samples {
+    shape: Vec<u32>,
+}
+
+priv fn put_samples(mut b: std.bytes.Bytes, value: Samples) fails { std.Malformed } {
+    put_words(mut b, value.shape)?
+}
+
+priv fn read_samples(mut r: std.bytes.Reader) -> Samples fails { std.Malformed } {
+    Samples {
+        shape: read_words(mut r)?,
+    }
+}
+
+pub fn encode_samples(value: Samples) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_samples(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_samples(data: [u8]) -> Decoded<Samples> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_samples(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+@derive(Copy)
+pub struct Frames {
+    frames: u32,
+    height: u32,
+    width: u32,
+}
+
+priv fn put_frames(mut b: std.bytes.Bytes, value: Frames) {
+    b.push_u32_le(value.frames)
+    b.push_u32_le(value.height)
+    b.push_u32_le(value.width)
+}
+
+priv fn read_frames(mut r: std.bytes.Reader) -> Frames fails { std.Malformed } {
+    Frames {
+        frames: read32(mut r)?,
+        height: read32(mut r)?,
+        width: read32(mut r)?,
+    }
+}
+
+pub fn encode_frames(value: Frames) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_frames(mut b, value)
+    b.into_vec()
+}
+
+pub fn decode_frames(data: [u8]) -> Decoded<Frames> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_frames(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+pub struct Canvas {
+    chunk: u32,
+    bytes: u64,
+    remote_address: u64,
+    remote_keys: Vec<u32>,
+    handed: u64,
+}
+
+priv fn put_canvas(mut b: std.bytes.Bytes, value: Canvas) fails { std.Malformed } {
+    b.push_u64_le(value.chunk.to_u64())
+    b.push_u64_le(value.bytes)
+    b.push_u64_le(value.remote_address)
+    put_keys(mut b, value.remote_keys)?
+    b.push_u64_le(value.handed)
+}
+
+priv fn read_canvas(mut r: std.bytes.Reader) -> Canvas fails { std.Malformed } {
+    let chunk = read64(mut r)?
+    if chunk > 0xffffffff { fail std.Malformed { at: r.pos() - 8 } }
+    Canvas {
+        chunk: chunk.to_u32(),
+        bytes: read64(mut r)?,
+        remote_address: read64(mut r)?,
+        remote_keys: read_keys(mut r)?,
+        handed: read64(mut r)?,
+    }
+}
+
+pub fn encode_canvas(value: Canvas) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_canvas(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_canvas(data: [u8]) -> Decoded<Canvas> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_canvas(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+@derive(Copy)
+pub struct SparseSettings {
+    method: u8,
+    tau: f32,
+    vsa_sparsity: f64,
+    start_fraction: f32,
+    min_tokens: u32,
+}
+
+priv fn put_sparse_settings(mut b: std.bytes.Bytes, value: SparseSettings) {
+    b.push_byte(value.method)
+    b.push_u32_le(std.f32.to_bits(value.tau))
+    b.push_u64_le(std.f64.to_bits(value.vsa_sparsity))
+    b.push_u32_le(std.f32.to_bits(value.start_fraction))
+    b.push_u32_le(value.min_tokens)
+}
+
+priv fn read_sparse_settings(mut r: std.bytes.Reader) -> SparseSettings fails { std.Malformed } {
+    SparseSettings {
+        method: read8(mut r)?,
+        tau: std.f32.from_bits(read32(mut r)?),
+        vsa_sparsity: std.f64.from_bits(read64(mut r)?),
+        start_fraction: std.f32.from_bits(read32(mut r)?),
+        min_tokens: read32(mut r)?,
+    }
+}
+
+@derive(Copy)
+pub struct Condition {
+    kind: u8,
+    frame_index: u32,
+    video_shape: [u32; 4],
+    audio_shape: [u32; 3],
+}
+
+priv fn put_condition(mut b: std.bytes.Bytes, value: Condition) {
+    b.push_byte(value.kind)
+    b.push_u32_le(value.frame_index)
+    for extent in value.video_shape { b.push_u32_le(extent) }
+    for extent in value.audio_shape { b.push_u32_le(extent) }
+}
+
+priv fn read_condition(mut r: std.bytes.Reader) -> Condition fails { std.Malformed } {
+    Condition {
+        kind: read8(mut r)?,
+        frame_index: read32(mut r)?,
+        video_shape: [read32(mut r)?, read32(mut r)?, read32(mut r)?, read32(mut r)?],
+        audio_shape: [read32(mut r)?, read32(mut r)?, read32(mut r)?],
+    }
+}
+
+@derive(Copy)
+pub struct Adapter {
+    digest: u64,
+    strength: f32,
+    mode: u8,
+}
+
+priv fn put_adapter(mut b: std.bytes.Bytes, value: Adapter) {
+    b.push_u64_le(value.digest)
+    b.push_u32_le(std.f32.to_bits(value.strength))
+    b.push_byte(value.mode)
+}
+
+priv fn read_adapter(mut r: std.bytes.Reader) -> Adapter fails { std.Malformed } {
+    Adapter {
+        digest: read64(mut r)?,
+        strength: std.f32.from_bits(read32(mut r)?),
+        mode: read8(mut r)?,
+    }
+}
+
+@derive(Copy)
+pub struct ShardSpan {
+    tokens: [u32; 2],
+    heads: [u32; 2],
+}
+
+priv fn put_shard_span(mut b: std.bytes.Bytes, value: ShardSpan) {
+    for extent in value.tokens { b.push_u32_le(extent) }
+    for extent in value.heads { b.push_u32_le(extent) }
+}
+
+priv fn read_shard_span(mut r: std.bytes.Reader) -> ShardSpan fails { std.Malformed } {
+    ShardSpan {
+        tokens: [read32(mut r)?, read32(mut r)?],
+        heads: [read32(mut r)?, read32(mut r)?],
+    }
+}
+
+pub struct OpenSession {
+    checkpoint: Checkpoint,
+    ranks: u32,
+    rank: u32,
+    video_shape: [u32; 4],
+    audio_shape: [u32; 3],
+    context_shape: [u32; 2],
+    shift_video: f32,
+    shift_audio: f32,
+    steps: u32,
+    sparse: SparseSettings,
+    precision: u8,
+    conditions: Vec<Condition>,
+    adapters: Vec<Adapter>,
+    shard: Vec<ShardSpan>,
+    run: u64,
+    processes: Vec<u64>,
+}
+
+priv fn put_open_session(mut b: std.bytes.Bytes, value: OpenSession) fails { std.Malformed } {
+    put_checkpoint(mut b, value.checkpoint)?
+    b.push_u32_le(value.ranks)
+    b.push_u32_le(value.rank)
+    for extent in value.video_shape { b.push_u32_le(extent) }
+    for extent in value.audio_shape { b.push_u32_le(extent) }
+    for extent in value.context_shape { b.push_u32_le(extent) }
+    b.push_u32_le(std.f32.to_bits(value.shift_video))
+    b.push_u32_le(std.f32.to_bits(value.shift_audio))
+    b.push_u32_le(value.steps)
+    put_sparse_settings(mut b, value.sparse)
+    b.push_byte(value.precision)
+    put_conditions(mut b, value.conditions)?
+    put_adapters(mut b, value.adapters)?
+    put_shard_spans(mut b, value.shard)?
+    b.push_u64_le(value.run)
+    put_processes(mut b, value.processes)?
+}
+
+priv fn read_open_session(mut r: std.bytes.Reader) -> OpenSession fails { std.Malformed } {
+    OpenSession {
+        checkpoint: read_checkpoint(mut r)?,
+        ranks: read32(mut r)?,
+        rank: read32(mut r)?,
+        video_shape: [read32(mut r)?, read32(mut r)?, read32(mut r)?, read32(mut r)?],
+        audio_shape: [read32(mut r)?, read32(mut r)?, read32(mut r)?],
+        context_shape: [read32(mut r)?, read32(mut r)?],
+        shift_video: std.f32.from_bits(read32(mut r)?),
+        shift_audio: std.f32.from_bits(read32(mut r)?),
+        steps: read32(mut r)?,
+        sparse: read_sparse_settings(mut r)?,
+        precision: read8(mut r)?,
+        conditions: read_conditions(mut r)?,
+        adapters: read_adapters(mut r)?,
+        shard: read_shard_spans(mut r)?,
+        run: read64(mut r)?,
+        processes: read_processes(mut r)?,
+    }
+}
+
+pub fn encode_open_session(value: OpenSession) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_open_session(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_open_session(data: [u8]) -> Decoded<OpenSession> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_open_session(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+@derive(Copy, Eq)
+pub struct ShardWrite {
+    to: u32,
+    kind: u32,
+    peer: u32,
+    offset: u64,
+    bytes: u64,
+    last: u8,
+}
+
+priv fn put_shard_write(mut b: std.bytes.Bytes, value: ShardWrite) {
+    b.push_u32_le(value.to)
+    b.push_u32_le(value.kind)
+    b.push_u32_le(value.peer)
+    b.push_u64_le(value.offset)
+    b.push_u64_le(value.bytes)
+    b.push_byte(value.last)
+}
+
+priv fn read_shard_write(mut r: std.bytes.Reader) -> ShardWrite fails { std.Malformed } {
+    ShardWrite {
+        to: read32(mut r)?,
+        kind: read32(mut r)?,
+        peer: read32(mut r)?,
+        offset: read64(mut r)?,
+        bytes: read64(mut r)?,
+        last: read8(mut r)?,
+    }
+}
+
+pub fn encode_shard_write(value: ShardWrite) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_shard_write(mut b, value)
+    b.into_vec()
+}
+
+pub fn decode_shard_write(data: [u8]) -> Decoded<ShardWrite> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_shard_write(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+pub struct RemoteRegion {
+    owner: u32,
+    kind: u32,
+    peer: u32,
+    address: u64,
+    bytes: u64,
+    keys: Vec<u32>,
+}
+
+priv fn put_remote_region(mut b: std.bytes.Bytes, value: RemoteRegion) fails { std.Malformed } {
+    b.push_u32_le(value.owner)
+    b.push_u32_le(value.kind)
+    b.push_u32_le(value.peer)
+    b.push_u64_le(value.address)
+    b.push_u64_le(value.bytes)
+    put_keys(mut b, value.keys)?
+}
+
+priv fn read_remote_region(mut r: std.bytes.Reader) -> RemoteRegion fails { std.Malformed } {
+    RemoteRegion {
+        owner: read32(mut r)?,
+        kind: read32(mut r)?,
+        peer: read32(mut r)?,
+        address: read64(mut r)?,
+        bytes: read64(mut r)?,
+        keys: read_keys(mut r)?,
+    }
+}
+
+pub struct PeerLink {
+    peer: u32,
+    addresses: Vec<[u8; 26]>,
+}
+
+priv fn put_peer_link(mut b: std.bytes.Bytes, value: PeerLink) fails { std.Malformed } {
+    b.push_u32_le(value.peer)
+    put_addresses(mut b, value.addresses)?
+}
+
+priv fn read_peer_link(mut r: std.bytes.Reader) -> PeerLink fails { std.Malformed } {
+    PeerLink {
+        peer: read32(mut r)?,
+        addresses: read_addresses(mut r)?,
+    }
+}
+
+pub struct PeerListen {
+    rank: u32,
+    address: str,
+}
+
+priv fn put_peer_listen(mut b: std.bytes.Bytes, value: PeerListen) fails { std.Malformed } {
+    b.push_u32_le(value.rank)
+    put_string(mut b, value.address)?
+}
+
+priv fn read_peer_listen(mut r: std.bytes.Reader) -> PeerListen fails { std.Malformed } {
+    PeerListen {
+        rank: read32(mut r)?,
+        address: read_string(mut r)?,
+    }
+}
+
+pub struct SessionReady {
+    listen_port: u32,
+    regions: Vec<RemoteRegion>,
+}
+
+priv fn put_session_ready(mut b: std.bytes.Bytes, value: SessionReady) fails { std.Malformed } {
+    b.push_u32_le(value.listen_port)
+    put_remote_regions(mut b, value.regions)?
+}
+
+priv fn read_session_ready(mut r: std.bytes.Reader) -> SessionReady fails { std.Malformed } {
+    SessionReady {
+        listen_port: read32(mut r)?,
+        regions: read_remote_regions(mut r)?,
+    }
+}
+
+pub fn encode_session_ready(value: SessionReady) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_session_ready(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_session_ready(data: [u8]) -> Decoded<SessionReady> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_session_ready(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+pub struct SessionTable {
+    listens: Vec<PeerListen>,
+    regions: Vec<RemoteRegion>,
+}
+
+priv fn put_session_table(mut b: std.bytes.Bytes, value: SessionTable) fails { std.Malformed } {
+    put_peer_listens(mut b, value.listens)?
+    put_remote_regions(mut b, value.regions)?
+}
+
+priv fn read_session_table(mut r: std.bytes.Reader) -> SessionTable fails { std.Malformed } {
+    SessionTable {
+        listens: read_peer_listens(mut r)?,
+        regions: read_remote_regions(mut r)?,
+    }
+}
+
+pub fn encode_peer_listens(listens: Vec<PeerListen>) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_peer_listens(mut b, listens)?
+    b.into_vec()
+}
+
+pub fn encode_session_table(value: SessionTable) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_session_table(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_session_table(data: [u8]) -> Decoded<SessionTable> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_session_table(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+pub struct JoinShard {
+    rank: u32,
+    token: str,
+}
+
+priv fn put_join_shard(mut b: std.bytes.Bytes, value: JoinShard) fails { std.Malformed } {
+    b.push_u32_le(value.rank)
+    put_string(mut b, value.token)?
+}
+
+priv fn read_join_shard(mut r: std.bytes.Reader) -> JoinShard fails { std.Malformed } {
+    JoinShard {
+        rank: read32(mut r)?,
+        token: read_string(mut r)?,
+    }
+}
+
+pub fn encode_join_shard(value: JoinShard) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_join_shard(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_join_shard(data: [u8]) -> Decoded<JoinShard> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_join_shard(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+@derive(Copy)
+pub struct StepShard {
+    step: u32,
+    sigma: f32,
+}
+
+priv fn put_step_shard(mut b: std.bytes.Bytes, value: StepShard) {
+    b.push_u32_le(value.step)
+    b.push_u32_le(std.f32.to_bits(value.sigma))
+}
+
+priv fn read_step_shard(mut r: std.bytes.Reader) -> StepShard fails { std.Malformed } {
+    StepShard {
+        step: read32(mut r)?,
+        sigma: std.f32.from_bits(read32(mut r)?),
+    }
+}
+
+pub fn encode_step_shard(value: StepShard) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_step_shard(mut b, value)
+    b.into_vec()
+}
+
+pub fn decode_step_shard(data: [u8]) -> Decoded<StepShard> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_step_shard(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+@derive(Copy)
+pub struct VelocityPart {
+    first_row: u32,
+    last_row: u32,
+    video_values: u64,
+    audio_values: u64,
+}
+
+priv fn put_velocity_part(mut b: std.bytes.Bytes, value: VelocityPart) {
+    b.push_u32_le(value.first_row)
+    b.push_u32_le(value.last_row)
+    b.push_u64_le(value.video_values)
+    b.push_u64_le(value.audio_values)
+}
+
+priv fn read_velocity_part(mut r: std.bytes.Reader) -> VelocityPart fails { std.Malformed } {
+    VelocityPart {
+        first_row: read32(mut r)?,
+        last_row: read32(mut r)?,
+        video_values: read64(mut r)?,
+        audio_values: read64(mut r)?,
+    }
+}
+
+pub fn encode_velocity_part(value: VelocityPart) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_velocity_part(mut b, value)
+    b.into_vec()
+}
+
+pub fn decode_velocity_part(data: [u8]) -> Decoded<VelocityPart> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_velocity_part(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+priv fn put_words(mut b: std.bytes.Bytes, values: Vec<u32>) fails { std.Malformed } {
+    put_count(mut b, values.len())?
+    for item in values { b.push_u32_le(item) }
+}
+
+priv fn read_words(mut r: std.bytes.Reader) -> Vec<u32> fails { std.Malformed } {
+    let n = count(mut r, 4)?
+    let values: Vec<u32> = []
+    for _ in 0..n { values.push(read32(mut r)?) }
+    values
+}
+
+priv fn put_processes(mut b: std.bytes.Bytes, values: Vec<u64>) fails { std.Malformed } {
+    put_count(mut b, values.len())?
+    for item in values { b.push_u64_le(item) }
+}
+
+priv fn read_processes(mut r: std.bytes.Reader) -> Vec<u64> fails { std.Malformed } {
+    let n = count(mut r, 8)?
+    let values: Vec<u64> = []
+    for _ in 0..n { values.push(read64(mut r)?) }
+    values
+}
+
+priv fn put_checkpoints(mut b: std.bytes.Bytes, values: Vec<Checkpoint>) fails { std.Malformed } {
+    put_count(mut b, values.len())?
+    for item in values { put_checkpoint(mut b, item)? }
+}
+
+priv fn read_checkpoints(mut r: std.bytes.Reader) -> Vec<Checkpoint> fails { std.Malformed } {
+    let n = count(mut r, 12)?
+    let values: Vec<Checkpoint> = []
+    for _ in 0..n { values.push(read_checkpoint(mut r)?) }
+    values
+}
+
+priv fn put_conditions(mut b: std.bytes.Bytes, values: Vec<Condition>) fails { std.Malformed } {
+    put_count(mut b, values.len())?
+    for item in values { put_condition(mut b, item) }
+}
+
+priv fn read_conditions(mut r: std.bytes.Reader) -> Vec<Condition> fails { std.Malformed } {
+    let n = count(mut r, 33)?
+    let values: Vec<Condition> = []
+    for _ in 0..n { values.push(read_condition(mut r)?) }
+    values
+}
+
+priv fn put_adapters(mut b: std.bytes.Bytes, values: Vec<Adapter>) fails { std.Malformed } {
+    put_count(mut b, values.len())?
+    for item in values { put_adapter(mut b, item) }
+}
+
+priv fn read_adapters(mut r: std.bytes.Reader) -> Vec<Adapter> fails { std.Malformed } {
+    let n = count(mut r, 13)?
+    let values: Vec<Adapter> = []
+    for _ in 0..n { values.push(read_adapter(mut r)?) }
+    values
+}
+
+priv fn put_shard_spans(mut b: std.bytes.Bytes, values: Vec<ShardSpan>) fails { std.Malformed } {
+    put_count(mut b, values.len())?
+    for item in values { put_shard_span(mut b, item) }
+}
+
+priv fn read_shard_spans(mut r: std.bytes.Reader) -> Vec<ShardSpan> fails { std.Malformed } {
+    let n = count(mut r, 16)?
+    let values: Vec<ShardSpan> = []
+    for _ in 0..n { values.push(read_shard_span(mut r)?) }
+    values
+}
+
+priv fn put_remote_regions(mut b: std.bytes.Bytes, values: Vec<RemoteRegion>) fails { std.Malformed } {
+    put_count(mut b, values.len())?
+    for item in values { put_remote_region(mut b, item)? }
+}
+
+priv fn read_remote_regions(mut r: std.bytes.Reader) -> Vec<RemoteRegion> fails { std.Malformed } {
+    let n = count(mut r, 29)?
+    let values: Vec<RemoteRegion> = []
+    for _ in 0..n { values.push(read_remote_region(mut r)?) }
+    values
+}
+
+pub fn encode_remote_regions(value: Vec<RemoteRegion>) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_remote_regions(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_remote_regions(data: [u8]) -> Decoded<Vec<RemoteRegion>> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_remote_regions(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+priv fn put_peer_links(mut b: std.bytes.Bytes, values: Vec<PeerLink>) fails { std.Malformed } {
+    put_count(mut b, values.len())?
+    for item in values { put_peer_link(mut b, item)? }
+}
+
+priv fn read_peer_links(mut r: std.bytes.Reader) -> Vec<PeerLink> fails { std.Malformed } {
+    let n = count(mut r, 5)?
+    let values: Vec<PeerLink> = []
+    for _ in 0..n { values.push(read_peer_link(mut r)?) }
+    values
+}
+
+pub fn encode_peer_links(value: Vec<PeerLink>) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    put_peer_links(mut b, value)?
+    b.into_vec()
+}
+
+pub fn decode_peer_links(data: [u8]) -> Decoded<Vec<PeerLink>> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let value = read_peer_links(mut r)?
+    Decoded { value, position: r.pos() }
+}
+
+priv fn put_peer_listens(mut b: std.bytes.Bytes, values: Vec<PeerListen>) fails { std.Malformed } {
+    put_count(mut b, values.len())?
+    for item in values { put_peer_listen(mut b, item)? }
+}
+
+priv fn read_peer_listens(mut r: std.bytes.Reader) -> Vec<PeerListen> fails { std.Malformed } {
+    let n = count(mut r, 8)?
+    let values: Vec<PeerListen> = []
+    for _ in 0..n { values.push(read_peer_listen(mut r)?) }
+    values
+}
+
+priv fn put_keys(mut b: std.bytes.Bytes, values: Vec<u32>) fails { std.Malformed } {
+    if values.len() > RDMA_PATHS { fail std.Malformed { at: b.len() } }
+    b.push_byte(values.len().to_u8())
+    for item in values { b.push_u32_le(item) }
+}
+
+priv fn read_keys(mut r: std.bytes.Reader) -> Vec<u32> fails { std.Malformed } {
+    let n = paths(mut r)?
+    let values: Vec<u32> = []
+    for _ in 0..n { values.push(read32(mut r)?) }
+    values
+}

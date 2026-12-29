@@ -1,0 +1,63 @@
+namespace h3wire
+
+pub struct Tensor {
+    name: str,
+    dtype: str,
+    shape: Vec<u64>,
+    start: u64,
+    end: u64,
+}
+
+@overflow(wrap)
+pub fn mix(mut hash: u64, data: [u8]) {
+    for byte in data {
+        hash = (hash ^ byte.to_u64()) * 0x100000001b3
+    }
+}
+
+priv fn mix_number(mut hash: u64, number: u64) {
+    let data: [u8; 8] = [0; 8]
+    let x = number
+    for i in 0..8 {
+        data[i] = (x & 255).to_u8()
+        x = x >> 8
+    }
+    mix(mut hash, data)
+}
+
+pub const DIGEST_START: u64 = 0xcbf29ce484222325
+
+pub fn mix_tensor(mut hash: u64, name: str, dtype: str, shape: [u64], start: u64, end: u64) {
+    mix(mut hash, name)
+    mix(mut hash, dtype)
+    for extent in shape { mix_number(mut hash, extent) }
+    mix_number(mut hash, start)
+    mix_number(mut hash, end)
+}
+
+pub fn digest(tensors: [Tensor]) -> u64 {
+    let hash = DIGEST_START
+    for t in tensors {
+        mix_tensor(mut hash, t.name, t.dtype, t.shape, t.start, t.end)
+    }
+    hash
+}
+
+pub fn elements(shape: [u32]) -> u64 fails { std.Malformed } {
+    for extent in shape {
+        if extent == 0 { return 0 }
+    }
+    let total: u64 = 1
+    for extent in shape {
+        if total > std.u64.MAX / extent.to_u64() { fail std.Malformed { at: 0 } }
+        total *= extent.to_u64()
+    }
+    total
+}
+
+pub fn condition_values(value: Condition) -> u64 fails { std.Malformed } {
+    let video = elements(value.video_shape)?
+    let audio = elements(value.audio_shape)?
+    if video > std.u64.MAX - audio { fail std.Malformed { at: 0 } }
+    video + audio
+}

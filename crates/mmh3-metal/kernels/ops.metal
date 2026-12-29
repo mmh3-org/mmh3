@@ -22,6 +22,24 @@ kernel void convert_float(device const uchar *x [[buffer(0)]], device float *y [
         y[i] = load_value(x, i + p[2], p[1]);
 }
 
+kernel void scaled_half_weight(device const uchar *x [[buffer(0)]], device half *y [[buffer(1)]],
+                               constant uint *p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < p[0])
+        y[i] = half(load_value(x, i, p[1]) * as_type<float>(p[2]));
+}
+
+// The product reads [output, tap, input]. The checkpoint stores [output, input, tap].
+kernel void pack_convolution_weight(device const uchar *x [[buffer(0)]],
+                                    device half *y [[buffer(1)]], constant uint *p [[buffer(2)]],
+                                    uint i [[thread_position_in_grid]]) {
+    if (i >= p[0])
+        return;
+    const uint channel = i % p[3], row = i / p[3];
+    const uint tap = p[4] - p[5] + row % p[5];
+    const uint source = (row / p[5] * p[2] + channel) * p[4] + tap;
+    y[i] = channel < p[2] ? half(load_value(x, source, p[1])) : half(0);
+}
+
 kernel void binary_op(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]],
                       device float *y [[buffer(2)]], constant uint *p [[buffer(3)]],
                       uint i [[thread_position_in_grid]]) {
@@ -426,6 +444,65 @@ ATTENTION(64)
 ATTENTION(128)
 ATTENTION(256)
 #undef ATTENTION
+
+// Each SIMD group streams the keys in order for four independent queries.
+// Keep neighbouring groups on one head so they can reuse the same cache lines.
+kernel void attention_unmasked_128(device const float *q [[buffer(0)]],
+                                   device const float *k [[buffer(1)]],
+                                   device const float *v [[buffer(2)]],
+                                   device float *o [[buffer(3)]], constant uint *p [[buffer(4)]],
+                                   uint group [[threadgroup_position_in_grid]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint simd [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint ROWS = 4, LANES = 32, D = 128, COLS = D / LANES;
+    const uint heads = p[1], kv_heads = p[2], queries = p[5];
+    const uint blocks = (queries - 1) / (8 * ROWS) + 1;
+    const uint row = ((group % blocks) * 8 + simd) * ROWS;
+    if (row >= queries)
+        return;
+
+    const uint window = group / blocks / heads, head = (group / blocks) % heads;
+    const uint kh = head / (heads / kv_heads);
+    const size_t first = ((size_t(window) * queries + row) * heads + head) * D + lane;
+    const size_t start = (size_t(window) * p[0] * kv_heads + kh) * D + lane;
+    const float scale = rsqrt(float(p[3]));
+    float query[ROWS][COLS], acc[ROWS][COLS], maximum[ROWS], total[ROWS];
+    for (uint i = 0; i < ROWS; ++i) {
+        for (uint c = 0; c < COLS; ++c) {
+            query[i][c] = row + i < queries ? q[first + i * heads * D + c * LANES] : 0;
+            acc[i][c] = 0;
+        }
+        maximum[i] = -INFINITY;
+        total[i] = 0;
+    }
+
+    for (uint t = 0; t < p[0]; ++t) {
+        float key[COLS], value[COLS], scores[ROWS];
+        for (uint c = 0; c < COLS; ++c) {
+            const size_t offset = start + size_t(t) * kv_heads * D + c * LANES;
+            key[c] = k[offset];
+            value[c] = v[offset];
+        }
+        for (uint i = 0; i < ROWS; ++i) {
+            float dot = 0;
+            for (uint c = 0; c < COLS; ++c)
+                dot += query[i][c] * key[c];
+            scores[i] = simd_sum(dot) * scale;
+        }
+        for (uint i = 0; i < ROWS; ++i) {
+            float next = max(maximum[i], scores[i]), correction = exp(maximum[i] - next);
+            float probability = exp(scores[i] - next);
+            for (uint c = 0; c < COLS; ++c)
+                acc[i][c] = acc[i][c] * correction + probability * value[c];
+            total[i] = total[i] * correction + probability;
+            maximum[i] = next;
+        }
+    }
+    for (uint i = 0; i < ROWS && row + i < queries; ++i) {
+        for (uint c = 0; c < COLS; ++c)
+            o[first + i * heads * D + c * LANES] = acc[i][c] / total[i];
+    }
+}
 // im2col rows of sequences of p[1] samples, p[2] channels each, for a kernel of p[3] taps p[4]
 // apart that steps p[5] samples a row over p[6] samples of zero padding, giving p[7] rows a
 // sequence. The rows start at output row p[8], so that a long signal's go a slice at a time.
@@ -597,8 +674,18 @@ kernel void video_write_frames(device const float *canvas [[buffer(0)]],
     out[(c * p[3] + p[7] + f) * plane + pixel] = clamp(value * scale[c] + mean[c], 0.0f, 1.0f);
 }
 
+// A row's value at `c`, or with `gated` SwiGLU of its gate at `c` and its up half at `cols` + `c`,
+// as the swiglu kernel computes it.
+float gated_value(device const float *row, uint c, uint cols, uint gated) {
+    if (!gated)
+        return row[c];
+    const float gate = row[c];
+    return gate / (1 + exp(-gate)) * row[cols + c];
+}
+
 // One group per activation row. Normalizing before conversion avoids FP16 overflow
-// and gives INT8 a symmetric per-token scale. All-zero rows use unit scale.
+// and gives INT8 a symmetric per-token scale. All-zero rows use unit scale. With p[2],
+// computes SwiGLU of the row's two halves before packing (matching swiglu + pack_linear_input).
 kernel void pack_linear_input(device const float *x [[buffer(0)]],
                               device uchar *packed [[buffer(1)]],
                               device float *scales [[buffer(2)]], constant uint *p [[buffer(3)]],
@@ -606,11 +693,24 @@ kernel void pack_linear_input(device const float *x [[buffer(0)]],
                               uint tid [[thread_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]],
                               uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint PLAIN_KEEP = 16;
     threadgroup float maxima[8];
-    const uint cols = p[0];
-    float maximum = 0;
-    for (uint j = tid; j < cols; j += 256)
-        maximum = max(maximum, abs(x[row * cols + j]));
+    const uint cols = p[0], gated = p[2];
+    device const float *in = x + size_t(row) * size_t(cols) * (gated ? 2 : 1);
+    const bool kept = cols <= PLAIN_KEEP * 256;
+    float v[PLAIN_KEEP], maximum = 0;
+    if (kept) {
+        _Pragma("clang loop unroll(full)") for (uint k = 0; k < PLAIN_KEEP; ++k) {
+            const uint j = tid + k * 256;
+            if (j >= cols)
+                continue;
+            v[k] = gated_value(in, j, cols, gated);
+            maximum = max(maximum, abs(v[k]));
+        }
+    } else {
+        for (uint j = tid; j < cols; j += 256)
+            maximum = max(maximum, abs(gated_value(in, j, cols, gated)));
+    }
     maximum = simd_max(maximum);
     if (lane == 0)
         maxima[sg] = maximum;
@@ -619,13 +719,29 @@ kernel void pack_linear_input(device const float *x [[buffer(0)]],
     const float scale = maximum == 0 ? 1.0f : maximum;
     if (tid == 0)
         scales[row] = p[1] ? scale / 127.0f : scale;
-    for (uint j = tid; j < cols; j += 256) {
-        const uint i = row * cols + j;
-        const float normalized = x[i] / scale;
-        if (p[1])
-            ((device char *)packed)[i] = char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
-        else
-            ((device half *)packed)[i] = half(normalized);
+    if (kept) {
+        _Pragma("clang loop unroll(full)") for (uint k = 0; k < PLAIN_KEEP; ++k) {
+            const uint j = tid + k * 256;
+            if (j >= cols)
+                continue;
+            const size_t i = size_t(row) * size_t(cols) + j;
+            const float normalized = v[k] / scale;
+            if (p[1])
+                ((device char *)packed)[i] =
+                    char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
+            else
+                ((device half *)packed)[i] = half(normalized);
+        }
+    } else {
+        for (uint j = tid; j < cols; j += 256) {
+            const size_t i = size_t(row) * size_t(cols) + j;
+            const float normalized = gated_value(in, j, cols, gated) / scale;
+            if (p[1])
+                ((device char *)packed)[i] =
+                    char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
+            else
+                ((device half *)packed)[i] = half(normalized);
+        }
     }
 }
 
@@ -789,15 +905,6 @@ void hadamard_registers(thread float *x, uint lane) {
         x[j] *= 1.0f / 16.0f;
 }
 
-// A row's value at `c`, or with `gated` SwiGLU of its gate at `c` and its up half at `cols` + `c`,
-// as the swiglu kernel computes it.
-float gated_value(device const float *row, uint c, uint cols, uint gated) {
-    if (!gated)
-        return row[c];
-    const float gate = row[c];
-    return gate / (1 + exp(-gate)) * row[cols + c];
-}
-
 // hadamard and pack_linear_input in one pass over a row: the first pass rotates each block to find
 // the row's maximum, and the second rotates it again to pack it rather than keeping the row. With
 // p[2] = 1 the rows are an MLP's gate and up halves, 2 × p[0] values, and SwiGLU of them is what
@@ -815,16 +922,17 @@ void pack_value(device uchar *packed, uint i, float value, float scale, bool int
         ((device half *)packed)[i] = half(normalized);
 }
 
-kernel void rotate_pack_linear_input(device const float *x [[buffer(0)]],
-                                     device uchar *packed [[buffer(1)]],
-                                     device float *scales [[buffer(2)]],
-                                     constant uint *p [[buffer(3)]],
-                                     uint row [[threadgroup_position_in_grid]],
-                                     uint simd [[simdgroup_index_in_threadgroup]],
-                                     uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float maxima[8];
-    const uint cols = p[0], blocks = cols / 256, gated = p[2];
-    device const float *in = x + row * cols * (gated ? 2 : 1);
+float rotated_input(device const uchar *x, uint start, uint i, uint cols, bool gated, uint type) {
+    if (type == 0)
+        return gated_value((device const float *)x + start, i, cols, gated);
+    return load_value(x, start + i, type);
+}
+
+void rotate_pack(device const uchar *x, device uchar *packed, device float *scales, uint row,
+                 uint simd, uint lane, uint cols, bool int8, bool gated, uint type,
+                 threadgroup float *maxima) {
+    const uint blocks = cols / 256;
+    const uint start = row * cols * (gated ? 2 : 1);
     const bool kept = blocks <= 8 * ROTATE_BLOCKS;
     float v[ROTATE_BLOCKS][8], maximum = 0;
     if (kept) {
@@ -833,7 +941,7 @@ kernel void rotate_pack_linear_input(device const float *x [[buffer(0)]],
             if (block >= blocks)
                 continue;
             _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j) v[k][j] =
-                gated_value(in, block * 256 + j * 32 + lane, cols, gated);
+                rotated_input(x, start, block * 256 + j * 32 + lane, cols, gated, type);
             hadamard_registers(v[k], lane);
             _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j) maximum =
                 max(maximum, abs(v[k][j]));
@@ -842,7 +950,7 @@ kernel void rotate_pack_linear_input(device const float *x [[buffer(0)]],
         for (uint block = simd; block < blocks; block += 8) {
             float w[8];
             for (uint j = 0; j < 8; ++j)
-                w[j] = gated_value(in, block * 256 + j * 32 + lane, cols, gated);
+                w[j] = rotated_input(x, start, block * 256 + j * 32 + lane, cols, gated, type);
             hadamard_registers(w, lane);
             for (uint j = 0; j < 8; ++j)
                 maximum = max(maximum, abs(w[j]));
@@ -855,25 +963,48 @@ kernel void rotate_pack_linear_input(device const float *x [[buffer(0)]],
     maximum = simd_max(lane < 8 ? maxima[lane] : 0.0f);
     const float scale = maximum == 0 ? 1.0f : maximum;
     if (simd == 0 && lane == 0)
-        scales[row] = p[1] ? scale / 127.0f : scale;
+        scales[row] = int8 ? scale / 127.0f : scale;
     if (kept) {
         _Pragma("clang loop unroll(full)") for (uint k = 0; k < ROTATE_BLOCKS; ++k) {
             const uint block = simd + k * 8;
             if (block >= blocks)
                 continue;
             _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j)
-                pack_value(packed, row * cols + block * 256 + j * 32 + lane, v[k][j], scale, p[1]);
+                pack_value(packed, row * cols + block * 256 + j * 32 + lane, v[k][j], scale, int8);
         }
     } else {
         for (uint block = simd; block < blocks; block += 8) {
             float w[8];
             for (uint j = 0; j < 8; ++j)
-                w[j] = gated_value(in, block * 256 + j * 32 + lane, cols, gated);
+                w[j] = rotated_input(x, start, block * 256 + j * 32 + lane, cols, gated, type);
             hadamard_registers(w, lane);
             for (uint j = 0; j < 8; ++j)
-                pack_value(packed, row * cols + block * 256 + j * 32 + lane, w[j], scale, p[1]);
+                pack_value(packed, row * cols + block * 256 + j * 32 + lane, w[j], scale, int8);
         }
     }
+}
+
+kernel void rotate_pack_linear_input(device const float *x [[buffer(0)]],
+                                     device uchar *packed [[buffer(1)]],
+                                     device float *scales [[buffer(2)]],
+                                     constant uint *p [[buffer(3)]],
+                                     uint row [[threadgroup_position_in_grid]],
+                                     uint simd [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float maxima[8];
+    rotate_pack((device const uchar *)x, packed, scales, row, simd, lane, p[0], p[1], p[2], 0,
+                maxima);
+}
+
+// Read checkpoint rows in their stored precision or write a rank's rows directly into the exchange.
+kernel void rotate_pack_int8(device const uchar *x [[buffer(0)]],
+                             device uchar *packed [[buffer(1)]], device float *scales [[buffer(2)]],
+                             constant uint *p [[buffer(3)]],
+                             uint row [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float maxima[8];
+    rotate_pack(x, packed + p[2], scales, row, simd, lane, p[0], true, false, p[1], maxima);
 }
 
 // The 256-value blocks of a row a SIMD group of add_norm_pack keeps: rows of up to 6,144 values.

@@ -1,0 +1,103 @@
+namespace h3lead
+
+pub fn same_version(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi && a.len == b.len &&
+        a.modified.ns == b.modified.ns && a.changed.ns == b.changed.ns
+}
+
+// A replacement at the same path must not pair one model's schedule with another's digest.
+linear struct Source { fd: std.os.Fd, header: h3file.Index, version: std.sys.Stat }
+
+fn Source.open(path: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let fd = std.sys.Fs.open(path,.Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let version = std.sys.Fs.stat_fd(fd)?
+    let header = checkpoint_from(fd)?
+    Source { fd: move fd, header: move header, version }
+}
+
+fn Source.close(move s: Source) needs { std.sys.Fs } {
+    let Source { fd, .. } = move s
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn Source.fingerprint(s: Source) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    fingerprint(s.fd,s.header,s.version)?
+}
+
+pub fn identify(path: str) -> (u64, std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path,.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd)?
+    let header = h3file.read_header(fd)?
+    (fingerprint(fd,header,before)?,before)
+}
+
+fn fingerprint(fd: std.os.Fd, header: h3file.Index, before: std.sys.Stat) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let hash = h3wire.DIGEST_START
+    for t in header.tensors {
+        let start = t.offset - header.data_offset
+        h3wire.mix_tensor(mut hash,t.name,t.dtype,t.shape,start,start+t.length)
+    }
+    // Protocol 5 samples the middle of at most 32 tensors. The digest is
+    // shared across machines, whereas a local cache must notice small edits too.
+    let stride = std.num.max(1u64,(header.tensors.len()+31)/32)
+    let data = std.bytes.Bytes.with_capacity(64)
+    let index: u64 = 0
+    while index < header.tensors.len() {
+        let t = header.tensors[index]
+        if t.length >= 64 {
+            let at = t.offset+t.length/2-32
+            data.clear()
+            if std.sys.Fs.read_at(fd,at,64,mut data)? != 64 { fail std.Malformed { at } }
+            h3wire.mix(mut hash,data.view_of())
+        }
+        index += stride
+    }
+    if !same_version(before, std.sys.Fs.stat_fd(fd)?) { fail std.Malformed { at: 0 } }
+    hash
+}
+
+pub fn wire_floats(data: [f32]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(data.len()*4)
+    for x in data { bytes.push_u32_le(x.to_bits()) }
+    bytes.into_vec()
+}
+
+pub fn from_wire(bytes: [u8]) -> Vec<f32> fails { h3net.Remote } {
+    if bytes.len()%4 != 0 { fail h3net.Remote { message: "incomplete float payload" } }
+    let v = Vec.with_capacity<f32>(bytes.len()/4)
+    for i in 0..(bytes.len()/4) {
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bytes,i*4))
+        if !x.is_finite() { fail h3net.Remote { message: "non-finite model input" } }
+        v.push(x)
+    }
+    v
+}
+
+test "a tensor digest uses relative file offsets and middle samples" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("test.safetensors")?
+        let values = Vec.filled<f32>(32,1.0)
+        let tensor = h3file.F32Tensor { name: "key", shape: [32], values: values.clone() }
+        h3file.write_f32(path,[tensor.clone()],[])?
+        let (first,version) = identify(path)?
+        let known = h3wire.digest([h3wire.Tensor { name: "key",dtype: "F32",shape: [32],start: 0,end: 128 }])
+        h3wire.mix(mut known, wire_floats(values[8..24]))
+        assert first == known
+        h3file.write_f32(path,[tensor.clone()],[("metadata","ignored")])?
+        let (second,newer) = identify(path)?
+        assert second == first && !same_version(newer,version)
+        let stale = Source.open(path)?
+        defer Source.close(move stale)
+        let changed: Option<u64> = try fingerprint(stale.fd,stale.header,version)
+        assert changed.is_none()
+        tensor.values[17] = -1.0
+        h3file.write_f32(path,[move tensor],[])?
+        let (third,_) = identify(path)?
+        assert third != first
+    }
+}

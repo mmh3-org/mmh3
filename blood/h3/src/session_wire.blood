@@ -1,0 +1,247 @@
+namespace h3
+
+priv fn ramp(mut x: f32, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        x += 0.5
+        out.push(x)
+    }
+    out
+}
+
+priv fn sample_session() -> (h3layout.GenerationShape,Vec<f32>,h3lead.Conditions) fails { h3graph.Problem, std.Malformed } {
+    let x: f32 = -100.0
+    let prompt = ramp(mut x, 3*5120)
+    let c = h3lead.Conditions {
+        keyframes: [
+            h3layout.KeyframeShape { frame_index: 0, latent_frames: 1, audio_frames: 0 },
+            h3layout.KeyframeShape { frame_index: 21, latent_frames: 1, audio_frames: 3 },
+        ],
+        references: [
+            .Picture { latent_height: 4, latent_width: 2 },
+            .Video { latent_frames: 2, latent_height: 2, latent_width: 6, audio_frames: 2 },
+            .Video { latent_frames: 2, latent_height: 2, latent_width: 2, audio_frames: 0 },
+            .Audio { audio_frames: 5 },
+        ],
+    }
+    c.rows.push(h3lead.video_rows(ramp(mut x, 24*8), 4, 24)?)
+    c.rows.push(h3lead.video_rows(ramp(mut x, 24*8), 4, 24)?)
+    c.rows.push(h3lead.audio_rows(ramp(mut x, 64*3), 32)?)
+    c.rows.push(h3lead.video_rows(ramp(mut x, 24*8), 2, 24)?)
+    let clip = h3lead.video_rows(ramp(mut x, 24*24), 6, 24)?
+    c.rows.push(h3lead.audio_rows(ramp(mut x, 64*2), 32)?)
+    c.rows.push(move clip)
+    c.rows.push(h3lead.video_rows(ramp(mut x, 24*8), 2, 24)?)
+    c.rows.push(h3lead.audio_rows(ramp(mut x, 64*5), 32)?)
+    (h3layout.GenerationShape.new(64, 32, 22)?, move prompt, move c)
+}
+
+priv fn sample_request(shape: h3layout.GenerationShape, tokens: u32, named: Vec<h3wire.Condition>) -> h3wire.OpenSession {
+    h3wire.OpenSession {
+        checkpoint: h3wire.Checkpoint { role: "dit", digest: 1 }, ranks: 1, rank: 0,
+        video_shape: [24, shape.latent_frames.to_u32(), (shape.height/16).to_u32(), (shape.width/16).to_u32()],
+        audio_shape: [if shape.frames == 1 { 0 } else { 32 }, 2, shape.audio_frames.to_u32()],
+        context_shape: [tokens, 5120], shift_video: 1.0, shift_audio: 1.0, steps: 1,
+        sparse: h3wire.SparseSettings { method: 0, tau: 0.0, vsa_sparsity: 0.0, start_fraction: 0.0, min_tokens: 0 },
+        precision: 0, conditions: named.clone(), adapters: [], shard: [], run: 0, processes: []
+    }
+}
+
+fn sample_denoiser() -> Denoiser fails { h3graph.Problem, std.Malformed } {
+    let (_,prompt,conditions) = sample_session()?
+    let model = h3lead.Model { heads: 1, head_dim: 1, width: 1, layers: 1, refiners: 0, rank: 1, grid: 1,
+        video_cols: 96, audio_cols: 32, text_cols: 5120, table: [], freq: [], sigmas: [] }
+    Denoiser { base: h3graph.Graph.new(), model, grid: h3sampler.Schedule { video: [1.0,0.0], audio: [1.0,0.0] },
+        text: prompt, tokens: 3, conditions, keep: true, gated: true }
+}
+
+test "a worker releases every input and schedule between sessions" {
+    let dit = sample_denoiser()?
+    dit.clear_request()
+    assert dit.tokens == 0 && dit.text.is_empty()
+    assert dit.grid.video.is_empty() && dit.grid.audio.is_empty()
+    assert dit.conditions.keyframes.is_empty() && dit.conditions.references.is_empty()
+    assert dit.conditions.rows.is_empty() && dit.conditions.modalities.is_empty()
+    assert dit.keep && dit.gated && dit.model.text_cols == 5120
+}
+
+test "a worker binds the sampled files and adapter roles to each session" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/diffusion_models")?
+        std.sys.Fs.make_dir_all("$root/patches")?
+        let dit = tmp.join("diffusion_models/model.safetensors")?
+        let extra = tmp.join("patches/extra.safetensors")?
+        h3file.write_f32(dit,[h3file.F32Tensor { name: "base",shape: [1],values: [1.0] }],[])?
+        h3file.write_f32(extra,[h3file.F32Tensor { name: "patch",shape: [1],values: [2.0] }],[])?
+        let shape = h3layout.GenerationShape.new(64,32,22)?
+        let request = sample_request(shape,3,[])
+        request.checkpoint = h3wire.Checkpoint { role: "dit.h3",digest: h3lead.identify(dit)?.0 }
+        request.sparse.method = h3wire.DENSE
+        let (_,plain) = session_options(root,request,shape)?
+        let adapter = h3wire.Adapter { digest: h3lead.identify(extra)?.0,strength: 1.0,mode: h3wire.ADAPTER }
+        request.adapters = [adapter]
+        let (o,patch) = session_options(root,request,shape)?
+        assert !same_model(plain,patch) && same_model(patch,model_identity(o)?)
+        request.adapters[0].strength = 0.5
+        let (tuned,lora) = session_options(root,request,shape)?
+        assert !same_model(patch,lora) && same_model(lora,model_identity(tuned)?)
+        request.adapters[0].strength = 0.25
+        let (_,weaker) = session_options(root,request,shape)?
+        assert !same_model(lora,weaker)
+        request.adapters = [adapter]
+        request.steps = 4
+        let (_,other) = session_options(root,request,h3layout.GenerationShape.new(96,64,39)?)?
+        assert same_model(patch,other)
+        // The wire digest does not sample the payload of this four-byte tensor.
+        h3file.write_f32(extra,[h3file.F32Tensor { name: "patch",shape: [1],values: [3.0] }],[])?
+        let (_,replaced) = session_options(root,request,shape)?
+        assert file_change(patch.files) != .Unchanged && !same_model(patch,replaced)
+        std.sys.Fs.remove(extra)?
+        assert (try session_options(root,request,shape)).is_err()
+    }
+}
+
+priv fn refused(request: h3wire.OpenSession, data: [u8]) -> bool {
+    let result = try h3lead.decode_session_inputs(request, data)
+    result.is_err()
+}
+
+test "session inputs match the Rust payload and return unchanged" {
+    let (shape, prompt, c) = sample_session()?
+    for tagged in [false, true] {
+        if tagged { c.modalities = [.Text, .Video, .Audio] }
+        let (named, data) = h3lead.encode_session_inputs(shape, prompt, c)?
+        let hash = h3wire.DIGEST_START
+        h3wire.mix(mut hash, data)
+        assert data.len() == 69379
+        let rust: u64 = if tagged { 0x244ee09dae4f489b } else { 0x8c41ff204783fe6b }
+        assert hash == rust
+        assert named[0].kind == 0 && named[0].video_shape == [24,1,2,4] && named[0].audio_shape == [0,0,0]
+        assert named[1].kind == 0 && named[1].frame_index == 21
+        assert named[1].video_shape == [24,1,2,4] && named[1].audio_shape == [32,2,3]
+        assert named[2].kind == 1 && named[2].video_shape == [24,1,4,2] && named[2].audio_shape == [0,0,0]
+        assert named[3].kind == 2 && named[3].video_shape == [24,2,2,6] && named[3].audio_shape == [32,2,2]
+        assert named[4].kind == 2 && named[4].video_shape == [24,2,2,2] && named[4].audio_shape == [0,0,0]
+        assert named[5].kind == 3 && named[5].video_shape == [0,0,0,0] && named[5].audio_shape == [32,2,5]
+        let (s, context, back) = h3lead.decode_session_inputs(sample_request(shape, 3, named), data)?
+        assert s.width == 64 && s.height == 32 && s.frames == 22 && s.latent_frames == 7 && s.audio_frames == shape.audio_frames
+        assert context == prompt && back.rows == c.rows && back.modalities == c.modalities
+        assert back.keyframes == c.keyframes && back.references == c.references
+        assert back.layout(s, 3)?.has_conditions()
+    }
+}
+
+test "references sent before keyframes still pack after them" {
+    let shape = h3layout.GenerationShape.new(64, 32, 5)?
+    let x: f32 = 0.0
+    let prompt = ramp(mut x, 5120)
+    let sound = ramp(mut x, 64)
+    let frame = ramp(mut x, 24*8)
+    let data = h3lead.wire_floats(prompt)
+    data.push(1)
+    data.append_copy(h3lead.wire_floats(sound))
+    data.append_copy(h3lead.wire_floats(frame))
+    let named: Vec<h3wire.Condition> = [
+        h3wire.Condition { kind: h3wire.REFERENCE_AUDIO, frame_index: 0, video_shape: [0,0,0,0], audio_shape: [32,2,1] },
+        h3wire.Condition { kind: h3wire.KEYFRAME, frame_index: 4, video_shape: [24,1,2,4], audio_shape: [0,0,0] },
+    ]
+    let (s, _, c) = h3lead.decode_session_inputs(sample_request(shape, 1, named), data)?
+    assert c.rows == [h3lead.video_rows(frame, 4, 24)?, h3lead.audio_rows(sound, 32)?]
+    assert c.layout(s, 1)?.has_conditions()
+}
+
+test "session shapes recover images and every clip length" {
+    let still = h3lead.session_shape([24,1,4,2], [0,2,0])?
+    assert still.frames == 1 && still.width == 32 && still.height == 64 && still.audio_frames == 0
+    for frames in [5u64, 22, 124, 362] {
+        let shape = h3layout.GenerationShape.new(96, 64, frames)?
+        let back = h3lead.session_shape([24,shape.latent_frames.to_u32(),4,6], [32,2,shape.audio_frames.to_u32()])?
+        assert back.frames == frames && back.width == 96 && back.height == 64 && back.audio_frames == shape.audio_frames
+    }
+}
+
+test "malformed sessions are refused before their shapes are trusted" {
+    let (shape, prompt, c) = sample_session()?
+    let (named, data) = h3lead.encode_session_inputs(shape, prompt, c)?
+    let good = sample_request(shape, 3, named)
+    assert !refused(good, data)
+    for n in [0u64, 1, 61439, 61440, 61442, 61443, 61444, data.len()-4, data.len()-1] { assert refused(good, data[..n]) }
+    let long = data.clone()
+    long.push(0)
+    assert refused(good, long)
+    let tag = data.clone()
+    tag[61441] = 3
+    assert refused(good, tag)
+    for at in [0u64, 61443] {
+        let infinite = data.clone()
+        infinite[at+2] = 128
+        infinite[at+3] = 127
+        assert refused(good, infinite)
+    }
+
+    let big: u32 = 4294967295
+    let videos: Vec<[u32; 4]> = [[23,7,2,4],[24,0,2,4],[24,6,2,4],[24,7,3,4],[24,7,2,5],[24,7,0,4],[24,big,big,big],[24,7,65534,65534]]
+    for v in videos {
+        let r = sample_request(shape, 3, named)
+        r.video_shape = v
+        assert refused(r, data)
+    }
+    let sounds: Vec<[u32; 3]> = [[0,2,0],[32,1,37],[32,2,36],[31,2,37],[32,2,big],[big,big,big]]
+    for a in sounds {
+        let r = sample_request(shape, 3, named)
+        r.audio_shape = a
+        assert refused(r, data)
+    }
+    let contexts: Vec<[u32; 2]> = [[0,5120],[3,5119],[4,5120],[big,5120],[big,big]]
+    for n in contexts {
+        let r = sample_request(shape, 3, named)
+        r.context_shape = n
+        assert refused(r, data)
+    }
+
+    let first = named[0]
+    let bad: Vec<h3wire.Condition> = [
+        h3wire.Condition { kind: 4, ..first },
+        h3wire.Condition { frame_index: 22, ..first },
+        h3wire.Condition { video_shape: [24,1,4,2], ..first },
+        h3wire.Condition { video_shape: [12,2,2,4], ..first },
+        h3wire.Condition { video_shape: [24,1,1,8], ..first },
+        h3wire.Condition { video_shape: [24,big,big,big], ..first },
+        h3wire.Condition { video_shape: [big,big,big,big], ..first },
+        h3wire.Condition { video_shape: [24,16777216,2,4], ..first },
+        h3wire.Condition { audio_shape: [32,2,big], ..first },
+        h3wire.Condition { kind: h3wire.REFERENCE_AUDIO, ..first },
+        h3wire.Condition { kind: h3wire.REFERENCE_VIDEO, video_shape: [0,0,0,0], ..first },
+        h3wire.Condition { kind: h3wire.REFERENCE_PICTURE, video_shape: [24,2,2,2], ..first },
+    ]
+    for item in bad {
+        let r = sample_request(shape, 3, named)
+        r.conditions[0] = item
+        assert refused(r, data)
+    }
+}
+
+test "inconsistent conditions are refused before sending" {
+    let (shape, prompt, c) = sample_session()?
+    let short = try h3lead.encode_session_inputs(shape, prompt[1..], c)
+    assert short.is_err()
+    let tags = c.clone()
+    tags.modalities = [.Text]
+    let untagged = try h3lead.encode_session_inputs(shape, prompt, tags)
+    assert untagged.is_err()
+    let missing = c.clone()
+    let _ = missing.rows.pop()?
+    let few = try h3lead.encode_session_inputs(shape, prompt, missing)
+    assert few.is_err()
+    let extra = c.clone()
+    extra.rows.push([])
+    let many = try h3lead.encode_session_inputs(shape, prompt, extra)
+    assert many.is_err()
+    let odd = c.clone()
+    odd.references[0] = .Picture { latent_height: 8, latent_width: 1 }
+    let partial = try h3lead.encode_session_inputs(shape, prompt, odd)
+    assert partial.is_err()
+}

@@ -1,0 +1,269 @@
+namespace h3linear
+
+pub fn max_stack_rows(g: h3graph.Graph, name: str) -> u64 fails { h3graph.Problem } {
+    let key = "${name}.weight"
+    if g.kind(key)? != "I8" { return 0 }
+    let s = g.shape(key)?
+    if s.len() != 2 || s[0] == 0 || s[1] == 0 || s[0] > 2147483647 / s[1] || !int8_fits(s[1]) { return 0 }
+    let widest = std.num.max(s[0], s[1])
+    let down = "lora.${name}.down"
+    if g.has(down) {
+        let adapter = g.shape(down)?
+        if adapter.len() != 2 { return 0 }
+        widest = std.num.max(widest, adapter[0])
+    }
+    2147483647 / widest
+}
+
+pub fn can_stack_rows(g: h3graph.Graph, name: str, rows: u64) -> bool fails { h3graph.Problem } {
+    rows > 0 && rows <= max_stack_rows(g, name)?
+}
+
+fn matrix(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let key = "${name}.weight"
+    let w = g.weight(key)?
+    if g.shape(key)?.len() < 2 || w.cols != x.cols || x.bytes != x.len() * 4 {
+        fail h3graph.Problem { message: "$name input shape mismatch" }
+    }
+    w
+}
+
+fn vector(mut g: h3graph.Graph, key: str, n: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let v = g.vector(key)?
+    if v.cols != n { fail h3graph.Problem { message: "$key has the wrong size" } }
+    v
+}
+
+fn finish(mut g: h3graph.Graph, name: str, w: h3graph.Buffer) -> Finish fails { h3graph.Problem } {
+    let f = Finish {}
+    if w.bytes == w.len() { f.scales = .Some(vector(mut g, "${name}.weight_scale", w.rows)?) }
+    if g.has("${name}.bias") { f.bias = .Some(vector(mut g, "${name}.bias", w.rows)?) }
+    f
+}
+
+fn adapter(g: h3graph.Graph, name: str, inputs: u64, outputs: u64) -> Option<(str, str)> fails { h3graph.Problem } {
+    let down = "lora.${name}.down"
+    let up = "lora.${name}.up"
+    if !g.has(down) && !g.has(up) { return .None }
+    let a = g.shape(down)?
+    let b = g.shape(up)?
+    if a.len() != 2 || b.len() != 2 || a[1] != inputs || b[1] != a[0] || b[0] != outputs {
+        fail h3graph.Problem { message: "LoRA does not fit $name" }
+    }
+    .Some((move down, move up))
+}
+
+fn addend(mut g: h3graph.Graph, x: h3graph.Buffer, down: str, up: str, mode: Precision) -> h3graph.Buffer fails { h3graph.Problem } {
+    if mode == .Fp32 || mode == .MpsFp16 {
+        let d = g.array(down)?
+        let u = g.array(up)?
+        let mid = g.matmul(x, d)?
+        let result = g.matmul(mid, u)?
+        let scale = g.spec(up)?.scale
+        if scale == 1.0 { return result }
+        return g.unary(result, 0, scale)?
+    }
+    let d = half_weight(mut g, down)?
+    let u = half_weight(mut g, up)?
+    let mid = lora_half(mut g, x, d)?
+    lora_half(mut g, mid, u)?
+}
+
+fn packed_down(mut g: h3graph.Graph, p: Packed, down: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let q = pack_down(mut g, down)?
+    product(mut g, p, q.values, Finish { scales: .Some(q.scales) })?
+}
+
+fn packed_finish(mut g: h3graph.Graph, p: Packed, name: str, w: h3graph.Buffer) -> Finish fails { h3graph.Problem } {
+    let f = finish(mut g, name, w)?
+    if adapter(g, name, w.cols, w.rows)? is .Some((down, up)) {
+        if p.precision == .MpsFp16 {
+            f.addend = .Some(addend(mut g, p.original ?? fail h3graph.Problem { message: "LoRA requires uncompressed rows" }, down, up, p.precision)?)
+        } else {
+            f.mid = .Some(packed_down(mut g, p, down)?)
+            f.up = .Some(half_weight(mut g, up)?)
+        }
+    }
+    f
+}
+
+fn check_packed_weight(g: h3graph.Graph, name: str, w: h3graph.Buffer, cols: u64) fails { h3graph.Problem } {
+    if w.cols != cols || w.bytes != w.len() || g.kind("${name}.weight")? != "I8" {
+        fail h3graph.Problem { message: "invalid packed INT8 layer $name" }
+    }
+}
+
+fn packed_projection(mut g: h3graph.Graph, p: Packed, name: str, w: h3graph.Buffer, gated: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    check_packed_weight(g, name, w, p.values.cols)?
+    let f = packed_finish(mut g, p, name, w)?
+    f.gated = gated && p.precision == .Int8 && w.rows % 32 == 0
+    let out = product(mut g, p, w, f)?
+    if gated && !f.gated { return gate(mut g, out)? }
+    out
+}
+
+pub fn prepacked(mut g: h3graph.Graph, p: Packed, name: str, gated: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let w = g.weight("${name}.weight")?
+    if gated && w.rows % 2 != 0 {
+        fail h3graph.Problem { message: "mismatched packed projection $name" }
+    }
+    packed_projection(mut g, p, name, w, gated)?
+}
+
+// Both kernels load whole tiles. Leave the graph untouched if we need the separate path.
+priv fn qkv_fits(g: h3graph.Graph, m: u64, k: u64, name: str, layout: QkvLayout, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, angles: Option<h3graph.Buffer>) -> bool fails { h3graph.Problem } {
+    let dim = layout.dim()
+    if heads == 0 || heads > 2147483647 / (3 * dim) || m < 64 || k == 0 || k % 256 != 0 || !int8_fits(k) { return false }
+    let width = heads * dim
+    // The unfused DWD projection falls back to FP32 when the combined output exceeds signed indexing.
+    let stride = if layout == .Interleaved64 { 3 * width } else { width }
+    if width % 128 != 0 || m > 2147483647 / k || m > 2147483647 / stride || 3 * width > 2147483647 / k ||
+        q_norm.len() != dim || k_norm.len() != dim || q_norm.bytes != dim * 4 || k_norm.bytes != dim * 4 { return false }
+    if angles is .Some(a) {
+        if a.rows != m || a.cols > dim / 2 || a.bytes != a.len() * 4 { return false }
+    }
+    let key = "${name}.weight"
+    if g.kind(key)? != "I8" { return false }
+    let shape = g.shape(key)?
+    shape.len() == 2 && shape[0] == 3 * width && shape[1] == k && g.spec(key)?.bytes == 3 * width * k
+}
+
+priv fn finish_qkv(mut g: h3graph.Graph, p: Packed, name: str, layout: QkvLayout, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    let w = g.weight("${name}.weight")?
+    let f = packed_finish(mut g, p, name, w)?
+    .Some(qkv_product(mut g, p, w, f, layout, heads, q_norm, k_norm, epsilon, angles)?)
+}
+
+/// Q, K and V as normalised and rotated [rows, heads * 128] FP16 matrices from one dispatch, or
+/// .None with nothing appended when the shapes or precision do not allow it. Call only where the
+/// device library has `mpp_int8_qkv_inside`.
+pub fn prepacked_qkv(mut g: h3graph.Graph, p: Packed, name: str, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    packed_qkv(mut g, p, name, .Planar128, heads, q_norm, k_norm, epsilon, angles)?
+}
+
+/// Prepacked projection with weights in [heads, 3, 64] order. Requires mpp_int8_qkv_per_head_64.
+pub fn prepacked_interleaved_qkv(mut g: h3graph.Graph, p: Packed, name: str, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    packed_qkv(mut g, p, name, .Interleaved64, heads, q_norm, k_norm, epsilon, angles)?
+}
+
+priv fn packed_qkv(mut g: h3graph.Graph, p: Packed, name: str, layout: QkvLayout, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    if p.precision != .Int8 || !qkv_fits(g, p.values.rows, p.values.cols, name, layout, heads, q_norm, k_norm, angles)? { return .None }
+    finish_qkv(mut g, p, name, layout, heads, q_norm, k_norm, epsilon, angles)?
+}
+
+priv fn plain_qkv(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, layout: QkvLayout, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    if x.bytes != x.len() * 4 || !qkv_fits(g, x.rows, x.cols, name, layout, heads, q_norm, k_norm, angles)? { return .None }
+    let p = pack(mut g, x, .Int8)?
+    finish_qkv(mut g, p, name, layout, heads, q_norm, k_norm, epsilon, angles)?
+}
+
+/// `prepacked_qkv` for rows that have not been packed yet.
+pub fn project_qkv(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    plain_qkv(mut g, x, name, .Planar128, heads, q_norm, k_norm, epsilon, angles)?
+}
+
+/// As project_qkv for weights arranged as [heads, 3, 64]. Requires mpp_int8_qkv_per_head_64.
+pub fn project_interleaved_qkv(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, heads: u64, q_norm: h3graph.Buffer,
+    k_norm: h3graph.Buffer, epsilon: f32, angles: Option<h3graph.Buffer>)
+    -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    plain_qkv(mut g, x, name, .Interleaved64, heads, q_norm, k_norm, epsilon, angles)?
+}
+
+pub fn project(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, precision: Precision, gated: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let w = matrix(mut g, x, name)?
+    let kind = g.kind("${name}.weight")?
+    if gated && w.rows % 2 != 0 { fail h3graph.Problem { message: "$name requires equal halves" } }
+    let mode = precision
+    if kind == "I8" {
+        let width = if gated && mode == .Int8 && w.rows % 32 == 0 { w.rows / 2 } else { w.rows }
+        if x.len() > 2147483647 || w.len() > 2147483647 || x.rows * width > 2147483647 ||
+            (mode == .Int8 && !int8_fits(x.cols)) { mode = .Fp32 }
+        if mode != .Fp32 {
+            let p = pack(mut g, x, mode)?
+            return packed_projection(mut g, p, name, w, gated)?
+        }
+    }
+    let code: u32 = match kind {
+        "F32" => 0
+        "F16" => 1
+        "BF16" => 2
+        "I8" => 3
+        _ => fail h3graph.Problem { message: "unsupported projection type $kind" }
+    }
+    let f = finish(mut g, name, w)?
+    if adapter(g, name, w.cols, w.rows)? is .Some((down, up)) {
+        f.addend = .Some(addend(mut g, x, down, up, mode)?)
+    }
+    let y = if code == 3 { rotate(mut g, x)? } else { x }
+    let out = if code == 0 { g.matmul(y, w)? } else { slabs(mut g, y, w, code, false)? }
+    if f.scales is .Some(s) { out = g.mul(out, s)? }
+    if f.bias is .Some(b) { out = g.add(out, b)? }
+    if f.addend is .Some(a) { out = g.add(out, a)? }
+    if gated { return gate(mut g, out)? }
+    out
+}
+
+pub fn linear(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    project(mut g, x, name, .Int8, false)?
+}
+
+/// Projections of the same rows share the INT8 rotation and row scales.
+pub fn linear_many(mut g: h3graph.Graph, x: h3graph.Buffer, names: [str]) -> Vec<h3graph.Buffer> fails { h3graph.Problem } {
+    let packed: Option<Packed> = .None
+    let outputs = Vec.with_capacity<h3graph.Buffer>(names.len())
+    for name in names {
+        if !can_stack_rows(g, name, x.rows)? {
+            outputs.push(linear(mut g, x, name)?)
+            continue
+        }
+        if packed.is_none() { packed = .Some(pack(mut g, x, .Int8)?) }
+        if packed is .Some(p) { outputs.push(prepacked(mut g, p, name, false)?) }
+    }
+    move outputs
+}
+
+pub fn swiglu(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    project(mut g, x, name, .Int8, true)?
+}
+
+pub fn linear_fp16(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let key = "${name}.weight"
+    let kind = g.kind(key)?
+    if (kind != "F16" && kind != "BF16") || g.has("lora.${name}.up") || g.has("lora.${name}.down") {
+        fail h3graph.Problem { message: "$name requires plain FP16 or BF16 matrix weights" }
+    }
+    let _ = matrix(mut g,x,name)?
+    let w = half_weight(mut g,key)?
+    let p = pack_rows(mut g, x, .Fp16, .Plain)?
+    let f = finish(mut g, name, w)?
+    product(mut g, p, w, f)?
+}
+
+pub fn linear_gated(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let key = "${name}.weight"
+    if g.kind(key)? == "I8" && x.len() <= 2147483647 && int8_fits(x.cols / 2) {
+        let w = g.weight(key)?
+        if g.shape(key)?.len() < 2 || x.cols != 2 * w.cols {
+            fail h3graph.Problem { message: "$name gated input shape mismatch" }
+        }
+        if w.len() <= 2147483647 && x.rows * w.rows <= 2147483647 {
+            let p = pack_rows(mut g, x, .Int8, .GatedRotate)?
+            return packed_projection(mut g, p, name, w, false)?
+        }
+    }
+    let y = gate(mut g, x)?
+    linear(mut g, y, name)?
+}

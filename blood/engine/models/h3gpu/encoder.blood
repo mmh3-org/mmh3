@@ -1,0 +1,59 @@
+namespace h3gpu
+
+// Cache the complete stack or stream it. A growing set of individual token
+// rows must never displace a layer, the sampler or a decoder.
+fn Cache.accepts(c: Cache, key: str) -> bool {
+    !c.layers_only || key.starts_with("layers.")
+}
+
+fn Cache.encoder_limit(c: Cache, g: h3graph.Graph, room: u64, sampler: u64, reserve: u64, media: u64) -> Option<u64> {
+    let protected = std.num.max(sampler,reserve)
+    if protected > room || media > room-protected { return .None }
+    let limit = room-protected-media
+    if c.demand(g,limit).is_none() { return .None }
+    .Some(limit)
+}
+
+fn keep_layers(spare: u64, media: u64, encoder: u64) -> bool {
+    media <= spare && encoder <= spare-media
+}
+
+pub fn Weights.encoder_stats(w: Weights) -> (u64,u64,u64) {
+    (w.encoder.bytes,w.encoder.hits,w.encoder.reads)
+}
+
+pub fn Weights.available(w: Weights,d: Device) -> u64 needs { Gpu } fails { h3graph.Problem } {
+    if d.ctx != w.ctx { fail h3graph.Problem { message: "wrong device for resident weights" } }
+    let data = d.memory()?
+    h3graph.working_set(data[0],data[1],w.encoder.bytes,d.budget)
+}
+
+test "encoder retention is all or nothing after the sampler and media reservations" {
+    let g = h3graph.Graph.new()
+    let _ = g.bind(1,64,64,.Checkpoint { file: 7, offset: 0, key: "layers.0.w" })?
+    let _ = g.bind(1,64,64,.Checkpoint { file: 7, offset: 0, key: "layers.0.w" })?
+    let _ = g.bind(1,64,64,.Checkpoint { file: 7, offset: 64, key: "layers.1.w" })?
+    let _ = g.bind(1,16,16,.Checkpoint { file: 7, offset: 128, key: "embed_tokens.weight" })?
+    let _ = g.bind(1,32,32,.Checkpoint { file: 7, offset: 144, key: "visual.weight" })?
+    let layers = Cache { buffers: Map.new(), keep: true, layers_only: true }
+    assert layers.demand(g,128) == .Some(128)
+    assert layers.demand(g,127).is_none()
+    assert layers.encoder_limit(g,200,56,64,8) == .Some(128)
+    assert layers.encoder_limit(g,199,56,64,8).is_none()
+    assert layers.encoder_limit(g,199,64,56,8).is_none()
+    assert layers.encoder_limit(g,200,std.u64.MAX,0,8).is_none()
+    layers.buffers.insert((7,0,64),1)
+    layers.bytes = 64
+    assert layers.encoder_limit(g,200,64,0,8) == .Some(128)
+    assert layers.encoder_limit(g,199,64,0,8).is_none()
+    let other = Cache { buffers: Map.new(), keep: true }
+    assert other.demand(g,176) == .Some(176)
+}
+
+test "new graph space takes priority over optional language layers" {
+    assert keep_layers(144,112,32)
+    assert !keep_layers(143,112,32)
+    assert !keep_layers(144,113,32)
+    assert !keep_layers(144,1000,1)
+    assert !keep_layers(0,0,1)
+}

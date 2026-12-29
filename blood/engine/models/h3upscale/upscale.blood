@@ -1,0 +1,85 @@
+namespace h3upscale
+
+pub struct Plan {
+    output: h3graph.Buffer
+    residuals: Vec<str>
+}
+
+fn blocks(mut g: h3graph.Graph, prefix: str, input: h3graph.Buffer, clip: Clip, width: u64, mut residuals: Vec<str>) -> h3graph.Buffer fails { h3graph.Problem } {
+    let x = input
+    let c = x.cols
+    let index: u64 = 0
+    loop {
+        let name = "$prefix.$index"
+        let temporal = g.has("$name.dwconv.weight")
+        let residual = g.has("$name.in_layers.2.weight")
+        if !temporal && !residual { break }
+        if temporal && residual { fail h3graph.Problem { message: "ambiguous block $name" } }
+        if temporal {
+            let key = "$name.dwconv.weight"
+            let s = g.shape(key)?
+            if s.len() != 5 { fail h3graph.Problem { message: "wrong rank for $key" } }
+            let k = s[2]
+            let y = norm(mut g, "$name.norm", x, false)?
+            let w = array(mut g, key, [c, 1, k, 1, 1])?
+            let b = array(mut g, "$name.dwconv.bias", [c])?
+            let z = halves(mut g, x.rows, c)?
+            g.run("latent_upscaler_temporal", [y, w, b, z],
+                [x.len().to_u32(), (clip.h * clip.w).to_u32(), c.to_u32(), clip.t.to_u32(), k.to_u32()], x.len(), false)?
+            x = conv(mut g, "$name.pwconv", z, clip, c, c, .Some(x))?
+        } else {
+            let y = norm(mut g, "$name.in_layers.0", x, false)?
+            let inner = conv(mut g, "$name.in_layers.2", y, clip, c, c, .None)?
+            if projection_width(g, "$name.emb_layers.1", width)? != 2 * c {
+                fail h3graph.Problem { message: "invalid modulation for $name" }
+            }
+            residuals.push(name.clone())
+            let z = norm(mut g, "$name.out_norm", inner, true)?
+            x = conv(mut g, "$name.out_layers.2", z, clip, c, c, .Some(x))?
+        }
+        index += 1
+    }
+    if index == 0 { fail h3graph.Problem { message: "missing $prefix" } }
+    for key in g.tensors.keys() {
+        if key.starts_with("$prefix.") {
+            let parts = key.split(".")
+            if (std.num.parse_u64(parts[1]) ?? index) >= index {
+                fail h3graph.Problem { message: "missing or incomplete block $prefix.$index" }
+            }
+        }
+    }
+    x
+}
+
+pub fn upscale(mut g: h3graph.Graph, latent: h3graph.Buffer, frames: u64, height: u64, width: u64) -> Plan fails { h3graph.Problem } {
+    let n = extent(24, frames, height, width)?
+    if height < 2 || width < 2 || latent.rows != 24 || latent.cols != n / 24 || latent.bytes != n * 4 {
+        fail h3graph.Problem { message: "expected a planar FP32 H3 latent of at least 2 by 2" }
+    }
+    let shape = g.shape("conv_in.weight")?
+    if shape.len() != 5 { fail h3graph.Problem { message: "invalid input convolution" } }
+    let c = shape[0]
+    if c == 0 || c % 32 != 0 || c > 1024 || (c < 256 && 256 % c != 0) {
+        fail h3graph.Problem { message: "unsupported group normalisation width $c" }
+    }
+    let small = Clip { t: frames, h: height, w: width }
+    let large = Clip { t: frames, h: 2 * height, w: 2 * width }
+    let count = extent(c, frames, large.h, large.w)?
+    let hidden_width = projection_width(g, "embed.0", 1)?
+    let embedding = projection_width(g, "embed.2", hidden_width)?
+    let residuals = Vec.new<str>()
+    let stats = g.floats(2, 24, statistics())?
+    let rows = halves(mut g, latent.cols, 32)?
+    g.run("h3_upscale_rows", [latent, stats, rows], [rows.len().to_u32(), rows.rows.to_u32()], rows.len(), false)?
+    let start = conv(mut g, "conv_in", rows, small, 24, c, .None)?
+    let hidden = blocks(mut g, "in_blocks", start, small, embedding, mut residuals)?
+    let resized = halves(mut g, count / c, c)?
+    g.run("latent_upscaler_resize", [hidden, resized],
+        [count.to_u32(), height.to_u32(), width.to_u32(), c.to_u32(), large.h.to_u32(), large.w.to_u32()], count, false)?
+    let enlarged = blocks(mut g, "out_blocks", resized, large, embedding, mut residuals)?
+    let normalised = norm(mut g, "norm_out", enlarged, false)?
+    let output = conv(mut g, "conv_out", normalised, large, c, 24, .None)?
+    let result = g.empty(24, output.rows)?
+    g.run("h3_upscale_latent", [output, stats, result], [output.len().to_u32(), output.rows.to_u32()], output.len(), false)?
+    Plan { output: result, residuals: move residuals }
+}

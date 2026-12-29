@@ -13,7 +13,7 @@ use crate::direct_file::{DIRECT_ALIGNMENT, DirectFile};
 use crate::safetensors::{DType, SafeTensors, TensorInfo};
 use std::alloc::{Layout, alloc, dealloc};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Tensors of a unit start at multiples of this, which every kernel's vector loads accept.
 pub const UNIT_ALIGNMENT: usize = 256;
@@ -22,7 +22,7 @@ pub const UNIT_ALIGNMENT: usize = 256;
 const STAGING_BYTES: usize = 64 << 20;
 /// Threads that read a unit into place. One thread leaves most of the bandwidth of the page cache,
 /// and of an SSD that serves several reads at once, unused.
-const READ_THREADS: usize = 8;
+const DEFAULT_READ_THREADS: usize = 8;
 /// The most bytes one read into place asks for, so that the threads share a large tensor.
 const READ_BYTES: usize = 16 << 20;
 /// Pieces closer than this are read in one pass rather than seeking over the gap.
@@ -166,6 +166,7 @@ impl Unit {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Files {
     paths: Vec<PathBuf>,
+    identities: Vec<u64>,
 }
 
 impl Files {
@@ -176,20 +177,25 @@ impl Files {
     /// The piece of `file` that holds `tensor`.
     pub fn piece(&mut self, file: &SafeTensors, tensor: &TensorInfo) -> Piece {
         Piece {
-            file: self.index(file.path()),
+            file: self.index(file),
             offset: file.file_offset(tensor),
             bytes: tensor.byte_count(),
         }
     }
 
-    fn index(&mut self, path: &Path) -> usize {
-        match self.paths.iter().position(|known| known == path) {
-            Some(index) => index,
-            None => {
-                self.paths.push(path.to_owned());
-                self.paths.len() - 1
-            }
+    fn index(&mut self, file: &SafeTensors) -> usize {
+        let id = file.local_identity();
+        if let Some(index) = self
+            .paths
+            .iter()
+            .zip(&self.identities)
+            .position(|(path, &version)| version == id && path == file.path())
+        {
+            return index;
         }
+        self.paths.push(file.path().to_owned());
+        self.identities.push(id);
+        self.paths.len() - 1
     }
 }
 
@@ -229,10 +235,11 @@ unsafe impl Send for AlignedBuffer {}
 
 /// Reads units from their checkpoints with direct reads, so that a unit read at every step leaves
 /// nothing in the page cache. Where the files take reads at any offset, several threads read each
-/// tensor straight into its place; a file that takes only aligned reads goes through a staging
-/// buffer.
+/// tensor straight into its place. A file that takes only aligned reads goes through a staging
+/// buffer. The in-place reader honours MMH3_READ_WORKERS, including the calling thread.
 pub struct UnitReader {
     files: Vec<DirectFile>,
+    threads: usize,
     /// Allocated only when some file takes only aligned reads.
     staging: Option<AlignedBuffer>,
 }
@@ -247,18 +254,44 @@ struct Wanted {
     position: usize,
 }
 
+fn reader_threads(value: Option<&std::ffi::OsStr>, available: usize) -> io::Result<usize> {
+    let requested = match value {
+        None => DEFAULT_READ_THREADS,
+        Some(value) => value
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=64).contains(n))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "MMH3_READ_WORKERS must be between 1 and 64",
+                )
+            })?,
+    };
+    Ok(requested.min(available))
+}
+
 impl UnitReader {
     pub fn new(files: &Files) -> io::Result<Self> {
+        let threads = reader_threads(
+            std::env::var_os("MMH3_READ_WORKERS").as_deref(),
+            std::thread::available_parallelism().map_or(1, usize::from),
+        )?;
         let files: Vec<DirectFile> = files
             .paths
             .iter()
-            .map(|path| DirectFile::open(path))
+            .zip(&files.identities)
+            .map(|(path, &id)| DirectFile::open_version(path, id))
             .collect::<io::Result<_>>()?;
         let staging = files
             .iter()
             .any(DirectFile::is_direct)
             .then(|| AlignedBuffer::new(STAGING_BYTES));
-        Ok(UnitReader { files, staging })
+        Ok(UnitReader {
+            files,
+            staging,
+            threads,
+        })
     }
 
     /// Reads `unit` into `destination`, laid out as the unit says. The files are those the reader
@@ -283,7 +316,7 @@ impl UnitReader {
         }
         match self.staging.as_mut() {
             Some(staging) => Self::read_staged(&self.files, staging, unit, destination),
-            None => Self::read_in_place(&self.files, unit, destination, READ_BYTES),
+            None => Self::read_in_place(&self.files, unit, destination, READ_BYTES, self.threads),
         }
     }
 
@@ -294,6 +327,7 @@ impl UnitReader {
         unit: &Unit,
         destination: &mut [u8],
         read_bytes: usize,
+        threads: usize,
     ) -> io::Result<()> {
         // (file, offset in the file, offset in the unit, bytes), joined where they continue.
         let mut runs: Vec<(usize, u64, usize, usize)> = Vec::new();
@@ -339,35 +373,36 @@ impl UnitReader {
         // Taken from the end, so the files are read from their starts.
         reads.sort_by_key(|read| std::cmp::Reverse((read.0, read.1)));
 
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |threads| threads.get())
-            .min(READ_THREADS)
-            .min(reads.len());
+        let read = |(file, offset, place): (usize, u64, &mut [u8])| {
+            if files[file].read_at(offset, place)? != place.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the checkpoint is shorter than its header says",
+                ));
+            }
+            Ok(())
+        };
+        let threads = threads.min(reads.len());
+        if threads <= 1 {
+            return reads.into_iter().rev().try_for_each(read);
+        }
+
         let reads = std::sync::Mutex::new(reads);
+        let cancel = |_: &io::Error| reads.lock().unwrap().clear();
+        let drain = || -> io::Result<()> {
+            loop {
+                let Some(part) = reads.lock().unwrap().pop() else {
+                    return Ok(());
+                };
+                read(part).inspect_err(cancel)?;
+            }
+        };
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads)
-                .map(|_| {
-                    scope.spawn(|| -> io::Result<()> {
-                        loop {
-                            let Some((file, offset, place)) = reads.lock().unwrap().pop() else {
-                                return Ok(());
-                            };
-                            let result = match files[file].read_at(offset, place) {
-                                Ok(read) if read == place.len() => Ok(()),
-                                Ok(_) => Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "the checkpoint is shorter than its header says",
-                                )),
-                                Err(error) => Err(error),
-                            };
-                            if result.is_err() {
-                                reads.lock().unwrap().clear();
-                                return result;
-                            }
-                        }
-                    })
-                })
-                .collect();
+            let workers = (1..threads)
+                .map(|_| std::thread::Builder::new().spawn_scoped(scope, drain))
+                .collect::<io::Result<Vec<_>>>()
+                .inspect_err(cancel)?;
+            drain()?;
             workers
                 .into_iter()
                 .try_for_each(|worker| worker.join().expect("a reader thread panicked"))
@@ -474,6 +509,7 @@ pub fn give_up_order(count: usize) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn write_checkpoint(path: &Path, tensors: &[(&str, &[u8])]) {
         let mut header = String::from("{");
@@ -496,6 +532,45 @@ mod tests {
             contents.extend_from_slice(bytes);
         }
         std::fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn a_reader_never_substitutes_a_replacement_checkpoint() {
+        let path = std::env::temp_dir().join(format!("mmh3-plan-{}", std::process::id()));
+        let next = path.with_extension("new");
+        write_checkpoint(&path, &[("x", &[1, 2, 3, 4])]);
+        let file = SafeTensors::open(&path).unwrap();
+        let mut files = Files::default();
+        let x = file.get("x").unwrap();
+        let piece = files.piece(&file, x);
+        assert_eq!(piece.file, files.piece(&file, x).file);
+        let mut reader = UnitReader::new(&files).unwrap();
+        let mut unit = Unit::new("layer");
+        unit.insert(
+            "x",
+            DType::U8,
+            vec![4],
+            vec![piece],
+            Arrangement::Contiguous,
+        );
+
+        write_checkpoint(&next, &[("x", &[5, 6, 7, 8])]);
+        std::fs::rename(next, &path).unwrap();
+        let mut out = vec![0; unit.bytes()];
+        reader.read(&unit, &mut out).unwrap();
+        assert_eq!(out[..4], [1, 2, 3, 4]);
+        assert!(
+            matches!(UnitReader::new(&files), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+        );
+
+        let newer = SafeTensors::open(&path).unwrap();
+        let mut mixed = Files::default();
+        let current = mixed.piece(&newer, newer.get("x").unwrap());
+        UnitReader::new(&mixed).unwrap();
+        let stale = mixed.piece(&file, x);
+        assert_ne!(stale.file, current.file);
+        assert!(UnitReader::new(&mixed).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -633,10 +708,16 @@ mod tests {
         let reader = UnitReader::new(&files).unwrap();
         // Reads in place need a file that takes reads at any offset, which a direct one may not.
         let buffered = [DirectFile::open_buffered(&path).unwrap()];
-        for read_bytes in [READ_BYTES, 1000] {
-            let mut destination = vec![0u8; unit.bytes()];
-            UnitReader::read_in_place(&buffered, &unit, &mut destination, read_bytes).unwrap();
-            assert!(destination == expected, "in place, reads of {read_bytes}");
+        for threads in [1, 2, 8] {
+            for read_bytes in [READ_BYTES, 1000] {
+                let mut destination = vec![0u8; unit.bytes()];
+                UnitReader::read_in_place(&buffered, &unit, &mut destination, read_bytes, threads)
+                    .unwrap();
+                assert!(
+                    destination == expected,
+                    "{threads} readers, reads of {read_bytes}"
+                );
+            }
         }
         for staging_bytes in [STAGING_BYTES, DIRECT_ALIGNMENT] {
             let mut destination = vec![0u8; unit.bytes()];
@@ -644,7 +725,33 @@ mod tests {
             UnitReader::read_staged(&reader.files, &mut staging, &unit, &mut destination).unwrap();
             assert!(destination == expected, "staged through {staging_bytes}");
         }
+        let truncated = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        truncated.set_len(0).unwrap();
+        for threads in [1, 2, 8] {
+            let mut destination = vec![0u8; unit.bytes()];
+            let error =
+                UnitReader::read_in_place(&buffered, &unit, &mut destination, 1000, threads)
+                    .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn reader_count_is_bounded_by_available_cpus() {
+        let limit = |s: &str| reader_threads(Some(s.as_ref()), 16);
+        assert_eq!(reader_threads(None, 16).unwrap(), 8);
+        assert_eq!(reader_threads(None, 2).unwrap(), 2);
+        assert_eq!(limit("1").unwrap(), 1);
+        assert_eq!(limit("2").unwrap(), 2);
+        assert_eq!(limit("64").unwrap(), 16);
+        assert_eq!(reader_threads(Some("64".as_ref()), 128).unwrap(), 64);
+        for invalid in ["", "-1", "0", "65", "1.5"] {
+            assert_eq!(
+                limit(invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[test]

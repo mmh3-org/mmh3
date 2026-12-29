@@ -1,0 +1,144 @@
+namespace h3vae
+
+fn statistic(mut g: h3graph.Graph, key: str, channels: u64, picture: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    if picture && !g.has(key) {
+        let values = if key == "latents_mean" { picture_mean() } else { picture_std() }
+        return g.floats(1, channels, move values)?
+    }
+    let vector = g.vector(key)?
+    if vector.cols == channels { return vector }
+    g.slice(vector, 0, 1, 0, channels)?
+}
+
+fn patch_frames(g: h3graph.Graph) -> u64 fails { h3graph.Problem } {
+    let shape = g.shape("decoder.proj_out.weight")?
+    if shape.len() != 2 || (shape[0] != 768 && shape[0] != 3072) {
+        fail h3graph.Problem { message: "expected RGB patches of 1 or 4 frames" }
+    }
+    shape[0] / 768
+}
+
+/// Pass latent dimensions and FP32 [channels, frames * height * width] with the checkpoint
+/// prefix stripped. Returns planar RGB [3, output frames * height * width * 256].
+pub fn decode(mut g: h3graph.Graph, latent: h3graph.Buffer, frames: u64, height: u64, width: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let patch = patch_frames(g)?
+    let overlap: u64 = if patch == 1 { 64 } else { 32 }
+    decode_tiled(mut g, latent, frames, height, width, 256, overlap)?
+}
+
+/// Tile size and minimum overlap are in output pixels.
+pub fn decode_tiled(mut g: h3graph.Graph, latent: h3graph.Buffer, frames: u64, height: u64, width: u64,
+    size: u64, overlap: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    decode_using(mut g, latent, frames, height, width, size, overlap, Precision {})?
+}
+
+pub fn decode_using(mut g: h3graph.Graph, latent: h3graph.Buffer, frames: u64, height: u64, width: u64,
+    size: u64, overlap: u64, precision: Precision) -> h3graph.Buffer fails { h3graph.Problem } {
+    let layout = geometry(frames, height, width, patch_frames(g)?)?
+    let out = g.empty(3, layout.time.frames * layout.plane)?
+    let prepared = prepare(mut g, latent, frames, height, width, size, overlap, precision, layout)?
+    prepared.draw(mut g, layout, .All(out))?
+}
+
+/// Returns one spatially blended canvas in wire order, before temporal blending.
+/// Send its contiguous FP32 values little-endian, with channels outermost.
+pub fn decode_chunk(mut g: h3graph.Graph, latent: h3graph.Buffer, frames: u64, height: u64, width: u64,
+    size: u64, overlap: u64, precision: Precision, chunk: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let layout = geometry(frames, height, width, patch_frames(g)?)?
+    if chunk >= layout.time.chunks { fail h3graph.Problem { message: "invalid VAE chunk index" } }
+    let prepared = prepare(mut g, latent, frames, height, width, size, overlap, precision, layout)?
+    prepared.draw(mut g, layout, .Chunk(chunk))?
+}
+
+struct Prepared { grid: Grid, decoder: Decoder, input: h3graph.Buffer }
+
+@derive(Copy)
+enum Target { All(h3graph.Buffer), Chunk(u64) }
+
+fn Prepared.render(p: Prepared, mut g: h3graph.Graph, layout: Geometry, target: Target, limit: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    match target {
+        .Chunk(chunk) => canvas(mut g, p.grid, p.decoder, p.input, chunk, limit)?
+        .All(out) => {
+            let tail = out
+            for chunk in 0..layout.time.chunks {
+                let source = canvas(mut g, p.grid, p.decoder, p.input, chunk, limit)?
+                tail = append_canvas(mut g, layout, source, tail, out, chunk)?
+            }
+            out
+        }
+    }
+}
+
+fn Prepared.draw(p: Prepared, mut g: h3graph.Graph, layout: Geometry, target: Target) -> h3graph.Buffer fails { h3graph.Problem } {
+    let count = p.grid.rows.len() * p.grid.cols.len()
+    let limit = p.decoder.tile_limit(g, count)?
+    // Whole clips retain canvases, checkpoint bindings and the RGB output. Admit
+    // the scheduled graph before starting any device work.
+    while layout.patch != 1 && limit > 1 {
+        let candidate = g.clone()
+        let result = p.render(mut candidate, layout, target, limit)?
+        if candidate.schedule([result])?.peak <= p.decoder.precision.available {
+            g = move candidate
+            return result
+        }
+        limit -= 1
+    }
+    p.render(mut g, layout, target, limit)?
+}
+
+fn Decoder.tile_limit(d: Decoder, g: h3graph.Graph, count: u64) -> u64 fails { h3graph.Problem } {
+    let tokens = d.rotation.rows
+    let limit = std.num.max(1u64, std.num.min(count, 16384 / tokens))
+    if d.patch == 1 { return limit }
+    if limit < 2 || tokens < 64 || !d.precision.fused_qkv || !d.precision.half_attention ||
+        d.precision.available == 0 || !d.can_fuse(g)? { return 1 }
+    limit = std.num.min(limit, 6u64)
+    for i in 0..d.layers {
+        let p = "decoder.transformer_blocks.$i"
+        for part in ["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"] {
+            let name = "${p}.${part}"
+            while !h3linear.can_stack_rows(g, name, tokens * limit)? {
+                limit -= 1
+                if limit == 1 { return 1 }
+            }
+        }
+    }
+    limit
+}
+
+fn prepare(mut g: h3graph.Graph, latent: h3graph.Buffer, frames: u64, height: u64, width: u64,
+    size: u64, overlap: u64, precision: Precision, layout: Geometry) -> Prepared fails { h3graph.Problem } {
+    let patch = layout.patch
+    let picture = patch == 1
+    if size % 16 != 0 || overlap % 16 != 0 || overlap >= size {
+        fail h3graph.Problem { message: "invalid VAE tile size or overlap" }
+    }
+    let shape = g.shape("decoder.x_embedder.weight")?
+    if frames * height * width != latent.cols ||
+        latent.bytes != latent.len() * 4 || latent.rows % 4 != 0 ||
+        shape.len() != 2 || shape[1] != latent.rows || shape[0] == 0 || shape[0] % 64 != 0 {
+        fail h3graph.Problem { message: "invalid VAE latent or embedding shape" }
+    }
+    let dim = shape[0]
+    let reg = g.shape("decoder.register_tokens")?
+    if reg.len() != 3 || reg[0] != 1 || reg[2] != dim {
+        fail h3graph.Problem { message: "invalid VAE register tokens" }
+    }
+    let layers: u64 = 0
+    while g.has("decoder.transformer_blocks.${layers}.scale1") { layers += 1 }
+    if layers == 0 { fail h3graph.Problem { message: "missing VAE transformer" } }
+    let time = layout.time
+    let grid = Grid { frames, height, width, rows: split(height, size / 16, overlap / 16), cols: split(width, size / 16, overlap / 16) }
+    let h = if height < size / 16 { height } else { size / 16 }
+    let w = if width < size / 16 { width } else { size / 16 }
+    let registers = g.array("decoder.register_tokens")?.reshape(reg[1], dim)?
+    let rotation = angles(mut g, time.tokens, h, w, reg[1] + 1, picture)?
+    let ones = filled(mut g, 1, 64, 1.0)?
+    let d = Decoder { precision: precision.clone(), registers, rotation, ones, layers, frames: time.tokens, height: h, width: w, patch }
+    let mean = statistic(mut g, "latents_mean", latent.rows, picture)?
+    let deviation = statistic(mut g, "latents_std", latent.rows, picture)?
+    let tokens = g.transpose(latent)?
+    let scaled = g.mul(tokens, deviation)?
+    let input = g.add(scaled, mean)?
+    Prepared { grid: move grid, decoder: move d, input }
+}

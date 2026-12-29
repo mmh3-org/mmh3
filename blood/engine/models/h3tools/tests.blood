@@ -1,0 +1,227 @@
+namespace h3tools
+
+test "decimal suffixes, thousands and UTF-8 truncation" {
+    assert format_count(0) == "0"
+    assert format_count(1234567) == "1,234,567"
+    assert format_bytes(999) == "999 B"
+    assert format_bytes(1000) == "1.0 KB"
+    assert format_bytes(1234567) == "1.23 MB"
+    assert format_bytes(1000000000) == "1.00 GB"
+    assert format_elements(1234567890) == "1.235B"
+    assert format_shape([]) == "[]"
+    assert truncate("あ🐈a", 2) == "あ🐈…"
+    assert truncate("あ🐈", 2) == "あ🐈"
+}
+
+test "layer summaries retain first appearance and distinguish shape and dtype" {
+    let file = h3file.parse(r#"{
+        "a.1.w":{"shape":[1],"dtype":"F32","data_offsets":[0,4]},
+        "a.x1.w":{"shape":[],"dtype":"I8","data_offsets":[4,5]},
+        "a.10.w":{"shape":[2],"dtype":"U8","data_offsets":[5,7]}
+    }"#,0,7)?
+    let groups = Vec.new<Group>()
+    let positions = Map.new<str,u64>()
+    for t in file.tensors { accumulate(mut groups, mut positions, t) }
+    assert groups.len() == 2
+    assert groups[0].pattern == "a.N.w" && groups[0].count == 2
+    assert groups[0].shape == "(varies)" && groups[0].dtype == "mixed"
+    assert groups[0].elements == 3 && groups[1].elements == 1
+    assert groups[1].pattern == "a.x1.w"
+}
+
+test "quantisation values are unquoted and ordered" {
+    assert describe(r#"{"format": "int8", "convrot":true,"group":256}"#)? == "format=int8 convrot=true group=256"
+}
+
+test "latent output preserves both tensor shapes and sampling metadata" {
+    provide { std.sys.Host } {
+        let tmp = std.fs_ops.TempFile.create("h3tools")?
+        defer { tmp.remove() }
+        let o = options(["--prompt","hi","--out",tmp.path(),"--steps","2","--seed","7"])?
+        let shape = h3layout.GenerationShape.new(32,32,5)?
+        let video = Vec.new<f32>()
+        let audio = Vec.new<f32>()
+        for i in 0..192 { video.push(i.to_f32()) }
+        for i in 0..512 { audio.push(i.to_f32()) }
+        save(o, shape, move video, move audio)?
+        let file = h3file.open(tmp.path())?
+        assert file.tensors.len() == 2
+        assert file.tensors[0].name == "video" && file.tensors[0].shape == [24,2,2,2]
+        assert file.tensors[1].name == "audio" && file.tensors[1].shape == [32,2,8]
+        assert file.metadata == [("width","32"),("height","32"),("frames","5"),("steps","2"),("seed","7"),("prompt","hi")]
+    }
+}
+
+test "latent accepts prepared context, keyframes and all reference modalities" {
+    let o = options(["--context","text.safetensors","--out","v.safetensors"])?
+    assert o.out == "v.safetensors" && !o.use_ffmpeg
+    let a = options(["--prompt","hi","--first-frame","x","--last-frame","y","--out","v"])?
+    assert a.first_frame == "x" && a.last_frame == "y"
+    let b = options(["--prompt","hi","--reference","x","--reference-video","y","--reference-audio","z","--out","v"])?
+    assert b.references == ["x"] && b.reference_video == ["y"] && b.reference_audio == ["z"]
+    let invalid = try {
+        let _ = options(["--prompt","hi"])?
+        false
+    } catch { h3cli.Error { .. } => true }
+    assert invalid
+}
+
+test "golden metadata, batch axis and float payload round trip" {
+    provide { std.sys.Host } {
+        let tmp = std.fs_ops.TempFile.create("h3tools")?
+        defer { tmp.remove() }
+        h3file.write_f32(tmp.path(),[
+            h3file.F32Tensor { name: "step0.latent.video", shape: [1,2,2], values: [1.0,-2.0,3.0,4.0] }
+        ],[("frame_indices","[0, 4]"),("steps","1"),("sigmas_video","[1.0, 0.0]")])?
+        let f = golden(tmp.path())?
+        assert f.indices()? == [0,4]
+        assert f.number("steps")? == 1
+        let o = request("check",["sample","--golden","dir"])?
+        assert f.grid(o.options,false)?.video == [1.0,0.0]
+        let t = f.tensor("step0.latent.video",true)?
+        assert t.shape == [2,2] && t.data == [1.0,-2.0,3.0,4.0]
+        let missing = try {
+            let _ = f.tensor("noise.video",true)?
+            false
+        } catch { h3graph.Problem { message } => message == "golden data lacks noise.video", _ => ? }
+        assert missing
+    }
+}
+
+test "golden rejects invalid metadata, missing keys and non-singleton batch" {
+    provide { std.sys.Host } {
+        let tmp = std.fs_ops.TempFile.create("h3tools")?
+        defer { tmp.remove() }
+        h3file.write_f32(tmp.path(),[
+            h3file.F32Tensor { name: "video", shape: [2,1], values: [1.0,2.0] }
+        ],[("frame_indices","[-1]"),("steps","oops")])?
+        let f = golden(tmp.path())?
+        let bad = try { let _ = f.indices()?; false } catch { h3graph.Problem { .. } => true }
+        assert bad
+        for key in ["steps","capture_step"] {
+            let invalid = try { let _ = f.number(key)?; false } catch { h3graph.Problem { .. } => true }
+            assert invalid
+        }
+        let batch = try { let _ = f.tensor("video",true)?; false } catch { h3graph.Problem { .. } => true, _ => ? }
+        assert batch
+    }
+}
+
+test "metrics accumulate across planes and reject length, shape and non-finite errors" {
+    let m = Metrics {}
+    m.add([3.0],[0.0])?
+    m.add([4.0],[4.0])?
+    assert (m.cosine()-0.8).abs() < 1e-12 && m.relative() == 0.75
+    assert m.worst == 3.0 && m.scale == 4.0 && m.count == 2
+    let lengths = try { m.add([1.0],[])?; false } catch { h3graph.Problem { .. } => true }
+    assert lengths
+    let finite = try { m.add([std.f32.from_bits(0x7fc00000)],[1.0])?; false } catch { h3graph.Problem { .. } => true }
+    assert finite
+    provide { std.sys.Host } {
+        let x = Tensor { shape: [1], data: [1.0] }
+        let y = Tensor { shape: [1,1], data: [1.0] }
+        let mismatch = try { compare("x",x,y,"")?; false } catch { h3graph.Problem { .. } => true, _ => ? }
+        assert mismatch
+    }
+}
+
+test "token padding, channels and benchmark gradient" {
+    validate_ids([1,h3picture.IMAGE_PAD],[1,std.u64.MAX])?
+    let bad = try { validate_ids([1],[2])?; false } catch { h3graph.Problem { .. } => true }
+    assert bad
+    let x = gradient(32,32,2)?
+    assert x.shape == [2,32,32,3] && x.data[3072] == 4.0f32/255.0
+    let t = gradient(32,32,1)?
+    t.shape = [32,32,3]
+    t.data[1] = 0.25
+    assert h3picture.to_tensor(picture(t)?) == t.data
+}
+
+test "tool options are scoped and reject unavailable kernels" {
+    let r = request("check",["video-vae","--golden","dir","--tile-overlap","0","--weights","file"])?
+    assert r.dir == "dir" && r.number("tile-overlap",32)? == 0
+    let cases: Vec<Vec<str>> = [["audio-vae"],["keyframes","--golden","dir","--file","clip"],["shard"],
+        ["video-vae","--golden","dir","--golden","dir"],["sample","--golden"]]
+    for args in cases {
+        let invalid = try { let _ = request("check",args)?; false } catch { h3graph.Problem { .. } => true, _ => ? }
+        assert invalid
+    }
+    for args in [["encoder","--iterations","0"],["encoder","--tile-size","128"],["mma","--megabytes","1"],
+                 ["mma","--iterations","0"],["memory","--megabytes","0"],
+                 ["memory","--megabytes","8796093022208"],["memory","--megabytes","-1"],
+                 ["mma","--iterations","18446744073709551616"]] {
+        let invalid = try { let _ = request("bench",args)?; false } catch { h3graph.Problem { .. } => true, _ => ? }
+        assert invalid
+    }
+}
+
+test "CUDA benchmarks validate native ranges and preserve the Metal copy path" {
+    let defaults = request("bench",["memory"])?
+    assert defaults.iterations == 20 && defaults.megabytes == 2048
+    assert request("bench",["mma"])?.iterations == 4096
+    let mma = request("bench",["mma","--iterations","2147483647"])?
+    assert mma.iterations == 2147483647 && native_bench(mma,2)?
+    assert (try native_bench(mma,1)).is_err()
+    let many = request("bench",["memory","--iterations","2147483648"])?
+    assert !native_bench(many,1)?
+    assert (try native_bench(many,2)).is_err()
+    let overflow = request("bench",["mma","--iterations","2147483648"])?
+    assert (try native_bench(overflow,2)).is_err()
+    let memory = request("bench",["memory","--megabytes","4095"])?
+    assert !native_bench(memory,1)?
+    assert native_bench(memory,2)?
+    let large = request("bench",["memory","--megabytes","4096"])?
+    assert (try native_bench(large,1)).is_err()
+    assert native_bench(large,2)?
+    assert native_bench(request("bench",["memory","--megabytes","8796093022207"])?,2)?
+    assert rate(12.375)? == "12.4"
+    assert rate(12.25)? == "12.2"
+    assert (try rate(0.0)).is_err()
+    assert bench_error(1,[79,79,77,0,88]).message == "OOM"
+}
+
+test "only missing FP8 instructions allow MMA timing to continue" {
+    let error: Vec<u8> = [115,109,56,57,0]
+    for kind in 0..5 {
+        assert mma_result(kind,0,12345.25,error)? == "12345.2 T/s"
+        assert (try mma_result(kind,0,0.0,error)).is_err()
+        assert (try mma_result(kind,1,12.0,error)).is_err()
+        assert (try mma_result(kind,700,12.0,error)).is_err()
+        if kind < 3 { assert (try mma_result(kind,-1,12.0,error)).is_err() }
+        else { assert mma_result(kind,-1,12.0,error)? == "unavailable (sm89)" }
+    }
+}
+
+test "latent resolves just the encoders needed by conditioning" {
+    provide { std.sys.Host } {
+        let tmp = std.fs_ops.TempFile.create("h3tools")?
+        defer { tmp.remove() }
+        let path = tmp.path()
+        let o = options(["--context",path.clone(),"--dit",path.clone(),"--out","v"])?
+        resolve_latent(mut o)?
+        assert o.text_encoder.is_empty() && o.video_vae.is_empty() && o.audio_vae.is_empty()
+        let a = options(["--prompt","hi","--text-encoder",path.clone(),"--dit",path.clone(),"--out","v"])?
+        resolve_latent(mut a)?
+        assert a.video_vae.is_empty() && a.audio_vae.is_empty()
+        let b = options(["--prompt","hi","--reference-audio",path.clone(),"--audio-vae",path.clone(),"--text-encoder",path.clone(),"--dit",path.clone(),"--out","v"])?
+        resolve_latent(mut b)?
+        assert b.video_vae.is_empty() && b.audio_vae == path
+    }
+}
+
+test "golden conditions preserve reference order and packed values" {
+    provide { std.sys.Host } {
+        let tmp = std.fs_ops.TempFile.create("h3tools")?
+        defer { tmp.remove() }
+        h3file.write_f32(tmp.path(),[
+            h3file.F32Tensor { name: "reference.0.augmented", shape: [24,1,2,2], values: Vec.filled<f32>(96,1.0) },
+            h3file.F32Tensor { name: "sound.0.latent", shape: [32,2,2], values: Vec.filled<f32>(128,2.0) }
+        ],[("reference_pictures","1"),("reference_sounds","1")])?
+        let inputs = Map.new<str,Vec<f32>>()
+        let layout = conditions(golden(tmp.path())?,"",[24,2,2,2],[.Text,.Video],2,mut inputs)?
+        assert layout.segments.len() == 5 && layout.segments[1].len() == 1 && layout.segments[2].len() == 4
+        assert layout.text_modalities[1] == .Video
+        assert (inputs.get("condition.1.0") ?? []) == Vec.filled<f32>(96,1.0)
+        assert (inputs.get("condition.2.0") ?? []) == Vec.filled<f32>(128,2.0)
+    }
+}

@@ -1,0 +1,75 @@
+namespace h3server
+
+test "restrict bind and separate machine arguments" {
+    provide { std.sys.Env.Test } {
+        assert (try config(["--listen","0.0.0.0:8833"])).is_err()
+        assert (try config(["--prompt","no"])).is_err()
+        let c = config(["--image-dit","A","--models","B","--devices","1","--consistent","--ffmpeg","-x"])?
+        assert c.image == ["image","--dit","A","--models","B","--devices","1","--consistent"]
+        assert c.video == ["generate","--models","B","--devices","1","--consistent"]
+        assert c.encoder == ["--ffmpeg","-x"]
+    }
+}
+
+test "refuse machine options and ambiguous headers" {
+    for key in ["out","ffmpeg","worker","token","models","local-worker","devices","consistent"] {
+        assert !allowed(key,true)
+        assert !allowed(key,false)
+    }
+    assert allowed("frames",false)
+    assert !allowed("frames",true)
+    assert !safe("../bad")
+    assert !safe("..\\bad")
+    assert (try headers(["Content-Length: 2","content-length: 4"])).is_err()
+}
+
+test "queued jobs can be deleted while the worker holds an earlier job" {
+    let jobs = Vec.new<Job>()
+    for id in ["a","b","c"] {
+        let info = Description { id: id.clone(), state: "queued", queued: 0 }
+        jobs.push(Job { info, image: false, output: "", args: ["generate"] })
+    }
+    let one = claim(mut jobs) ?? fail bad("missing first")
+    assert one.id == "a"
+    assert (try lookup(mut jobs,"a",true,.None)).is_err()
+    assert lookup(mut jobs,"b",true,.None)?.state == "queued"
+    let next = claim(mut jobs) ?? fail bad("missing next")
+    assert next.id == "c"
+    assert claim(mut jobs).is_none()
+}
+
+test "multipart preserves literal text and rejects an option in a value" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let c = config([])?
+        let mime = "multipart/form-data; boundary=x"
+        let body = "--x\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhello ; *\r\n--x--\r\n"
+        let args = form(c,true,"jobs",mime,body)?
+        assert args == ["image","--prompt","hello ; *"]
+        let invalid = body.replace("hello ; *","--ffmpeg")
+        let rejected = try { form(c,true,"jobs",mime,invalid)?; false } catch { Error { .. } => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "a video can take an uploaded context as its only prompt source" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let c = config([])?
+        std.sys.Fs.create_dir_mode("jobs",448)?
+        let mime = "multipart/form-data; boundary=x"
+        let file = "--x\r\nContent-Disposition: form-data; name=\"context\"; filename=\"text.safetensors\"\r\n\r\nabc\0xyz\r\n"
+        let text = "--x\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nheron\r\n"
+        let end = "--x--\r\n"
+        let args = form(c,false,"jobs",mime,"$file$end")?
+        assert args == ["generate","--context","jobs/input-1-text.safetensors"]
+        assert std.sys.Fs.read(args[2])? == std.bytes.of_str("abc\0xyz")
+        let image = try { form(c,true,"jobs",mime,"$file$end")?; false } catch { Error { .. } => true, _ => ? }
+        assert image
+        let prompt_file = file.replace("context","prompt-file")
+        assert form(c,true,"jobs",mime,"$prompt_file$end")?[1] == "--prompt-file"
+        let inline = text.replace("prompt","context")
+        for body in [end.clone(),"$file$text$end","$text$file$end","$file$file$end","$text$text$end","$prompt_file$file$end","$inline$end"] {
+            let rejected = try { form(c,false,"jobs",mime,body)?; false } catch { Error { .. } => true, _ => ? }
+            assert rejected
+        }
+    }
+}

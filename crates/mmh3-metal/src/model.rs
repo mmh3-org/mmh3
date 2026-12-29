@@ -1,6 +1,6 @@
 use crate::{
     AttentionPrecision, Buffer, Device, Error, LinearPrecision, Region, Result,
-    ops::{Array, Finish, Lora, PackedRows, Packing, convert, dtype_code},
+    ops::{Array, Finish, Lora, PackedRows, Packing, QkvLayout, SwiGlu, convert, dtype_code},
 };
 use mmh3_core::{
     numeric::f32_to_f16,
@@ -10,12 +10,61 @@ use mmh3_core::{
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 #[derive(Clone)]
 pub(crate) struct Weight {
     pub(crate) buffer: Buffer,
     pub(crate) shape: Vec<usize>,
     pub(crate) dtype: DType,
+}
+
+impl Weight {
+    pub(crate) fn floating(device: &Device, file: &SafeTensors, info: &TensorInfo) -> Result<Self> {
+        if !matches!(info.dtype, DType::F32 | DType::F16 | DType::BF16) {
+            return Err(Error::new(format!(
+                "tensor {} has unsupported dtype {}",
+                info.name, info.dtype
+            )));
+        }
+        Self::load(device, file, info)
+    }
+
+    fn load(device: &Device, file: &SafeTensors, info: &TensorInfo) -> Result<Self> {
+        Ok(Self {
+            buffer: device.read_weight(file, info)?,
+            shape: info.shape.clone(),
+            dtype: info.dtype,
+        })
+    }
+
+    fn array(&self, device: &Device) -> Result<Array> {
+        let rows = if self.shape.len() >= 2 {
+            self.shape[0]
+        } else {
+            1
+        };
+        let count = self.shape.iter().product::<usize>();
+        convert(device, &self.buffer, rows, count / rows, self.dtype)
+    }
+
+    fn scaled_half(&self, device: &Device, scale: f32) -> Result<Buffer> {
+        if self.dtype == DType::F16 && scale == 1.0 {
+            return Ok(self.buffer.clone());
+        }
+        let count = self.buffer.0.bytes / self.dtype.size_in_bytes();
+        let len = u32::try_from(count)
+            .map_err(|_| Error::new("adapter is too large for Metal".into()))?;
+        let out = device.alloc(count * 2, None)?;
+        device.run(
+            "scaled_half_weight",
+            &[&self.buffer, &out],
+            &[len, dtype_code(self.dtype)?, scale.to_bits()],
+            count,
+            false,
+        )?;
+        Ok(out)
+    }
 }
 
 /// A LoRA's two projections: FP16 on a Mac with matrix units to read them, FP32 on one without.
@@ -39,6 +88,80 @@ enum Adapter {
 }
 
 impl Adapter {
+    fn load(
+        device: &Device,
+        file: &SafeTensors,
+        down: &TensorInfo,
+        up: &TensorInfo,
+        scale: f32,
+        convrot: bool,
+    ) -> Result<Self> {
+        let half = device.supports_tensor_ops();
+        let rank = down.shape[0];
+        let outputs = up.shape[0];
+        let d = down.element_count();
+        let u = up.element_count();
+        Self::check_sizes(d, u, half)?;
+
+        // Direct rotation reads the checkpoint in place. Only the split path
+        // also holds FP32 rows before and after the Hadamard transform.
+        let rotation = if convrot {
+            let extra = if PackedRows::direct_rotation(rank, down.shape[1]) {
+                0
+            } else {
+                8 * d
+            };
+            d + 4 * rank + extra
+        } else {
+            0
+        };
+        let staging = down.byte_count() + up.byte_count() + (d + u) * 2 + rotation;
+        if half && crate::streaming::fits(staging)? {
+            let (down, rotated) = {
+                let raw = Weight::floating(device, file, down)?;
+                let rotated = convrot
+                    .then(|| {
+                        PackedRows::from_down(device, &raw.buffer, raw.dtype, [rank, down.shape[1]])
+                    })
+                    .transpose()?;
+                (raw.scaled_half(device, 1.0)?, rotated)
+            };
+            let up = Weight::floating(device, file, up)?.scaled_half(device, scale)?;
+            return Ok(Self::Fp16 {
+                down,
+                up,
+                rank,
+                outputs,
+                rotated,
+            });
+        }
+
+        let down = Tensor::load(file, down).map_err(Error::new)?;
+        let up = Tensor::load(file, up).map_err(Error::new)?;
+        Self::new(
+            device,
+            (&down.data, rank, down.shape[1]),
+            (&up.data, outputs, rank),
+            scale,
+            half,
+            convrot,
+        )
+    }
+
+    fn check_sizes(down: usize, up: usize, half: bool) -> Result<()> {
+        // The fused up projection uses signed offsets, even when its FP16 weights
+        // need no conversion.
+        let limit = if half {
+            i32::MAX as usize
+        } else {
+            u32::MAX as usize
+        };
+        if down == 0 || up == 0 || down > limit || up > limit {
+            return Err(Error::new("empty or oversized LoRA projection".into()));
+        }
+        Ok(())
+    }
+
     /// `down` is `rank × inputs` and `up` is `outputs × rank`, row-major.
     fn new(
         device: &Device,
@@ -63,9 +186,8 @@ impl Adapter {
         let up_bytes = halves(&mut up.0.iter().map(|&v| v * scale));
         let rotated = convrot
             .then(|| {
-                Array::from_f32(device, down.1, down.2, down.0)?
-                    .rotate()?
-                    .pack(Packing::Plain, LinearPrecision::Int8)
+                let input = Array::from_f32(device, down.1, down.2, down.0)?;
+                PackedRows::from_down(device, &input.buffer, DType::F32, input.shape())
             })
             .transpose()?;
         Ok(Self::Fp16 {
@@ -179,13 +301,18 @@ impl Concatenated {
     }
 }
 
+pub(crate) struct Loaded {
+    pub(crate) weight: Weight,
+    pub(crate) rows: Option<[Range<usize>; 3]>,
+}
+
 pub(crate) struct Weights {
     pub device: Device,
     pub linear_precision: LinearPrecision,
     pub attention_precision: AttentionPrecision,
     tensors: HashMap<String, Weight>,
     /// Tensors of the units read on the way, while their units are on the device.
-    loaded: RefCell<HashMap<String, Weight>>,
+    loaded: RefCell<HashMap<String, Loaded>>,
     /// The type and shape of every tensor left on the disk, which a caller may ask about while its
     /// unit is not on the device.
     absent: HashMap<String, (DType, Vec<usize>)>,
@@ -193,6 +320,22 @@ pub(crate) struct Weights {
 }
 
 impl Weights {
+    /// The base tensors and adapters stay on the device even when no streamed block does.
+    pub(crate) fn fixed_bytes(&self) -> usize {
+        let weights = self.tensors.values().map(|weight| weight.buffer.0.reserved);
+        let adapters = self.adapters.values().map(|adapter| match adapter {
+            Adapter::Fp32 { down, up, .. } => down.buffer.0.reserved + up.buffer.0.reserved,
+            Adapter::Fp16 {
+                down, up, rotated, ..
+            } => {
+                down.0.reserved
+                    + up.0.reserved
+                    + rotated.as_ref().map_or(0, PackedRows::allocated_bytes)
+            }
+        });
+        weights.chain(adapters).sum()
+    }
+
     pub fn load(file: &SafeTensors, prefix: &str) -> Result<Self> {
         Self::load_selected(file, prefix, |_| true)
     }
@@ -373,11 +516,21 @@ impl Weights {
 
     /// A tensor on the device, whether it stays there or its unit was brought for this call.
     fn weight(&self, name: &str) -> Result<Weight> {
+        self.weight_rows(name, &[]).map(|(weight, _)| weight)
+    }
+
+    fn weight_rows(&self, name: &str, keep: &[Range<usize>]) -> Result<(Weight, bool)> {
         if let Some(weight) = self.tensors.get(name) {
-            return Ok(weight.clone());
+            return Ok((weight.clone(), false));
         }
-        if let Some(weight) = self.loaded.borrow().get(name) {
-            return Ok(weight.clone());
+        if let Some(loaded) = self.loaded.borrow().get(name) {
+            let selected = loaded.rows.is_some();
+            if loaded.rows.as_ref().is_some_and(|rows| rows != keep) {
+                return Err(Error::new(format!(
+                    "{name}: the loaded rows belong to a different shard"
+                )));
+            }
+            return Ok((loaded.weight.clone(), selected));
         }
         Err(Error::new(match self.absent.contains_key(name) {
             true => format!("{name} is on the disk, and its unit is not on the device"),
@@ -394,7 +547,7 @@ impl Weights {
     }
 
     /// Brings tensors of a unit read on the way to the device, until `unload_unit` takes them.
-    pub(crate) fn load_unit(&self, tensors: Vec<(String, Weight)>) {
+    pub(crate) fn load_unit(&self, tensors: Vec<(String, Loaded)>) {
         self.loaded.borrow_mut().extend(tensors);
     }
 
@@ -409,6 +562,29 @@ impl Weights {
     pub fn is_int8(&self, name: &str) -> bool {
         self.describe(&format!("{name}.weight"))
             .is_some_and(|(dtype, _)| dtype == DType::I8)
+    }
+
+    pub(crate) fn can_stack_rows(&self, name: &str, rows: usize) -> bool {
+        if !matches!(
+            self.linear_precision,
+            LinearPrecision::Int8 | LinearPrecision::Fp16
+        ) {
+            return false;
+        }
+        let Some((DType::I8, shape)) = self.describe(&format!("{name}.weight")) else {
+            return false;
+        };
+        let [outputs, cols] = shape.as_slice() else {
+            return false;
+        };
+        if !crate::ops::product_fits(rows, *outputs, *cols, self.linear_precision) {
+            return false;
+        }
+        match self.adapters.get(name) {
+            None => true,
+            Some(Adapter::Fp32 { .. }) => false,
+            Some(Adapter::Fp16 { rank, .. }) => *rank <= i32::MAX as usize / rows,
+        }
     }
 
     /// Whether a layer's weights are FP16, which `linear_fp16` reads as they are.
@@ -436,6 +612,25 @@ impl Weights {
             w.shape[0],
             bias.as_ref(),
         )
+    }
+
+    /// `linear_fp16` of SwiGLU of `x`'s two halves, fusing the gate into `pack_linear_input`.
+    pub(crate) fn linear_fp16_gated(&self, x: &Array, name: &str) -> Result<Array> {
+        let w = self.weight(&format!("{name}.weight"))?;
+        if w.dtype != DType::F16 || w.shape.len() != 2 || w.shape[1].checked_mul(2) != Some(x.cols)
+        {
+            return Err(Error::new(format!(
+                "{name}: a gated FP16 product needs FP16 weights of half the input's width"
+            )));
+        }
+        let bias = format!("{name}.bias");
+        let bias = if self.contains(&bias) {
+            Some(self.vector(&bias)?)
+        } else {
+            None
+        };
+        x.pack(Packing::GatedPlain, LinearPrecision::Fp16)?
+            .product_half(&w.buffer, w.shape[0], bias.as_ref())
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -504,10 +699,7 @@ impl Weights {
     }
 
     pub fn array(&self, name: &str) -> Result<Array> {
-        let w = self.weight(name)?;
-        let rows = if w.shape.len() >= 2 { w.shape[0] } else { 1 };
-        let count = w.shape.iter().product::<usize>();
-        convert(&self.device, &w.buffer, rows, count / rows, w.dtype)
+        self.weight(name)?.array(&self.device)
     }
 
     /// Both precisions at once, refused as the two setters refuse them.
@@ -555,6 +747,23 @@ impl Weights {
             return Err(Error::new(format!("{name}: linear input shape mismatch")));
         }
 
+        if w.dtype == DType::I8
+            && self.linear_precision != LinearPrecision::Fp32
+            && matches!(
+                self.adapters.get(name),
+                Some(Adapter::Fp16 {
+                    rotated: Some(_),
+                    ..
+                })
+            )
+        {
+            return self.linear_prepacked(
+                &x.pack(Packing::Rotate, self.linear_precision)?,
+                None,
+                name,
+            );
+        }
+
         let bias = format!("{name}.bias");
         let bias = if self.contains(&bias) {
             Some(self.vector(&bias)?)
@@ -574,22 +783,6 @@ impl Weights {
             Some(adapter) => (Some(adapter.apply(x)?), None),
         };
 
-        if w.dtype == DType::I8
-            && self.linear_precision != LinearPrecision::Fp32
-            && matches!(
-                self.adapters.get(name),
-                Some(Adapter::Fp16 {
-                    rotated: Some(_),
-                    ..
-                })
-            )
-        {
-            return self.linear_prepacked(
-                &x.pack(Packing::Rotate, self.linear_precision)?,
-                None,
-                name,
-            );
-        }
         if w.dtype == DType::I8 {
             let scales = self.vector(&format!("{name}.weight_scale"))?;
             let finish = Finish {
@@ -597,7 +790,7 @@ impl Weights {
                 bias: bias.as_ref(),
                 addend,
                 lora,
-                swiglu: false,
+                swiglu: None,
             };
             return if self.linear_precision == LinearPrecision::Fp32 {
                 finish.apply(x.rotate()?.linear_packed(&w.buffer, w.shape[0], w.dtype)?)
@@ -616,7 +809,7 @@ impl Weights {
             bias: bias.as_ref(),
             addend,
             lora,
-            swiglu: false,
+            swiglu: None,
         }
         .apply(result)
     }
@@ -637,6 +830,117 @@ impl Weights {
         packed: &crate::ops::PackedRows,
         normed: Option<&Array>,
         name: &str,
+    ) -> Result<Array> {
+        self.project_prepacked(packed, normed, name, None)
+    }
+
+    /// Returns None when the input or weights need a separate projection and attention pass.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qkv_prepacked(
+        &self,
+        packed: &PackedRows,
+        normed: Option<&Array>,
+        name: &str,
+        layout: QkvLayout,
+        norms: (&Array, &Array),
+        epsilon: f32,
+        angles: Option<&Array>,
+    ) -> Result<Option<crate::ops::AttentionInputs>> {
+        let Some(inner) = packed.fused_qkv_width(layout) else {
+            return Ok(None);
+        };
+        if self.linear_precision != LinearPrecision::Int8
+            || matches!(self.adapters.get(name), Some(Adapter::Fp32 { .. }))
+        {
+            return Ok(None);
+        }
+        let w = self.weight(&format!("{name}.weight"))?;
+        if w.dtype != DType::I8 || w.shape != [3 * inner, packed.cols()] {
+            return Ok(None);
+        }
+        let bias = format!("{name}.bias");
+        let bias = if self.contains(&bias) {
+            Some(self.vector(&bias)?)
+        } else {
+            None
+        };
+        let lora = match (self.adapters.get(name), normed) {
+            (None, _) => None,
+            (
+                Some(Adapter::Fp16 {
+                    up,
+                    rank,
+                    rotated: Some(rotated),
+                    ..
+                }),
+                _,
+            ) => {
+                let (down, scales) = rotated.as_weight()?;
+                let finish = Finish {
+                    scales: Some(&scales),
+                    ..Finish::default()
+                };
+                Some(Lora {
+                    mid: packed.product(down, *rank, finish)?,
+                    up,
+                })
+            }
+            (Some(Adapter::Fp16 { down, up, rank, .. }), Some(x)) => Some(Lora {
+                mid: x.linear_half(down, *rank)?,
+                up,
+            }),
+            (Some(Adapter::Fp16 { .. }), None) => {
+                return Err(Error::new(format!(
+                    "{name}: an adapter needs the rows before their rotation"
+                )));
+            }
+            (Some(Adapter::Fp32 { .. }), _) => return Ok(None),
+        };
+        let scales = self.vector(&format!("{name}.weight_scale"))?;
+        packed
+            .qkv_attention_inputs(
+                &w.buffer,
+                layout,
+                norms,
+                epsilon,
+                angles,
+                Finish {
+                    scales: Some(&scales),
+                    bias: bias.as_ref(),
+                    addend: None,
+                    lora,
+                    swiglu: None,
+                },
+            )
+            .map(Some)
+    }
+
+    pub(crate) fn mlp_prepacked(
+        &self,
+        packed: &PackedRows,
+        normed: Option<&Array>,
+        prefix: &str,
+    ) -> Result<Array> {
+        let first = format!("{prefix}.mlp.fc1");
+        let second = format!("{prefix}.mlp.fc2");
+        if self.linear_precision == LinearPrecision::Int8
+            && !matches!(self.adapters.get(&first), Some(Adapter::Fp32 { .. }))
+            && SwiGlu::fits(self.shape(&format!("{first}.weight"))?[0])
+        {
+            let gated = self.project_prepacked(packed, normed, &first, Some(SwiGlu::Halves))?;
+            self.linear(&gated, &second)
+        } else {
+            let expanded = self.linear_prepacked(packed, normed, &first)?;
+            self.linear_gated(&expanded, &second)
+        }
+    }
+
+    fn project_prepacked(
+        &self,
+        packed: &PackedRows,
+        normed: Option<&Array>,
+        name: &str,
+        swiglu: Option<SwiGlu>,
     ) -> Result<Array> {
         let w = self.weight(&format!("{name}.weight"))?;
         if w.dtype != DType::I8 {
@@ -697,7 +1001,7 @@ impl Weights {
                 bias: bias.as_ref(),
                 addend,
                 lora,
-                swiglu: false,
+                swiglu,
             },
         )
     }
@@ -751,29 +1055,12 @@ impl Weights {
         normed: Option<&Array>,
         name: &str,
     ) -> Result<Array> {
-        let w = self.weight(&format!("{name}.weight"))?;
-        if w.dtype != DType::I8 || self.linear_precision != LinearPrecision::Int8 {
-            return self
-                .linear_prepacked(packed, normed, name)?
-                .swiglu_interleaved();
-        }
-        let bias = format!("{name}.bias");
-        let bias = if self.contains(&bias) {
-            Some(self.vector(&bias)?)
+        if self.linear_precision == LinearPrecision::Int8 {
+            self.project_prepacked(packed, normed, name, Some(SwiGlu::Interleaved))
         } else {
-            None
-        };
-        let scales = self.vector(&format!("{name}.weight_scale"))?;
-        packed.product(
-            &w.buffer,
-            w.shape[0],
-            Finish {
-                scales: Some(&scales),
-                bias: bias.as_ref(),
-                swiglu: true,
-                ..Finish::default()
-            },
-        )
+            self.linear_prepacked(packed, normed, name)?
+                .swiglu_interleaved()
+        }
     }
 
     /// `linear` of SwiGLU of `x`, an MLP's gate and up halves side by side. A ConvRot layer
@@ -814,7 +1101,7 @@ impl Weights {
                 bias: bias.as_ref(),
                 addend: None,
                 lora: None,
-                swiglu: false,
+                swiglu: None,
             },
         )
     }
@@ -834,10 +1121,10 @@ impl Weights {
         scales: &Array,
         rows: usize,
         name: &str,
-        keep: &[std::ops::Range<usize>],
+        keep: &[Range<usize>],
     ) -> Result<Array> {
         let key = format!("{name}.weight");
-        let w = self.weight(&key)?;
+        let (w, selected) = self.weight_rows(&key, keep)?;
         if w.dtype != DType::I8 {
             return Err(Error::new(format!(
                 "{name}: an exchanged input reaches INT8 layers only"
@@ -846,11 +1133,15 @@ impl Weights {
         let cols = w.shape[1..].iter().product::<usize>();
         let outputs = w.shape[0];
         let kept: usize = keep.iter().map(|range| range.len()).sum();
-        if keep.iter().any(|range| range.end > outputs) {
+        if !selected
+            && keep
+                .iter()
+                .any(|range| range.start > range.end || range.end > outputs)
+        {
             return Err(Error::new(format!("{name}: outputs outside the weight")));
         }
 
-        let taken = if keep.is_empty() {
+        let taken = if selected || keep.is_empty() {
             None
         } else {
             Some(gather_rows(&self.device, &w.buffer, cols, keep)?)
@@ -912,16 +1203,18 @@ impl Weights {
                 bias: bias.as_ref(),
                 addend,
                 lora,
-                swiglu: false,
+                swiglu: None,
             },
         )
     }
 
     /// `vector`, cut to `keep` the way the weight beside it was. An empty `keep` is the whole of
     /// it, which is the answer `vector` gives.
-    fn kept_vector(&self, name: &str, keep: &[std::ops::Range<usize>]) -> Result<Array> {
-        let whole = self.vector(name)?;
-        if keep.is_empty() {
+    fn kept_vector(&self, name: &str, keep: &[Range<usize>]) -> Result<Array> {
+        let (weight, selected) = self.weight_rows(name, keep)?;
+        let array = weight.array(&self.device)?;
+        let whole = array.reshape(1, array.len())?;
+        if selected || keep.is_empty() {
             return Ok(whole);
         }
         let kept: usize = keep.iter().map(|range| range.len()).sum();
@@ -937,7 +1230,7 @@ impl Weights {
 
     /// An adapter's up projection cut to `keep`. It answers one row per output, the same way the
     /// weight does, so the same contiguous gather serves.
-    fn kept_up(&self, up: &Array, keep: &[std::ops::Range<usize>]) -> Result<Array> {
+    fn kept_up(&self, up: &Array, keep: &[Range<usize>]) -> Result<Array> {
         if keep.is_empty() {
             return Ok(up.clone());
         }
@@ -973,13 +1266,7 @@ impl Weights {
         info: &TensorInfo,
     ) -> Result<()> {
         self.check_replacement(name, info)?;
-        let weight = Weight {
-            buffer: self
-                .device
-                .alloc(info.byte_count(), Some(file.data(info)))?,
-            shape: info.shape.clone(),
-            dtype: info.dtype,
-        };
+        let weight = Weight::load(&self.device, file, info)?;
         self.tensors.insert(name.to_owned(), weight);
         Ok(())
     }
@@ -1076,18 +1363,14 @@ impl Weights {
                 continue;
             };
 
-            let load = |name: &str| -> Result<Tensor> {
-                Tensor::load(
-                    file,
-                    file.get(name)
-                        .ok_or_else(|| Error::new(format!("missing LoRA tensor {name}")))?,
-                )
-                .map_err(Error::new)
+            let get = |name: &str| {
+                file.get(name)
+                    .ok_or_else(|| Error::new(format!("missing LoRA tensor {name}")))
             };
-
-            let down = load(&info.name)?;
-            let up = load(&format!("{PREFIX}{layer}.lora_B.weight"))?;
-            let alpha = load(&format!("{PREFIX}{layer}.alpha"))?;
+            let down = info;
+            let up = get(&format!("{PREFIX}{layer}.lora_B.weight"))?;
+            let alpha =
+                Tensor::load(file, get(&format!("{PREFIX}{layer}.alpha"))?).map_err(Error::new)?;
             let shape = self.shape(&format!("{layer}.weight"))?;
             if down.shape.len() != 2
                 || up.shape.len() != 2
@@ -1107,12 +1390,12 @@ impl Weights {
 
             adapters.push((
                 layer.to_owned(),
-                Adapter::new(
+                Adapter::load(
                     &self.device,
-                    (&down.data, down.shape[0], down.shape[1]),
-                    (&up.data, up.shape[0], up.shape[1]),
+                    file,
+                    down,
+                    up,
                     strength * alpha.data[0] / down.shape[0] as f32,
-                    self.device.supports_tensor_ops(),
                     self.is_int8(layer) && shape[1].is_multiple_of(256),
                 )?,
             ));
@@ -1130,7 +1413,7 @@ fn gather_rows(
     device: &crate::Device,
     source: &crate::Buffer,
     row_bytes: usize,
-    keep: &[std::ops::Range<usize>],
+    keep: &[Range<usize>],
 ) -> Result<crate::Buffer> {
     let kept: usize = keep.iter().map(|range| range.len()).sum();
     let out = device.alloc(kept * row_bytes, None)?;
@@ -1150,6 +1433,93 @@ fn gather_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_sizes_fit_the_indices_used_by_the_product() {
+        let long = 33_024 * 65_536;
+        let short = 256 * 65_536;
+        assert!(Adapter::check_sizes(short, long, true).is_err());
+        assert!(Adapter::check_sizes(long, short, true).is_err());
+        assert!(Adapter::check_sizes(short, long, false).is_ok());
+        assert!(Adapter::check_sizes(i32::MAX as usize, short, true).is_ok());
+    }
+
+    #[test]
+    fn reads_standalone_weights_into_shared_storage() {
+        let device = Device::new().unwrap();
+        let path = std::env::temp_dir().join(format!("mmh3-upload-{}", std::process::id()));
+        let values = (0..crate::PAGE / 4 + 1)
+            .map(|n| n as f32 - 17.5)
+            .collect::<Vec<_>>();
+        mmh3_core::safetensors::write_f32(
+            &path,
+            &[("a", &[values.len()], &values), ("b", &[1], &[-0.0])],
+            &[],
+        )
+        .unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+        for info in file.tensors() {
+            let weight = Weight::floating(&device, &file, info).unwrap();
+            assert_eq!(weight.shape, info.shape);
+            assert_eq!(weight.dtype, info.dtype);
+            assert_eq!(weight.buffer.to_bytes().unwrap(), file.data(info));
+        }
+        let mut info = file.get("a").unwrap().clone();
+        info.dtype = DType::I8;
+        assert!(Weight::floating(&device, &file, &info).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn adapter_weights_round_once_after_scaling() {
+        use mmh3_core::numeric::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
+        let device = Device::new().unwrap();
+        let values = [
+            -0.0f32,
+            1.000_488_3,
+            -0.000_000_119_209_29,
+            -5.125,
+            0.333_333_34,
+            1.002_6,
+        ];
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            let mut data = Vec::new();
+            let floats = values.map(|value| match dtype {
+                DType::F32 => {
+                    data.extend(value.to_le_bytes());
+                    value
+                }
+                DType::F16 => {
+                    let bits = f32_to_f16(value);
+                    data.extend(bits.to_le_bytes());
+                    f16_to_f32(bits)
+                }
+                DType::BF16 => {
+                    let bits = f32_to_bf16(value);
+                    data.extend(bits.to_le_bytes());
+                    bf16_to_f32(bits)
+                }
+                _ => unreachable!(),
+            });
+            let weight = Weight {
+                dtype,
+                buffer: device.alloc(data.len(), Some(&data)).unwrap(),
+                shape: vec![2, 3],
+            };
+            for scale in [1.0, -0.75, 0.3125] {
+                let expected: Vec<u8> = floats
+                    .iter()
+                    .flat_map(|v| f32_to_f16(v * scale).to_le_bytes())
+                    .collect();
+                let got = weight
+                    .scaled_half(&device, scale)
+                    .unwrap()
+                    .to_bytes()
+                    .unwrap();
+                assert_eq!(got, expected, "{dtype} with scale {scale}");
+            }
+        }
+    }
 
     #[test]
     fn a_concatenated_layer_takes_every_tensor_of_its_parts() {
@@ -1297,6 +1667,11 @@ mod tests {
                     .unwrap(),
                 );
                 w.linear_precision = precision;
+                assert_eq!(
+                    w.can_stack_rows("linear", rows * 2),
+                    half && precision != LinearPrecision::MpsFp16
+                );
+                assert!(!w.can_stack_rows("linear", i32::MAX as usize / inputs + 1));
                 let got = w
                     .linear(
                         &Array::from_f32(&device, rows, inputs, &x).unwrap(),
@@ -1370,6 +1745,35 @@ mod tests {
                     assert!(
                         (a - b).abs() <= largest * 2e-3,
                         "exchanged LoRA, keep {keep:?}: FP32 {a} against FP16 {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adapter_weights_round_after_scaling() {
+        use mmh3_core::numeric::{f16_to_f32, f32_to_f16};
+        let device = Device::new().unwrap();
+        let values: Vec<_> = (0..=u16::MAX)
+            .map(f16_to_f32)
+            .map(|v| if v.is_finite() { v } else { 1.0004883 })
+            .collect();
+        let weights = (values.as_slice(), 256, 256);
+        for scale in [1.0, -0.375, 1.125] {
+            let Adapter::Fp16 { down, up, .. } =
+                Adapter::new(&device, weights, weights, scale, true, false).unwrap()
+            else {
+                unreachable!()
+            };
+            for (buffer, factor) in [(down, 1.0), (up, scale)] {
+                let bytes = buffer.to_bytes().unwrap();
+                assert_eq!(bytes.len(), 2 * values.len());
+                for (&pair, &value) in bytes.as_chunks::<2>().0.iter().zip(&values) {
+                    assert_eq!(
+                        u16::from_le_bytes(pair),
+                        f32_to_f16(value * factor),
+                        "{value} at scale {factor}",
                     );
                 }
             }

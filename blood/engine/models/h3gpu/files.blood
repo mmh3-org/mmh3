@@ -1,0 +1,316 @@
+namespace h3gpu
+
+pub shareable extern service Disk {
+    fn open(@ptr path: [u8], flags: i32) -> i32 = "open"
+    fn pread(fd: i32, address: u64, bytes: u64, at: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn close(fd: i32) -> i32 = "close"
+    // fcntl is variadic, so the native runtime makes the call.
+    fn set_nocache(fd: i32) = "mmh3_gpu_set_nocache"
+}
+
+// Graphs use file numbers as part of their cache keys. Never recycle a number
+// when replacing one model while another model remains on the device.
+pub linear struct Files { priv fds: Map<u64,i32>, priv next: u64 = 0 }
+
+pub fn Files.new() -> Files { Files { fds: Map.new() } }
+
+pub fn Files.position(files: Files) -> u64 { files.next }
+
+fn Files.close_range(mut files: Files, first: u64, end: u64) needs { Disk } {
+    for id in files.fds.keys() {
+        if id >= first && id < end {
+            if files.fds.remove(id) is .Some(fd) { let _ = Disk.close(fd) }
+        }
+    }
+}
+
+pub fn Files.add(mut files: Files, path: str) -> u64 needs { Disk } fails { h3graph.Problem } {
+    let fd = Disk.open(terminated(path)?, 0)
+    if fd < 0 { fail h3graph.Problem { message: "cannot open $path" } }
+    files.register(fd)?
+}
+
+pub fn Files.adopt(mut files: Files, move opened: std.os.Fd) -> u64 needs { Disk } fails { h3graph.Problem } {
+    files.register(std.os.into_raw(move opened))?
+}
+
+priv fn Files.register(mut files: Files, fd: i32) -> u64 needs { Disk } fails { h3graph.Problem } {
+    if files.next == std.u64.MAX {
+        let _ = Disk.close(fd)
+        fail h3graph.Problem { message: "too many checkpoint files" }
+    }
+    Disk.set_nocache(fd)
+    let id = files.next
+    files.next += 1
+    files.fds.insert(id,fd)
+    id
+}
+
+pub fn Files.close(move files: Files) needs { Disk } {
+    let Files { fds, .. } = move files
+    for fd in fds.values_view() { let _ = Disk.close(fd) }
+}
+
+priv fn fill(fd: i32, base: u64, offset: u64, size: u64) -> bool needs { Disk } {
+    let i: u64 = 0
+    while i < size {
+        let n = try {
+            Disk.pread(fd, base + i, std.num.min(size - i, 536870912), (offset + i).to_i64())?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { return false }
+        }
+        if n == 0 { return false }
+        i += n.to_u64()
+    }
+    true
+}
+
+const READ_CHUNK: u64 = 8388608
+
+pub linear struct Transfer {
+    priv replies: Option<std.sync.Channel<bool>>
+    priv count: u64
+    priv ok: bool
+}
+
+priv fn immediate(ok: bool) -> Transfer {
+    Transfer { replies: .None, count: 0, ok }
+}
+
+// Replies belong to the transfer, so joining in another order cannot release a
+// buffer that a worker is still writing to. A short read must join every writer.
+pub fn Transfer.finish(move ticket: Transfer) -> bool {
+    let Transfer { replies, count, ok } = move ticket
+    if move replies is .Some(done) {
+        defer std.sync.Channel.release(move done)
+        for _i in 0..count {
+            let next = done.recv() ?? false
+            ok = ok && next
+        }
+    }
+    ok
+}
+
+pub service Reader {
+    fn asynchronous() -> bool
+    fn submit(fd: i32, base: u64, offset: u64, size: u64) -> Transfer
+}
+
+@derive(Copy)
+struct Range { fd: i32, base: u64, offset: u64, size: u64 }
+
+linear struct Part { span: Range, reply: std.sync.Sink<bool> }
+
+priv fn complete(move part: Part, ok: bool) {
+    let Part { reply, .. } = move part
+    defer std.sync.Sink.release(move reply)
+    let _ = reply.send(ok)
+}
+
+@derive(Copy)
+pub struct Lanes {
+    priv jobs: view std.sync.Channel<Part>
+    priv readers: u64
+    priv permits: view std.sync.Semaphore
+}
+
+// A small weight can be needed on the owner while every pool lane is still reading.
+priv fn Lanes.read(lanes: Lanes, p: Range) -> bool needs { Disk } {
+    lanes.permits.acquire(1)
+    defer lanes.permits.release(1)
+    fill(p.fd,p.base,p.offset,p.size)
+}
+
+priv fn serve_reads(lanes: Lanes) needs { Disk } {
+    while (try lanes.jobs.recv()) is .Ok(p) {
+        let ok = lanes.read(p.span)
+        complete(move p,ok)
+    }
+}
+
+priv fn valid_range(base: u64, offset: u64, size: u64) -> bool {
+    size == 0 || (base != 0 && base <= std.u64.MAX - size &&
+        size <= 9223372036854775807 && offset <= 9223372036854775807 - size)
+}
+
+pub layer Serial: Reader needs { Disk } {
+    fn asynchronous() -> bool { false }
+    fn submit(fd: i32, base: u64, offset: u64, size: u64) -> Transfer {
+        immediate(valid_range(base,offset,size) && fill(fd,base,offset,size))
+    }
+}
+
+pub layer Pooled(lanes: Lanes): Reader needs { Disk } {
+    fn asynchronous() -> bool { true }
+    fn submit(fd: i32, base: u64, offset: u64, size: u64) -> Transfer {
+        if size == 0 { return immediate(true) }
+        if !valid_range(base,offset,size) { return immediate(false) }
+        let chunks = (size + READ_CHUNK - 1) / READ_CHUNK
+        if chunks <= 1 { return immediate(lanes.read(Range { fd, base, offset, size })) }
+        split_read(Range { fd, base, offset, size }, std.num.min(lanes.readers, chunks)) { move part =>
+            if lanes.jobs.send(move part) is .Err(e) {
+                match move e { .Closed { item } => complete(move item,false), .Full { item } => complete(move item,false) }
+                return false
+            }
+            true
+        }
+    }
+}
+
+priv fn split_read(p: Range, count: u64, enqueue: (move Part) -> bool from { enqueue }) -> Transfer {
+    let bytes = ((p.size + count - 1) / count + 16383) / 16384 * 16384
+    let replies = std.sync.Channel.new<bool>(count)
+    // Dropping the last sink closes the channel. A worker can finish before
+    // the next part has even been enqueued.
+    let sender = replies.sink()
+    defer std.sync.Sink.release(move sender)
+    let submitted = 0u64
+    for i in 0..count {
+        let start = i * bytes
+        if start >= p.size { break }
+        let span = Range { fd: p.fd, base: p.base+start, offset: p.offset+start, size: std.num.min(p.size-start,bytes) }
+        submitted += 1
+        if !enqueue(Part { span, reply: sender.share() }) { break }
+    }
+    Transfer { replies: .Some(move replies), count: submitted, ok: true }
+}
+
+linear struct Pending { at: u64, buf: u64, bytes: u64, ticket: Transfer }
+
+fn start_read(d: Device, files: Files, id: u64, offset: u64, size: u64, key: str, at: u64,
+    reclaim: () -> bool from { reclaim }) -> Pending needs { Gpu, Reader } fails { h3graph.Problem } {
+    let .Some(fd) = files.fds.lookup(id) else { fail h3graph.Problem { message: "unknown checkpoint for $key" } }
+    if size > 9223372036854775807 || offset > 9223372036854775807 - size {
+        fail h3graph.Problem { message: "invalid read for $key" }
+    }
+    let buf = allocate({ => Gpu.alloc(d.ctx, size, .None, d.pool_limit) },reclaim)
+    if buf == 0 { fail h3graph.Problem { message: "cannot allocate $size bytes for $key" } }
+    errdefer Gpu.release(d.ctx, buf)
+    let base = allocate({ => Gpu.storage(buf, size) },reclaim)
+    if base == 0 { fail h3graph.Problem { message: "no shared storage for $key" } }
+    let ticket = Reader.submit(fd,base,offset,size)
+    Pending { at, buf, bytes: size, ticket: move ticket }
+}
+
+fn Pending.finish(move p: Pending, d: Device, key: str) -> u64 needs { Gpu } fails { h3graph.Problem } {
+    let Pending { buf, bytes, ticket, .. } = move p
+    if !Transfer.finish(move ticket) {
+        Gpu.release(d.ctx,buf)
+        fail h3graph.Problem { message: "incomplete read of $bytes bytes for $key" }
+    }
+    buf
+}
+
+fn abandon_read(move pending: Option<Pending>, d: Device) needs { Gpu } {
+    if move pending is .Some(p) {
+        let Pending { buf, ticket, .. } = move p
+        let _ = Transfer.finish(move ticket)
+        Gpu.release(d.ctx,buf)
+    }
+}
+
+pub fn reader_count() -> Option<u64> needs { std.sys.Env, std.sys.Stdio } {
+    let n = std.num.parse_u64(std.sys.Env.var("MMH3_READ_WORKERS") ?? "1") ?? 0
+    if n > 0 && n <= 64 { return .Some(n) }
+    std.sys.Stdio.eprintln("MMH3_READ_WORKERS must be between 1 and 64")
+    .None
+}
+
+pub linear struct ReadPool {
+    priv jobs: std.sync.Channel<Part>
+    priv readers: u64
+    priv permits: std.sync.Semaphore
+}
+
+pub fn ReadPool.new(n: u64) -> ReadPool {
+    assert n >= 2 && n <= 64
+    ReadPool {
+        jobs: std.sync.Channel.new<Part>(n),
+        readers: n, permits: std.sync.Semaphore.new(n)
+    }
+}
+
+pub fn ReadPool.lanes(pool: ReadPool) -> Lanes from { pool } {
+    Lanes { jobs: pool.jobs, readers: pool.readers, permits: pool.permits }
+}
+
+pub fn ReadPool.release(move pool: ReadPool) {
+    let ReadPool { jobs, .. } = move pool
+    std.sync.Channel.close_drain(move jobs) { move part => complete(move part,false) }
+}
+
+pub fn Lanes.serve(lanes: Lanes) needs { std.tasks.Tasks, Disk } {
+    std.tasks.parallel_for(lanes.readers) { _i => serve_reads(lanes) }
+}
+
+pub fn Lanes.close(lanes: Lanes) { std.sync.Channel.close(lanes.jobs) }
+
+test "a short read still joins every writer" {
+    let pool = ReadPool.new(3)
+    defer ReadPool.release(move pool)
+    let lanes = pool.lanes()
+    provide { Disk, Pooled(lanes) } {
+        assert Reader.asynchronous()
+        let bytes = READ_CHUNK * 2 + 1
+        let batch = Reader.submit(-1, 11, 37, bytes)
+        let next = 0u64
+        for ok in [false,true,true] {
+            let .Ok(part) = lanes.jobs.try_recv() else { assert false; continue }
+            assert part.span.offset == 37 + next && part.span.base == 11 + next
+            assert part.span.size > 0 && part.span.size <= READ_CHUNK
+            next += part.span.size
+            complete(move part,ok)
+        }
+        assert next == bytes && lanes.jobs.len() == 0
+        assert !Transfer.finish(move batch)
+    }
+}
+
+test "two independent reads can be joined in reverse order" {
+    let pool = ReadPool.new(2)
+    defer ReadPool.release(move pool)
+    let lanes = pool.lanes()
+    provide { Disk, Pooled(lanes) } {
+        let left = Reader.submit(-1,1,0,READ_CHUNK+1)
+        for _ in 0..2 {
+            let .Ok(part) = lanes.jobs.try_recv() else { assert false; continue }
+            complete(move part,true)
+        }
+        let right = Reader.submit(-1,1,0,READ_CHUNK+1)
+        for _ in 0..2 {
+            let .Ok(part) = lanes.jobs.try_recv() else { assert false; continue }
+            complete(move part,false)
+        }
+        let small = Reader.submit(-1,0,0,0)
+        assert Transfer.finish(move small)
+        assert !Transfer.finish(move right)
+        assert Transfer.finish(move left)
+    }
+}
+
+test "a closed reader pool fails the transfer without waiting for an absent writer" {
+    let pool = ReadPool.new(2)
+    defer ReadPool.release(move pool)
+    let lanes = pool.lanes()
+    lanes.close()
+    provide { Disk, Pooled(lanes) } {
+        let batch = Reader.submit(-1,1,0,READ_CHUNK+1)
+        assert !Transfer.finish(move batch)
+    }
+}
+
+test "the first part may finish before the next is submitted" {
+    let span = Range { fd: -1, base: 1, offset: 0, size: READ_CHUNK + 1 }
+    let ticket = split_read(span,2) { move part =>
+        complete(move part,true)
+        true
+    }
+    assert Transfer.finish(move ticket)
+}
+
+test "read ranges must fit the address and file offset" {
+    assert valid_range(0,0,0) && valid_range(1,0,1)
+    assert !valid_range(0,0,1) && !valid_range(std.u64.MAX,0,1)
+    assert !valid_range(1,9223372036854775807,1)
+    assert !valid_range(1,0,std.u64.MAX)
+}

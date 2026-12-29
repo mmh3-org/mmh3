@@ -1,0 +1,99 @@
+namespace h3picture
+
+pub const VISION_START: u32 = 151652
+pub const VISION_END: u32 = 151653
+pub const IMAGE_PAD: u32 = 151655
+
+pub enum PromptReference {
+    Picture(VisionGrid), Sound, Clip { grid: VisionGrid, timestamps: Vec<f32> }
+}
+
+@derive(Copy, std.Eq)
+pub struct Position { pub time: u64, pub height: u64, pub width: u64 }
+
+pub struct VisionPrompt {
+    pub ids: Vec<u32>
+    pub picture_starts: Vec<u64>
+    pub modalities: Vec<h3layout.Modality>
+    pub positions: Vec<Position>
+}
+
+priv fn empty_prompt() -> VisionPrompt {
+    VisionPrompt { ids: [], picture_starts: [], modalities: [], positions: [] }
+}
+
+priv fn VisionPrompt.token(mut p: VisionPrompt, id: u32, modality: h3layout.Modality, t: u64, y: u64, x: u64) {
+    p.ids.push(id)
+    p.modalities.push(modality)
+    p.positions.push(Position { time: t, height: t+y, width: t+x })
+}
+
+priv fn VisionPrompt.text(mut p: VisionPrompt, mut next: u64, ids: [u32], limit: u64) {
+    for i in 0..std.num.min(ids.len(),limit) {
+        p.token(ids[i],.Text,next,0,0)
+        next += 1
+    }
+}
+
+priv fn VisionPrompt.block(mut p: VisionPrompt, mut next: u64, g: VisionGrid) {
+    p.token(VISION_START,.Video,next,0,0)
+    next += 1
+    p.picture_starts.push(p.ids.len())
+    for y in 0..(g.height/2) {
+        for x in 0..(g.width/2) { p.token(IMAGE_PAD,.Video,next,y,x) }
+    }
+    next += std.num.max(g.height,g.width)/2
+    p.token(VISION_END,.Video,next,0,0)
+    next += 1
+}
+
+priv fn timestamp(seconds: f32) -> str {
+    let tenths = nearest(seconds.to_f64().abs()*10.0)
+    let sign = if (seconds.to_bits() >> 31) == 1 { "-" } else { "" }
+    let whole = tenths/10
+    let fraction = tenths%10
+    "<${sign}${whole}.$fraction seconds>"
+}
+
+pub fn vision_prompt(t: h3tokens.Tokenizer, prompt: str, references: [PromptReference]) -> VisionPrompt {
+    let p = empty_prompt()
+    let next: u64 = 0
+    let pictures: u64 = 0
+    let sounds: u64 = 0
+    let clips: u64 = 0
+    for item in references {
+        match item {
+            .Picture(grid) => {
+                pictures += 1
+                p.text(mut next,t.encode("<Picture $pictures>: "),std.u64.MAX)
+                p.block(mut next,grid)
+            },
+            .Sound => {
+                sounds += 1
+                p.text(mut next,t.encode("<Audio $sounds>: "),std.u64.MAX)
+            },
+            .Clip { grid, timestamps } => {
+                clips += 1
+                p.text(mut next,t.encode("<Video $clips>: "),std.u64.MAX)
+                for s in timestamps {
+                    p.text(mut next,t.encode(timestamp(s)),std.u64.MAX)
+                    p.block(mut next,grid)
+                }
+            },
+        }
+    }
+    p.text(mut next,t.encode(prompt),std.u64.MAX)
+    p
+}
+
+pub fn picture_prompt(t: h3tokens.Tokenizer, prompt: str, grids: [VisionGrid], max_tokens: u64) -> VisionPrompt {
+    let p = empty_prompt()
+    let next: u64 = 0
+    for i in 0..grids.len() {
+        let number = i+1
+        p.text(mut next,t.encode("Picture $number: "),max_tokens)
+        p.block(mut next,grids[i])
+    }
+    p.text(mut next,t.encode(prompt),max_tokens)
+    p
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "h3cuda"
+    ffi: Ffi {
+        symbols: ["mmh3_*"]
+        linux: Link { libs: ["mmh3_cuda_kernels"] }
+    }
+}

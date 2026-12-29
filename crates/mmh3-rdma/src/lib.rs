@@ -179,17 +179,19 @@ impl Device {
         // Both ends pair their paths by the order of this list, so it has to be one both agree on.
         let mut names = names;
         names.sort();
-        let mut handles = Vec::with_capacity(names.len());
+        let mut opened = Device {
+            handles: Vec::with_capacity(names.len()),
+        };
         for name in &names {
             let name = CString::new(name.as_str())
                 .map_err(|_| Error("a device name has a nul".to_owned()))?;
             // SAFETY: the name outlives the call, which copies what it needs.
             let handle = unsafe { mmh3_rdma_open(name.as_ptr(), global_id_index) };
             if !handle.is_null() {
-                handles.push(handle);
+                opened.handles.push(handle);
             }
         }
-        if handles.is_empty() {
+        if opened.handles.is_empty() {
             return Err(Error(format!(
                 "no RoCE port to open{}",
                 if device.is_empty() {
@@ -199,7 +201,7 @@ impl Device {
                 }
             )));
         }
-        Ok(Device { handles })
+        Ok(opened)
     }
 
     /// How many paths a payload is split over.
@@ -209,47 +211,53 @@ impl Device {
 
     /// One connection of this device, for one peer: a queue pair on each of its paths.
     pub fn link(&self) -> Result<Link, Error> {
-        let mut handles = Vec::with_capacity(self.handles.len());
+        let mut link = Link {
+            handles: Vec::with_capacity(self.handles.len()),
+        };
         for device in &self.handles {
             // SAFETY: the handle is live, and the link keeps the device alive through the borrow.
             let handle = unsafe { mmh3_rdma_link_open(*device) };
             if handle.is_null() {
                 return Err(Error("opening a connection".to_owned()));
             }
-            handles.push(handle);
+            link.handles.push(handle);
         }
-        Ok(Link { handles })
+        Ok(link)
     }
 
     /// Takes `buffer` and registers it on this device, which every connection of it may then
     /// serve. The region owns the memory so that it can outlive one transfer: registering hundreds
     /// of megabytes costs seconds, and every transfer of a run reuses the same region.
     pub fn register(&self, buffer: Vec<u8>) -> Result<Region, Error> {
-        let mut buffer = buffer;
-        let (address, bytes) = (buffer.as_ptr() as u64, buffer.len());
-        let mut handles = Vec::with_capacity(self.handles.len());
-        let mut keys = Vec::with_capacity(self.handles.len());
+        let bytes = buffer.len();
+        // A later path can fail. Own each registration immediately so Drop always unpins
+        // earlier paths before freeing the buffer.
+        let mut region = Region {
+            address: buffer.as_ptr() as u64,
+            handles: Vec::with_capacity(self.handles.len()),
+            keys: Vec::with_capacity(self.handles.len()),
+            buffer,
+        };
         // The paths have a protection domain each, so the same memory takes a registration and a
         // key on every one of them. The address is the buffer's either way.
         for device in &self.handles {
             let mut remote_key = 0u32;
-            // SAFETY: the buffer moves into the region, which keeps it at this address until it
-            // unregisters in `Drop`.
+            // SAFETY: the region keeps the buffer at this address until it unregisters it.
             let handle = unsafe {
-                mmh3_rdma_register(*device, buffer.as_mut_ptr().cast(), bytes, &mut remote_key)
+                mmh3_rdma_register(
+                    *device,
+                    region.buffer.as_mut_ptr().cast(),
+                    bytes,
+                    &mut remote_key,
+                )
             };
             if handle.is_null() {
                 return Err(Error(format!("registering {bytes} bytes")));
             }
-            handles.push(handle);
-            keys.push(remote_key);
+            region.handles.push(handle);
+            region.keys.push(remote_key);
         }
-        Ok(Region {
-            handles,
-            address,
-            keys,
-            buffer,
-        })
+        Ok(region)
     }
 }
 

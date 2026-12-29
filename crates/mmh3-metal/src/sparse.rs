@@ -25,6 +25,21 @@ enum Routing {
     Vsa { prefix_tiles: usize, kept: usize },
 }
 
+// The matrix-unit kernels form signed offsets. The FP32 kernel indexes with uint.
+fn fits_rows(tokens: usize, heads: usize, windows: usize, half: bool) -> bool {
+    let limit = if half {
+        i32::MAX as usize
+    } else {
+        u32::MAX as usize
+    };
+    heads != 0 && windows != 0 && tokens != 0 && tokens <= limit / HEAD / heads / windows
+}
+
+struct Window {
+    starts: Buffer,
+    routed: Buffer,
+}
+
 /// The tiles of one call's sequence and the memory its blocks route them in, which every block of
 /// the call reuses.
 pub struct SparsePass {
@@ -32,7 +47,7 @@ pub struct SparsePass {
     tokens: usize,
     heads: usize,
     tiles: usize,
-    starts: Buffer,
+    windows: Vec<Window>,
     lengths: Buffer,
     pooled_queries: Buffer,
     pooled_keys: Buffer,
@@ -42,8 +57,6 @@ pub struct SparsePass {
     routes: Buffer,
     counts: Buffer,
     tails: Buffer,
-    /// Tiles Sol-Attn routed exactly, over the blocks of the call.
-    routed: Buffer,
     blocks: std::cell::Cell<usize>,
 }
 
@@ -56,6 +69,25 @@ impl SparsePass {
         tau: f32,
         sinks: SparseSinks,
     ) -> Result<Self> {
+        Self::sol_windows(device, tokens, heads, tau, sinks, 1)
+    }
+
+    pub(crate) fn check_sol_tokens(tokens: usize) -> Result<()> {
+        if tokens > MAX_TILES * SPARSE_BLOCK {
+            return Err(Error::new("too many tokens for Sol-Attn".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sol_windows(
+        device: &Device,
+        tokens: usize,
+        heads: usize,
+        tau: f32,
+        sinks: SparseSinks,
+        windows: usize,
+    ) -> Result<Self> {
+        Self::check_sol_tokens(tokens)?;
         let starts: Vec<usize> = (0..tokens).step_by(SPARSE_BLOCK).collect();
         let lengths: Vec<usize> = starts
             .iter()
@@ -68,11 +100,22 @@ impl SparsePass {
             heads,
             &starts,
             &lengths,
+            windows,
         )
     }
 
     /// VSA over a sequence of `heads` heads already in `plan`'s order, keeping `kept` video tiles.
     pub fn vsa(device: &Device, plan: &VsaPlan, heads: usize, kept: usize) -> Result<Self> {
+        Self::vsa_windows(device, plan, heads, kept, 1)
+    }
+
+    pub(crate) fn vsa_windows(
+        device: &Device,
+        plan: &VsaPlan,
+        heads: usize,
+        kept: usize,
+        windows: usize,
+    ) -> Result<Self> {
         let tokens = plan
             .tile_starts
             .iter()
@@ -90,6 +133,7 @@ impl SparsePass {
             heads,
             &plan.tile_starts,
             &plan.tile_lengths,
+            windows,
         )
     }
 
@@ -100,20 +144,21 @@ impl SparsePass {
         heads: usize,
         starts: &[usize],
         lengths: &[usize],
+        windows: usize,
     ) -> Result<Self> {
         let tiles = starts.len();
-        if tiles == 0 || heads == 0 {
-            return Err(Error::new("sparse attention over nothing".into()));
+        if tiles == 0 || !fits_rows(tokens, heads, windows, false) {
+            return Err(Error::new("invalid sparse attention dimensions".into()));
         }
         if tiles > MAX_TILES {
             return Err(Error::new(format!(
                 "sparse attention takes up to {MAX_TILES} tiles of 64 tokens, not {tiles}"
             )));
         }
-        let table = |values: &[usize]| -> Result<Buffer> {
+        let table = |values: &[usize], offset: usize| -> Result<Buffer> {
             let bytes: Vec<u8> = values
                 .iter()
-                .flat_map(|&value| (value as u32).to_ne_bytes())
+                .flat_map(|&value| ((offset + value) as u32).to_ne_bytes())
                 .collect();
             device.alloc(bytes.len(), Some(&bytes))
         };
@@ -123,8 +168,17 @@ impl SparsePass {
             tokens,
             heads,
             tiles,
-            starts: table(starts)?,
-            lengths: table(lengths)?,
+            // Only row addresses are absolute. Routes, sinks and tile lengths stay local to
+            // one seed, so all windows can reuse the same quadratic routing workspace.
+            windows: (0..windows)
+                .map(|i| {
+                    Ok(Window {
+                        starts: table(starts, i * tokens)?,
+                        routed: device.alloc(4, Some(&[0; 4]))?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+            lengths: table(lengths, 0)?,
             pooled_queries: floats(heads * tiles * HEAD)?,
             pooled_keys: floats(heads * tiles * HEAD)?,
             pooled_values: floats(heads * tiles * HEAD)?,
@@ -133,7 +187,6 @@ impl SparsePass {
             routes: device.alloc(heads * tiles * tiles * 2, None)?,
             counts: device.alloc(heads * tiles * 4, None)?,
             tails: floats(heads * tiles * TAIL)?,
-            routed: device.alloc(4, Some(&[0; 4]))?,
             blocks: std::cell::Cell::new(0),
         })
     }
@@ -146,10 +199,11 @@ impl SparsePass {
     /// units or FP32. VSA adds `gate`, `[tokens, heads × 128]`, times its coarse output.
     pub fn attend(&self, inputs: &AttentionInputs, gate: Option<&Array>) -> Result<Array> {
         let width = self.heads * HEAD;
-        if inputs.rows != self.tokens
+        if inputs.rows != self.tokens * self.windows.len()
+            || !fits_rows(self.tokens, self.heads, self.windows.len(), inputs.half)
             || inputs.heads != self.heads
             || inputs.dim != HEAD
-            || gate.is_some_and(|gate| gate.shape() != [self.tokens, width])
+            || gate.is_some_and(|gate| gate.shape() != [inputs.rows, width])
         {
             return Err(Error::new(
                 "sparse attention inputs do not match its sequence".into(),
@@ -158,6 +212,21 @@ impl SparsePass {
         if gate.is_some() && !self.is_vsa() {
             return Err(Error::new("only VSA takes a gate".into()));
         }
+        let out = Array::empty(&inputs.query.0.device, inputs.rows, width)?;
+        for window in &self.windows {
+            self.attend_window(inputs, gate, &out, window)?;
+        }
+        self.blocks.set(self.blocks.get() + 1);
+        Ok(out)
+    }
+
+    fn attend_window(
+        &self,
+        inputs: &AttentionInputs,
+        gate: Option<&Array>,
+        out: &Array,
+        window: &Window,
+    ) -> Result<()> {
         let device = &inputs.query.0.device;
         let (tiles, heads) = (self.tiles as u32, self.heads as u32);
         let pairs = self.tiles * self.heads.div_ceil(2);
@@ -167,7 +236,7 @@ impl SparsePass {
                 &inputs.query,
                 &inputs.key,
                 &inputs.value,
-                &self.starts,
+                &window.starts,
                 &self.lengths,
                 &self.pooled_queries,
                 &self.pooled_keys,
@@ -199,7 +268,7 @@ impl SparsePass {
                         &self.routes,
                         &self.counts,
                         &self.tails,
-                        &self.routed,
+                        &window.routed,
                     ],
                     &[
                         tiles,
@@ -214,7 +283,6 @@ impl SparsePass {
                     self.tiles * self.heads,
                     true,
                 )?;
-                self.blocks.set(self.blocks.get() + 1);
             }
             Routing::Vsa { prefix_tiles, kept } => device.run(
                 "vsa_select",
@@ -240,7 +308,6 @@ impl SparsePass {
             )?,
         }
 
-        let out = Array::empty(device, self.tokens, width)?;
         let parameters = [
             tiles,
             heads,
@@ -248,10 +315,11 @@ impl SparsePass {
             gate.is_some() as u32,
             scale_log2.to_bits(),
         ];
-        let gate = gate.map_or(&self.starts, |gate| &gate.buffer);
+        let gate = gate.map_or(&window.starts, |gate| &gate.buffer);
         if let Some(quantized) = &inputs.quantized {
             let mut parameters = parameters.to_vec();
-            parameters.push(self.tokens as u32);
+            // The key scales follow the query scales for the entire batch.
+            parameters.push(inputs.rows as u32);
             device.run(
                 "mpp_sparse_attention_int8_128",
                 &[
@@ -259,7 +327,7 @@ impl SparsePass {
                     &inputs.key,
                     &inputs.value,
                     &out.buffer,
-                    &self.starts,
+                    &window.starts,
                     &self.lengths,
                     &self.routes,
                     &self.counts,
@@ -282,7 +350,7 @@ impl SparsePass {
                     &inputs.key,
                     &inputs.value,
                     &out.buffer,
-                    &self.starts,
+                    &window.starts,
                     &self.lengths,
                     &self.routes,
                     &self.counts,
@@ -302,7 +370,7 @@ impl SparsePass {
                     &inputs.key,
                     &inputs.value,
                     &out.buffer,
-                    &self.starts,
+                    &window.starts,
                     &self.lengths,
                     &self.routes,
                     &self.counts,
@@ -315,17 +383,21 @@ impl SparsePass {
                 true,
             )?;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The mean fraction of (head, query block, key block) triples Sol-Attn routed exactly over
     /// the blocks attended so far, or None for VSA or before any block.
     pub fn routed_fraction(&self) -> Result<Option<f64>> {
+        self.window_routed_fraction(0)
+    }
+
+    pub(crate) fn window_routed_fraction(&self, index: usize) -> Result<Option<f64>> {
         let blocks = self.blocks.get();
         if !matches!(self.routing, Routing::Sol { .. }) || blocks == 0 {
             return Ok(None);
         }
-        let bytes = self.routed.to_bytes()?;
+        let bytes = self.windows[index].routed.to_bytes()?;
         let routed = u32::from_ne_bytes(bytes[..4].try_into().expect("four bytes"));
         Ok(Some(
             routed as f64 / (blocks * self.heads * self.tiles * self.tiles) as f64,
@@ -402,6 +474,113 @@ mod tests {
     }
 
     #[test]
+    fn sparse_windows_use_their_own_rows_scales_gates_and_counts() {
+        let device = Device::new().unwrap();
+        let layout = PackedLayout::text_to_video(71, 5, 12, 24, 40);
+        let plan = VsaPlan::for_layout(&layout);
+        let sinks = SparseSinks::for_layout(&layout);
+        let (rows, heads, windows) = (layout.len(), 3, 3);
+        assert!(!rows.is_multiple_of(SPARSE_BLOCK));
+        let width = heads * HEAD;
+        let ones = Array::from_f32(&device, 1, HEAD, &[1.0; HEAD]).unwrap();
+        let mut data = inputs(rows * windows, heads * 3, 17);
+        data[rows * 3 * width..rows * 6 * width].fill(0.0);
+        let qkv = Array::from_f32(&device, rows * windows, 3 * width, &data).unwrap();
+        let gates = Array::from_f32(
+            &device,
+            rows * windows,
+            width,
+            &inputs(rows * windows, heads, 19),
+        )
+        .unwrap();
+        for (half, int8) in [(false, false), (true, false), (true, true)] {
+            if half && !device.supports_tensor_ops() {
+                continue;
+            }
+            let prepare = |x: &Array| {
+                x.attention_inputs(heads, (&ones, &ones), 1e-5, None, half, false, int8)
+                    .unwrap()
+            };
+            let all = prepare(&qkv);
+            for (vsa, gated) in [(false, false), (true, false), (true, true)] {
+                let pass = |count| {
+                    if vsa {
+                        SparsePass::vsa_windows(
+                            &device,
+                            &plan,
+                            heads,
+                            plan.kept_video_tiles(0.5),
+                            count,
+                        )
+                    } else {
+                        SparsePass::sol_windows(&device, rows, heads, 1.3, sinks, count)
+                    }
+                    .unwrap()
+                };
+                let joint = pass(windows);
+                let gate = gated.then_some(&gates);
+                let actual = joint.attend(&all, gate).unwrap().to_f32().unwrap();
+                for window in 0..windows {
+                    let start = window * rows;
+                    let x = prepare(&qkv.slice(start, rows, 0, 3 * width).unwrap());
+                    let gate = gate.map(|g| g.slice(start, rows, 0, width).unwrap());
+                    let one = pass(1);
+                    let expected = one.attend(&x, gate.as_ref()).unwrap().to_f32().unwrap();
+                    assert_eq!(
+                        one.routed_fraction().unwrap(),
+                        joint.window_routed_fraction(window).unwrap()
+                    );
+                    assert!(
+                        expected
+                            .iter()
+                            .zip(&actual[start * width..])
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "window {window}, VSA {vsa}, gate {gated}, FP16 {half}, INT8 {int8}"
+                    );
+                }
+                if !vsa {
+                    assert_ne!(
+                        joint.window_routed_fraction(0).unwrap(),
+                        joint.window_routed_fraction(1).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_row_bounds_follow_the_kernel_precision() {
+        let tokens = 1 << 17;
+        assert!(fits_rows(tokens, 128, 1, false));
+        assert!(!fits_rows(tokens, 128, 1, true));
+        assert!(fits_rows(tokens - 1, 64, 2, true));
+        assert!(!fits_rows(tokens, 64, 2, true));
+        assert!(!fits_rows(tokens, 128, 2, false));
+    }
+
+    #[test]
+    fn sparse_windows_reject_empty_and_out_of_range_batches() {
+        let device = Device::new().unwrap();
+        let layout = PackedLayout::text_to_video(71, 5, 12, 24, 40);
+        let sol = |n| {
+            SparsePass::sol_windows(
+                &device,
+                layout.len(),
+                3,
+                1.3,
+                SparseSinks::for_layout(&layout),
+                n,
+            )
+        };
+        assert!(sol(0).is_err());
+        assert!(sol(usize::MAX).is_err());
+        let q =
+            Array::from_f32(&device, layout.len(), 3 * HEAD, &inputs(layout.len(), 3, 1)).unwrap();
+        let single = AttentionInputs::from_arrays(&q, &q, &q, 3, false).unwrap();
+        assert!(sol(2).unwrap().attend(&single, None).is_err());
+    }
+
+    #[test]
     fn int8_scores_stay_near_the_references() {
         let device = Device::new().unwrap();
         if !device.supports_tensor_ops() {
@@ -448,8 +627,15 @@ mod tests {
     #[test]
     fn sol_attn_matches_the_reference() {
         let device = Device::new().unwrap();
-        let layout = PackedLayout::text_to_video(100, 3, 16, 24, 20);
+        for tail in [31, 32, 33, 44] {
+            check_sol_tail(&device, tail);
+        }
+    }
+
+    fn check_sol_tail(device: &Device, tail: usize) {
+        let layout = PackedLayout::text_to_video(56 + tail, 3, 16, 24, 20);
         let (tokens, heads) = (layout.len(), 2);
+        assert_eq!(tokens % SPARSE_BLOCK, tail);
         let sinks = SparseSinks::for_layout(&layout);
         let (q, k, v) = (
             inputs(tokens, heads, 1),
@@ -460,13 +646,14 @@ mod tests {
         let (expected, routed) =
             mmh3_core::dit::sparse::reference(&q, &k, &v, tokens, heads, HEAD, 1.3, scale, sinks);
         assert!(routed < 1.0, "every block routed, which tests nothing");
-        let upload = |x: &[f32]| Array::from_f32(&device, tokens, heads * HEAD, x).unwrap();
-        for (half, tolerance) in precisions(&device) {
-            let sparse = SparsePass::sol(&device, tokens, heads, 1.3, sinks).unwrap();
+        let upload = |x: &[f32]| Array::from_f32(device, tokens, heads * HEAD, x).unwrap();
+        for (half, tolerance) in precisions(device) {
+            let sparse = SparsePass::sol(device, tokens, heads, 1.3, sinks).unwrap();
             let inputs =
                 AttentionInputs::from_arrays(&upload(&q), &upload(&k), &upload(&v), heads, half)
                     .unwrap();
             let out = sparse.attend(&inputs, None).unwrap().to_f32().unwrap();
+            assert!(out.iter().all(|value| value.is_finite()));
             let difference = largest_difference(&out, &expected);
             assert!(
                 difference < tolerance,

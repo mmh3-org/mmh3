@@ -1,0 +1,54 @@
+namespace h3net
+
+pub fn dial_peer(address: std.sys.SocketAddr, rank: u32, token: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 60, nsec: 0 }))?
+    errdefer std.sys.Net.close(move fd) ?? ()
+    let join = h3wire.JoinShard { rank, token: token.clone() }
+    send(fd, .JoinShard, 0, h3wire.encode_join_shard(join)?, [], CONTROL_LIMIT)?
+    move fd
+}
+
+pub fn identify_peer(fd: std.os.Fd, rank: u32, token: str) -> u32 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    let body = expect(fd, .JoinShard, 0, CONTROL_LIMIT)?
+    let join = h3wire.decode_join_shard(body)?
+    check(join.position == body.len() && join.value.rank < rank && std.crypto.ct_eq(std.bytes.of_str(join.value.token),std.bytes.of_str(token)))?
+    join.value.rank
+}
+
+fn validate_write(write: h3wire.ShardWrite, size: u64) fails { std.Malformed } {
+    check(write.last <= 1 && write.bytes == size && write.offset <= std.u64.MAX - size)?
+}
+
+pub fn send_write(fd: std.os.Fd, write: h3wire.ShardWrite, payload: [u8], limit: u64) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    check(limit <= BODY_LIMIT)?
+    validate_write(write, payload.len())?
+    send(fd, .ShardWrite, 0, h3wire.encode_shard_write(write), payload, limit)?
+}
+
+pub fn receive_write(fd: std.os.Fd, rank: u32, limit: u64) -> Reply<h3wire.ShardWrite> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(limit <= BODY_LIMIT)?
+    let body = expect(fd, .ShardWrite, 0, limit)?
+    let result = h3wire.decode_shard_write(body)?
+    check(result.value.to == rank)?
+    validate_write(result.value, body.len() - result.position)?
+    Reply { value: result.value, body, position: result.position }
+}
+
+pub fn receive_write_into(fd: std.os.Fd, expected: h3wire.ShardWrite, mut out: std.bytes.Bytes)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    receive_write_after(fd,expected,0,mut out)?
+}
+
+// In a mixed mesh, earlier RDMA rows occupy their wire offsets without
+// contributing bytes to the packed socket buffer.
+pub fn receive_write_after(fd: std.os.Fd, expected: h3wire.ShardWrite, skipped: u64, mut out: std.bytes.Bytes)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    check(expected.offset >= skipped && expected.offset-skipped == out.len())?
+    check(expected.bytes <= BODY_LIMIT - h3wire.SHARD_WRITE_BYTES)?
+    validate_write(expected, expected.bytes)?
+    let size = h3wire.SHARD_WRITE_BYTES + expected.bytes
+    check(expect_length(fd, .ShardWrite, 0, size)? == size)?
+    let descriptor = h3wire.decode_shard_write(read_bytes(fd, h3wire.SHARD_WRITE_BYTES, false)?)?
+    check(descriptor.position == h3wire.SHARD_WRITE_BYTES && descriptor.value == expected)?
+    read_into(fd, mut out, expected.bytes, false)?
+}

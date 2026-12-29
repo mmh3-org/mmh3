@@ -1,0 +1,155 @@
+namespace h3graph
+
+@derive(Show) pub struct Problem { message: str }
+@derive(Copy, Eq, Show)
+pub struct Buffer { priv id: u64, rows: u64, cols: u64, bytes: u64 }
+
+pub fn Buffer.index(b: Buffer) -> u64 { b.id }
+pub fn Buffer.len(b: Buffer) -> u64 { b.rows * b.cols }
+pub fn Buffer.reshape(b: Buffer, rows: u64, cols: u64) -> Buffer fails { Problem } {
+    if rows == 0 || b.len() % rows != 0 || b.len() / rows != cols {
+        fail Problem { message: "invalid reshape of $b to ${rows}x$cols" }
+    }
+    Buffer { rows, cols, ..b }
+}
+
+pub struct Tensor {
+    shape: Vec<u64>, dtype: str, offset: u64, bytes: u64, file: u64 = 0, scale: f32 = 1.0
+}
+
+pub enum Source {
+    Empty
+    Checkpoint { key: str, file: u64, offset: u64 }
+    Floats(Vec<f32>)
+    Words(Vec<u32>)
+    Input(str)
+}
+
+pub enum Op {
+    Gather { x: Buffer, scales: Buffer, values: Buffer, factors: Buffer }
+    Scatter { sent: Buffer, received: Buffer }
+    Bind { buf: Buffer, source: Source }
+    Kernel { name: str, args: Vec<Buffer>, params: Vec<u32>, count: u64, groups: bool }
+    Product { x: Buffer, w: Buffer, out: Buffer, offset: u64, half: bool }
+}
+
+pub struct Graph {
+    tensors: Map<str, Tensor>
+    ops: Vec<Op>
+    last: Vec<u64>
+    priv bound: Map<str, Buffer>
+}
+
+pub fn Graph.new() -> Graph {
+    Graph { tensors: Map.new(), ops: [], last: [], bound: Map.new() }
+}
+
+pub fn Graph.has(g: Graph, name: str) -> bool { g.tensors.contains(name) }
+pub fn Graph.spec(g: Graph, name: str) -> Tensor fails { Problem } {
+    let .Some(t) = g.tensors.lookup(name) else { fail Problem { message: "missing tensor $name" } }
+    t
+}
+pub fn Graph.shape(g: Graph, name: str) -> Vec<u64> fails { Problem } { g.spec(name)?.shape }
+pub fn Graph.kind(g: Graph, name: str) -> str fails { Problem } { g.spec(name)?.dtype }
+
+pub fn Graph.bind(mut g: Graph, rows: u64, cols: u64, bytes: u64, move source: Source) -> Buffer fails { Problem } {
+    if rows == 0 || cols == 0 || rows > 4294967295 / cols || bytes == 0 || bytes > 17179869180 {
+        fail Problem { message: "invalid device allocation ${rows}x$cols ($bytes bytes)" }
+    }
+    let buf = Buffer { id: g.last.len(), rows, cols, bytes }
+    g.last.push(g.ops.len())
+    g.ops.push(.Bind { buf, source: move source })
+    buf
+}
+pub fn Graph.empty(mut g: Graph, rows: u64, cols: u64) -> Buffer fails { Problem } {
+    if cols == 0 || rows > 4294967295 / cols { fail Problem { message: "matrix extent overflow" } }
+    g.bind(rows, cols, 4 * rows * cols, .Empty)?
+}
+pub fn Graph.raw(mut g: Graph, bytes: u64) -> Buffer fails { Problem } { g.bind(1, bytes, bytes, .Empty)? }
+pub fn Graph.input(mut g: Graph, key: str, rows: u64, cols: u64) -> Buffer fails { Problem } {
+    if cols == 0 || rows > 4294967295 / cols { fail Problem { message: "input extent overflow" } }
+    g.bind(rows, cols, 4 * rows * cols, .Input(key.clone()))?
+}
+pub fn Graph.floats(mut g: Graph, rows: u64, cols: u64, move values: Vec<f32>) -> Buffer fails { Problem } {
+    if rows == 0 || values.len() % rows != 0 || values.len() / rows != cols { fail Problem { message: "input float count mismatch" } }
+    g.bind(rows, cols, values.len() * 4, .Floats(move values))?
+}
+pub fn Graph.words(mut g: Graph, move values: Vec<u32>) -> Buffer fails { Problem } {
+    g.bind(1, values.len(), values.len() * 4, .Words(move values))?
+}
+pub fn Graph.touch(mut g: Graph, b: Buffer) fails { Problem } {
+    if b.id >= g.last.len() { fail Problem { message: "unknown buffer $b" } }
+    g.last[b.id] = g.ops.len()
+}
+pub fn Graph.run(mut g: Graph, name: str, args: [Buffer], params: [u32], count: u64, groups: bool) fails { Problem } {
+    if count == 0 { return }
+    if name == "" || args.len() == 0 || args.len() > 30 || count > 4294967295 || params.len() > 1024 {
+        fail Problem { message: "invalid dispatch $name" }
+    }
+    let buffers = Vec.with_capacity<Buffer>(args.len())
+    for b in args {
+        g.touch(b)?
+        buffers.push(b)
+    }
+    let spec = Vec.with_capacity<u32>(params.len())
+    for value in params { spec.push(value) }
+    g.ops.push(.Kernel { name: name.clone(), args: move buffers, params: move spec, count, groups })
+}
+pub fn Graph.weight(mut g: Graph, name: str) -> Buffer fails { Problem } {
+    if g.bound.lookup(name) is .Some(b) { return b }
+    let t = g.spec(name)?
+    let rows: u64 = if t.shape.len() > 1 { t.shape[0] } else { 1 }
+    let len: u64 = 1
+    for n in t.shape {
+        if n == 0 || len > 4294967295 / n { fail Problem { message: "invalid shape for $name" } }
+        len *= n
+    }
+    let size: u64 = match t.dtype {
+        "F32" | "U32" | "I32" => 4
+        "F16" | "BF16" => 2
+        "I8" | "U8" => 1
+        _ => fail Problem { message: "unsupported type ${t.dtype} for $name" }
+    }
+    if len * size != t.bytes { fail Problem { message: "incorrect byte count for $name" } }
+    let b = g.bind(rows, len / rows, t.bytes, .Checkpoint { key: name.clone(), file: t.file, offset: t.offset })?
+    g.bound.insert(name.clone(), b)
+    b
+}
+pub fn Graph.value_code(g: Graph, name: str) -> u32 fails { Problem } {
+    match g.kind(name)? {
+        "F32" => 0
+        "F16" => 1
+        "BF16" => 2
+        "I8" => 3
+        _ => fail Problem { message: "cannot convert $name to floats" }
+    }
+}
+
+pub fn Graph.array(mut g: Graph, name: str) -> Buffer fails { Problem } {
+    let b = g.weight(name)?
+    let code = g.value_code(name)?
+    if code == 0 { return b }
+    let out = g.empty(b.rows, b.cols)?
+    g.run("convert_float", [b, out], [b.len().to_u32(), code, 0], b.len(), false)?
+    out
+}
+pub fn Graph.vector(mut g: Graph, name: str) -> Buffer fails { Problem } {
+    let b = g.array(name)?
+    b.reshape(1, b.len())?
+}
+pub fn Graph.product(mut g: Graph, x: Buffer, w: Buffer, out: Buffer, offset: u64, half: bool) fails { Problem } {
+    let size: u64 = if half { 2 } else { 4 }
+    if x.cols != w.cols || w.rows > out.cols || x.rows > out.rows || offset > out.len() - ((x.rows - 1) * out.cols + w.rows) ||
+        x.bytes != x.len() * size || w.bytes != w.len() * size || out.bytes != out.len() * 4 {
+        fail Problem { message: "invalid product $x by $w into $out" }
+    }
+    g.touch(x)?
+    g.touch(w)?
+    g.touch(out)?
+    g.ops.push(.Product { x, w, out, offset, half })
+}
+pub fn Graph.matmul(mut g: Graph, x: Buffer, w: Buffer) -> Buffer fails { Problem } {
+    let out = g.empty(x.rows, w.rows)?
+    g.product(x, w, out, 0, false)?
+    out
+}

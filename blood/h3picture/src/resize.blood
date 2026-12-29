@@ -1,0 +1,148 @@
+namespace h3picture
+
+priv fn sinc(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    let a = x*3.141592653589793
+    a.sin()/a
+}
+
+struct Fixed { first: u64, weights: Vec<i32> }
+
+priv fn taps(input: u64, output: u64) -> Vec<Fixed> {
+    let scale = input.to_f64()/output.to_f64()
+    let filter = scale.max(1.0)
+    let result = Vec.with_capacity<Fixed>(output)
+    for i in 0..output {
+        let centre = (i.to_f64()+0.5)*scale
+        let first = (centre-3.0*filter+0.5).max(0.0).to_u64()
+        let last = std.num.min(input,(centre+3.0*filter+0.5).to_u64())
+        let raw = Vec.with_capacity<f64>(last-first)
+        let sum: f64 = 0.0
+        for j in first..last {
+            let x = (j.to_f64()-centre+0.5)/filter
+            let weight = if x >= -3.0 && x < 3.0 { sinc(x)*sinc(x/3.0) } else { 0.0 }
+            raw.push(weight)
+            sum += weight
+        }
+        let weights = Vec.with_capacity<i32>(last-first)
+        for value in raw {
+            let weight = if sum != 0.0 { value/sum } else { value }
+            weights.push((weight*4194304.0).round().to_i32())
+        }
+        result.push(Fixed { first, weights })
+    }
+    result
+}
+
+priv fn sample(data: [u8], base: u64, stride: u64, tap: Fixed) -> u8 {
+    let sum: i32 = 2097152
+    for i in 0..tap.weights.len() {
+        sum += data[base+(tap.first+i)*stride].to_i32()*tap.weights[i]
+    }
+    std.num.min(255, std.num.max(0, sum >> 22)).to_u8()
+}
+
+pub fn resize(p: h3media.Picture, w: u64, h: u64) -> h3media.Picture {
+    assert w > 0 && h > 0
+    let data = rgb8(p)
+    if p.width != w {
+        let horizontal = taps(p.width,w)
+        let rows = Vec.with_capacity<u8>(p.height*w*3)
+        for y in 0..p.height {
+            for tap in horizontal {
+                for c in 0..3 { rows.push(sample(data,y*p.width*3+c,3,tap)) }
+            }
+        }
+        data = move rows
+    }
+    if p.height != h {
+        let vertical = taps(p.height,h)
+        let out = Vec.with_capacity<u8>(h*w*3)
+        for tap in vertical {
+            for i in 0..(w*3) { out.push(sample(data,i,w*3,tap)) }
+        }
+        data = move out
+    }
+    from_rgb8(data,w,h)
+}
+
+// Darwin sinf rounds a reduced polynomial to FP32. Blood's f32.sin rounds
+// the FP64 sine instead, changing pixels close to half-byte boundaries.
+priv fn lanczos_sine(angle: f32) -> f32 {
+    let x = angle.abs().to_f64()
+    if x < 0.000244140625 { return angle }
+    let quadrant = nearest(x*0.63661977236758138)
+    let r = std.f64.fma(-quadrant.to_f64(),1.5707963267948966,x)
+    let z = r*r
+    let value: f64 = 0.0
+    if quadrant % 2 == 0 {
+        let cubic = r*z
+        let high = std.f64.fma(z,-0.00019515283191485737,0.0083321607618555751)
+        let low = std.f64.fma(cubic,-0.16666654609548576,r)
+        value = std.f64.fma(z*cubic,high,low)
+    } else {
+        let high = std.f64.fma(z,0.000024383567311838599,-0.0013886681647984319)
+        let low = std.f64.fma(z,0.041666620357131375,-0.49999999694475988)
+        value = std.f64.fma(z,std.f64.fma(z*z,high,low),1.0)
+    }
+    if (quadrant % 4 >= 2) != (angle < 0.0) { -value.to_f32() } else { value.to_f32() }
+}
+
+priv fn sinc32(x: f32) -> f32 {
+    if x == 0.0 { return 1.0 }
+    let a = x*3.141592653589793
+    lanczos_sine(a)/a
+}
+
+struct FloatTap { first: u64, weights: Vec<f32> }
+
+priv fn float_taps(input: u64, output: u64) -> Vec<FloatTap> {
+    let scale = input.to_f32()/output.to_f32()
+    let filter = scale.max(1.0)
+    let result = Vec.with_capacity<FloatTap>(output)
+    for i in 0..output {
+        let centre = (i.to_f32()+0.5)*scale
+        let first = std.num.min(input-1,(centre-3.0*filter).max(0.0).to_u64())
+        let last = std.num.min(input,std.num.max(first+1,(centre+3.0*filter).ceil().to_u64()))
+        let weights = Vec.with_capacity<f32>(last-first)
+        let sum: f32 = 0.0
+        for j in first..last {
+            let x = (j.to_f32()-(centre-0.5))/filter
+            let weight = if x.abs() < 3.0 { sinc32(x)*sinc32(x/3.0) } else { 0.0 }
+            weights.push(weight)
+            sum += weight
+        }
+        for k in 0..weights.len() { weights[k] = weights[k]/sum }
+        result.push(FloatTap { first, weights })
+    }
+    result
+}
+
+// PNG output uses image’s vertical-first FP32 filter with a single final rounding.
+pub fn png_pixels(p: h3media.Picture, w: u64, h: u64) -> h3media.Picture {
+    assert w > 0 && h > 0
+    let data = rgb8(p)
+    if p.width == w && p.height == h { return from_rgb8(data,w,h) }
+    let vertical = float_taps(p.height,h)
+    let horizontal = float_taps(p.width,w)
+    let out = Vec.with_capacity<u8>(w*h*3)
+    let row = Vec.with_capacity<f32>(p.width*3)
+    for v in vertical {
+        row.clear()
+        for i in 0..(p.width*3) {
+            let sum: f32 = 0.0
+            for j in 0..v.weights.len() {
+                sum += data[(v.first+j)*p.width*3+i].to_f32()*v.weights[j]
+            }
+            row.push(sum)
+        }
+        for u in horizontal {
+            for c in 0..3 {
+                let sum: f32 = 0.0
+                for j in 0..u.weights.len() { sum += row[(u.first+j)*3+c]*u.weights[j] }
+                out.push(byte(sum.round()))
+            }
+        }
+    }
+    from_rgb8(out,w,h)
+}

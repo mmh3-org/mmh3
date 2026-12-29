@@ -1,0 +1,5 @@
+Package {
+    name: "h3proof"
+    caps: []
+    deps: [Dep { name: "h3graph" }, Dep { name: "verify", source: .Blood }]
+}

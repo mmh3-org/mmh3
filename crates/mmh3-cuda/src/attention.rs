@@ -8,6 +8,12 @@ use std::ptr;
 
 pub use mmh3_core::shard::HEAD_DIM;
 
+/// Whether the quantised attention kernel is available on the current CUDA device.
+pub fn supports_int8_fp8() -> bool {
+    // SAFETY: the query only reads the loaded kernel's attributes on the calling thread.
+    unsafe { mmh3_attention_supports_int8_fp8() != 0 }
+}
+
 /// Strides in elements of the query, key, value and output tensors, in that order, and the
 /// attention pattern.
 #[repr(C)]
@@ -156,6 +162,7 @@ struct RawSparseWorkspace {
 }
 
 unsafe extern "C" {
+    fn mmh3_attention_supports_int8_fp8() -> c_int;
     fn mmh3_attention_quantized(
         query: *const c_void,
         key: *const c_void,

@@ -1,0 +1,339 @@
+namespace h3gpu.probe
+
+priv fn read_checkpoint(d: h3gpu.Device, files: h3gpu.Files, file: u64, bytes: u64)
+    needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+    for missing in [true,false] {
+        let graph = h3graph.Graph.new()
+        let _ = graph.bind(1, bytes/4, bytes, .Checkpoint { file, offset: 0, key: "first" })?
+        if missing { let _ = graph.input("absent",1,1)? }
+        let _ = graph.bind(1,1,4,.Checkpoint { file, offset: 0, key: "small" })?
+        let second = graph.bind(1, bytes/4, bytes, .Checkpoint { file, offset: bytes, key: "second" })?
+        let error = try {
+            let _ = d.execute(files,graph,Map.new(),[second])?
+            ""
+        } catch { h3graph.Problem { message } => message }
+        if missing {
+            assert error == "missing graph input absent"
+        } else {
+            assert error == "incomplete read of $bytes bytes for second"
+        }
+        let good = h3graph.Graph.new()
+        let _ = good.bind(1, bytes/4, bytes, .Checkpoint { file, offset: 0, key: "first" })?
+        let last = good.bind(1, bytes/4, bytes, .Checkpoint { file, offset: bytes-4, key: "last" })?
+        let row = d.execute(files,good,Map.new(),[last])?
+        assert row[0][0] == 1.0 && row[0][bytes/4-1] == 2.0
+    }
+}
+
+priv fn check_scratch(d: h3gpu.Device, files: h3gpu.Files, width: u64)
+    needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+    let g = h3graph.Graph.new()
+    let x = g.floats(1,width,Vec.filled<f32>(width,1.0))?
+    let a = g.add(x,x)?
+    let b = g.add(a,x)?
+    let c = g.add(b,x)?
+    let out = g.add(c,x)?
+    let before = d.stats()
+    let result = d.execute(files,g,Map.new(),[out])?
+    let after = d.stats()
+    assert result[0] == Vec.filled<f32>(width,5.0)
+    assert after[0] == before[0] + 1
+    assert after[2] == before[2] + 1
+}
+
+priv fn check_shared_pool(mut d: h3gpu.Device, files: h3gpu.Files)
+    needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+    let mib = 1048576u64
+    d.worker_limit(0.25,[0,0])?
+    assert (try d.worker_limit(1.0,[1])).is_err()
+    assert d.budget == 256*mib
+    let oversized = h3graph.Graph.new()
+    let _ = oversized.raw(257*mib)?
+    assert (try d.execute(files,oversized,Map.new(),[])).is_err()
+
+    // A live output stands in for another slot's weights while this slot changes shape.
+    let other = h3graph.Graph.new()
+    let weights = other.empty(1,48*mib)?
+    let held = d.output(files,other,weights)?
+    defer h3gpu.Output.close(move held)
+    let before = d.stats()
+    for size in [96u64,80,96] {
+        let g = h3graph.Graph.new()
+        let _ = g.raw(size*mib)?
+        let _ = d.execute(files,g,Map.new(),[])?
+    }
+    assert d.stats()[2] == before[2]+1
+
+    // The next allocation fits this graph but forces the aggregate above 512 MiB.
+    let large = h3graph.Graph.new()
+    let _ = large.raw(240*mib)?
+    let _ = d.execute(files,large,Map.new(),[])?
+    let reused = d.stats()[2]
+    let again = h3graph.Graph.new()
+    let _ = again.raw(96*mib)?
+    let _ = d.execute(files,again,Map.new(),[])?
+    assert d.stats()[2] == reused
+    d.limit(0.0)?
+}
+
+priv fn check_pool_pressure(mut d: h3gpu.Device, files: h3gpu.Files)
+    needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+    d.limit(32.0 / 1024.0)?
+    let before = d.stats()
+    for mib in [32u64, 32, 24, 32] {
+        let g = h3graph.Graph.new()
+        let _ = g.raw(mib * 1048576)?
+        let _ = d.execute(files,g,Map.new(),[])?
+    }
+    assert d.stats()[2] == before[2] + 1
+    d.limit(0.0)?
+}
+
+priv fn check_capacity(mut d: h3gpu.Device, files: h3gpu.Files)
+    needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+    let previous = d.budget
+    defer { d.budget = previous }
+    let mib = 1048576u64
+    // A different size on each request distinguishes larger matches from exact reuse.
+    for (size, budget, reuse) in [(288u64,0u64,false), (256u64,640u64,false), (272u64,0u64,true)] {
+        let g = h3graph.Graph.new()
+        let _ = g.raw(size*mib)?
+        d.budget = budget*mib
+        let before = d.stats()
+        let _ = d.execute(files,g,Map.new(),[])?
+        let after = d.stats()
+        assert after[2] == before[2] + (if reuse { 1 } else { 0 })
+    }
+    let g = h3graph.Graph.new()
+    let pixels = g.empty(1,280*mib/4)?
+    let out = d.output(files,g,pixels)?
+    defer h3gpu.Output.close(move out)
+    assert h3gpu.Gpu.storage(out.handle(),pixels.bytes) != 0
+    check_scratch(d,files,17)?
+    d.budget = 3 * 19 * 4
+    check_scratch(d,files,19)?
+}
+
+priv fn check_submissions(d: h3gpu.Device, path: str, bytes: u64)
+    needs { h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+    let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
+    defer h3gpu.Weights.close(move weights)
+    let file = weights.files.add(path)?
+    for (size, batches) in [(4u64,1u64), (bytes,2u64), (bytes,1u64)] {
+        let g = h3graph.Graph.new()
+        let x = g.floats(1,1,[3.0])?
+        let y = g.add(x,x)?
+        let _ = g.bind(1,size/4,size,.Checkpoint { file,offset: 0,key: "matrix" })?
+        let z = g.add(y,y)?
+        let before = d.stats()
+        let row = weights.execute(d,g,Map.new(),[z])?
+        assert row[0][0] == 12.0
+        let after = d.stats()
+        assert after[0] == before[0] + batches
+    }
+}
+
+priv fn check_pool(d: h3gpu.Device) needs { std.sys.Fs, std.sys.Env, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("mmh3-reads")?
+    defer tmp.close_quiet()
+    let path = tmp.join("weights")?
+    let bytes = 8388608u64 + 4
+    let data = Vec.zeroed_u8(2*bytes-4)
+    std.bytes.store_u32_le_slice(mut data,bytes-4,0x3f800000)
+    std.bytes.store_u32_le_slice(mut data,2*bytes-8,0x40000000)
+    std.sys.Fs.write(path,data)?
+    check_submissions(d,path,bytes)?
+    let files = h3gpu.Files.new()
+    let weights = h3gpu.Weights.new(d,move files)
+    defer h3gpu.Weights.close(move weights)
+    let file = weights.files.add(path)?
+    read_checkpoint(d,weights.files,file,bytes)?
+    let graph = h3graph.Graph.new()
+    let _ = graph.bind(1,bytes/4,bytes,.Checkpoint { file, offset: 0, key: "left" })?
+    let _ = graph.bind(1,1,4,.Checkpoint { file, offset: 4, key: "scale" })?
+    let last = graph.bind(1,bytes/4,bytes,.Checkpoint { file, offset: bytes-4, key: "right" })?
+    let result = weights.output(d,graph,last)?
+    assert weights.stats().0 == bytes
+    defer h3gpu.Output.close(move result)
+    let data = Vec.filled<f32>(bytes/4,0.0)
+    assert h3gpu.Gpu.read(result.handle(),mut data,bytes) == 0
+    assert data[0] == 1.0 && data[bytes/4-1] == 2.0
+}
+
+priv fn check_adjacent_graphs(mut d: h3gpu.Device)
+    needs { std.sys.Fs, std.sys.Env, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("mmh3-admission")?
+    defer tmp.close_quiet()
+    let left = tmp.join("left")?
+    let right = tmp.join("right")?
+    std.sys.Fs.write(left,[0,0,128,63,0,0,64,64])?
+    std.sys.Fs.write(right,[0,0,0,64])?
+    let kept = h3gpu.Weights.new(d,h3gpu.Files.new())
+    defer h3gpu.Weights.close(move kept)
+    let other = h3gpu.Files.new()
+    defer h3gpu.Files.close(move other)
+    let file = kept.files.add(left)?
+    assert other.add(right)? == file
+    let g = h3graph.Graph.new()
+    let out = g.bind(1,1,4,.Checkpoint { file,offset: 0,key: "weight" })?
+    let previous = d.budget
+    defer { d.budget = previous }
+    d.budget = 8
+    assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    assert kept.stats().0 == 4
+    assert kept.alongside(d,other,g,Map.new(),[out])?[0][0] == 2.0
+    assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    assert kept.stats().1 == 1 && kept.stats().2 == 4
+    d.budget = 3
+    assert (try kept.alongside(d,other,g,Map.new(),[out])).is_err()
+    assert kept.stats().0 == 4
+    d.budget = 4
+    assert kept.alongside(d,other,g,Map.new(),[out])?[0][0] == 2.0
+    assert kept.stats().0 == 0
+    assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    assert kept.stats().2 == 8
+
+    let setup = h3graph.Graph.new()
+    let input = setup.bind(1,1,4,.Checkpoint { file,offset: 4,key: "projection" })?
+    d.budget = 8
+    assert kept.prepare(d,setup,Map.new(),[input])?[0][0] == 3.0
+    for _i in 0..2 {
+        assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    }
+    assert kept.stats().2 == 16 && kept.stats().1 == 2
+    d.budget = 12
+    assert kept.prepare(d,setup,Map.new(),[input])?[0][0] == 3.0
+    assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    assert kept.prepare(d,setup,Map.new(),[input])?[0][0] == 3.0
+    assert kept.stats().0 == 8 && kept.stats().1 == 4 && kept.stats().2 == 20
+
+    let decoder = kept.files.add(right)?
+    let video = h3graph.Graph.new()
+    let pixel = video.bind(1,1,4,.Checkpoint { file: decoder,offset: 0,key: "decoder" })?
+    d.budget = 16
+    for _i in 0..2 { assert kept.decode(d,decoder,video,Map.new(),pixel)?[0] == 2.0 }
+    assert kept.held() == 12 && kept.retained(decoder)
+    assert kept.decoder_stats().1 == 1 && kept.decoder_stats().2 == 4
+    d.budget = 12
+    assert kept.execute(d,g,Map.new(),[out])?[0][0] == 1.0
+    assert kept.held() == 8 && !kept.retained(decoder)
+    assert kept.stats().1 == 5 && kept.stats().2 == 20
+    d.budget = 16
+    assert kept.decode(d,decoder,video,Map.new(),pixel)?[0] == 2.0
+    kept.forget(file,file+1)
+    assert kept.held() == 4 && kept.retained(decoder)
+    assert (try kept.execute(d,g,Map.new(),[out])).is_err()
+    assert kept.files.add(left)? > decoder
+    assert kept.decode(d,decoder,video,Map.new(),pixel)?[0] == 2.0
+    assert kept.decoder_stats().1 == 2 && kept.decoder_stats().2 == 8
+    d.budget = 4
+    assert kept.alongside(d,other,g,Map.new(),[out])?[0][0] == 2.0
+    assert kept.held() == 0 && !kept.retained(decoder)
+    d.budget = 16
+    assert kept.decode(d,decoder,video,Map.new(),pixel)?[0] == 2.0
+    kept.forget(decoder,decoder+1)
+    assert kept.held() == 0 && !kept.retained(decoder)
+    assert (try kept.decode(d,decoder,video,Map.new(),pixel)).is_err()
+}
+
+priv fn check_encoder(mut d: h3gpu.Device)
+    needs { std.sys.Fs, std.sys.Env, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("mmh3-language")?
+    defer temp.close_quiet()
+    let path = temp.join("weights")?
+    std.sys.Fs.write(path,[0,0,128,63,0,0,64,64])?
+    let w = h3gpu.Weights.new(d,h3gpu.Files.new())
+    defer h3gpu.Weights.close(move w)
+    let file = w.files.add(path)?
+    let g = h3graph.Graph.new()
+    let word = g.bind(1,1,4,.Checkpoint { file,offset: 0,key: "embed_tokens.weight" })?
+    let layer = g.bind(1,1,4,.Checkpoint { file,offset: 4,key: "layers.0.w" })?
+    let out = g.add(layer,word)?
+    let previous = d.budget
+    defer { d.budget = previous }
+    d.budget = g.schedule([out])?.peak+4
+    assert w.encode(d,g,out,.Some(0))?[0] == 4.0
+    assert w.encoder_stats() == (4,0,8)
+    assert w.encode(d,g,out,.Some(0))?[0] == 4.0
+    assert w.encoder_stats() == (4,1,12)
+    assert w.encode(d,g,out,.Some(1))?[0] == 4.0
+    assert w.encoder_stats() == (0,1,20)
+    assert w.encode(d,g,out,.Some(0))?[0] == 4.0
+    assert w.encoder_stats().0 == 4
+    let decoder = w.files.add(path)?
+    let h = h3graph.Graph.new()
+    let pixel = h.bind(1,1,4,.Checkpoint { file: decoder,offset: 0,key: "pixel" })?
+    d.budget = 8
+    assert w.decode(d,decoder,h,Map.new(),pixel)?[0] == 1.0
+    assert w.encoder_stats().0 == 0 && w.decoder_stats().0 == 4
+    d.budget = 1024
+    assert w.encode(d,g,out,.Some(0))?[0] == 4.0
+    assert w.held() == 8
+    w.forget(file,file+1)
+    assert w.held() == 4 && w.retained(decoder) && !w.retained(file)
+    assert (try w.encode(d,g,out,.Some(0))).is_err()
+    let missing = h3graph.Graph.new()
+    let first = missing.bind(1,1,4,.Checkpoint { file: decoder,offset: 0,key: "layers.0.w" })?
+    let last = missing.bind(1,1,4,.Checkpoint { file,offset: 4,key: "layers.1.w" })?
+    let result = missing.add(first,last)?
+    let reads = w.encoder_stats().2
+    assert (try w.encode(d,missing,result,.Some(0))).is_err()
+    assert w.encoder_stats().2 == reads+4 && w.encoder_stats().0 == 0
+    assert w.held() == 4 && w.retained(decoder)
+}
+
+pub fn main() fails { h3graph.Problem, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, h3gpu.Serial, h3gpu.Gpu, h3gpu.Disk } {
+        let args = std.os.args()
+        if args.len() != 2 { fail h3graph.Problem { message: "expected the paths of ops.metal and matmul.metal" } }
+        let ops = std.sys.Fs.read(args[0])?
+        let d = h3gpu.Device.open(ops, std.sys.Fs.read(args[1])?)?
+        defer h3gpu.Device.close(move d)
+        let files = h3gpu.Files.new()
+        defer h3gpu.Files.close(move files)
+        let g = h3graph.Graph.new()
+        let x = g.floats(2, 3, [1.0, 2.0, 3.0, -1.0, -2.0, -3.0])?
+        let w = g.input("weight", 2, 3)?
+        let inputs = Map.new<str,Vec<f32>>()
+        inputs.insert("weight", [3.0, 4.0, 5.0, 0.0, 2.0, 1.0])
+        let y = g.matmul(x, w)?
+        let t = g.transpose(y)?
+        let z = g.add(t, y)?
+        let values = d.execute(files, g, inputs, [z, y])?
+        assert values[0] == [52.0, -19.0, -19.0, -14.0]
+        assert values[1] == [26.0, 7.0, -26.0, -7.0]
+        check_adjacent_graphs(mut d)?
+        check_encoder(mut d)?
+        if h3gpu.Gpu.backend() == 1 {
+            check_capacity(mut d,files)?
+            check_pool_pressure(mut d,files)?
+            check_shared_pool(mut d,files)?
+            let file = files.add(args[0])?
+            let before = d.stats()
+            for offset in [0u64,4u64] {
+                let graph = h3graph.Graph.new()
+                let row = graph.bind(1,1,4,.Checkpoint { file, offset, key: "streamed" })?
+                let result = d.execute(files,graph,Map.new(),[row])?
+                assert result[0][0].to_bits() == std.bytes.load_u32_le(ops,offset)
+            }
+            let after = d.stats()
+            assert after[2] > before[2]
+            // Room for two large weights, excluding the small weight between them.
+            d.budget = 3 * (8388608 + 4)
+            let readers = h3gpu.ReadPool.new(2)
+            defer h3gpu.ReadPool.release(move readers)
+            let lanes = readers.lanes()
+            scope {
+                let pool = fork { lanes.serve() }
+                defer {
+                    lanes.close()
+                    std.tasks.Task.join(move pool)
+                }
+                provide { h3gpu.Pooled(lanes) } { check_pool(d)? }
+            }
+        }
+        let stats = d.stats()
+        std.sys.Stdio.eprintln("GPU arithmetic OK, tensor operations ${d.fast}, ${stats[0]} command buffers")
+    }
+}

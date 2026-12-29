@@ -1,0 +1,113 @@
+namespace h3shard
+
+pub const HEAD_DIM: u64 = 128
+
+pub struct Shard {
+    rank: u32
+    spans: Vec<h3wire.ShardSpan>
+}
+
+fn check(ok: bool) fails { std.Malformed } {
+    if !ok { fail std.Malformed { at: 0 } }
+}
+
+fn product(a: u64, b: u64) -> u64 fails { std.Malformed } {
+    check(b == 0 || a <= std.u64.MAX / b)?
+    a * b
+}
+
+fn validate(rank: u32, spans: [h3wire.ShardSpan], tokens: u64, heads: u64) fails { std.Malformed } {
+    check(rank.to_u64() < spans.len() && spans.len() <= 4096)?
+    let t: u32 = 0
+    let h: u32 = 0
+    for span in spans {
+        check(span.tokens[0] == t && span.tokens[1] > t)?
+        check(span.heads[0] == h && span.heads[1] > h)?
+        t = span.tokens[1]
+        h = span.heads[1]
+    }
+    check(t.to_u64() == tokens && h.to_u64() == heads)?
+}
+
+pub fn Shard.own(s: Shard) -> h3wire.ShardSpan { s.spans[s.rank.to_u64()] }
+pub fn Shard.is_whole(s: Shard) -> bool { s.spans.len() == 1 }
+
+fn cut(total: u64, ranks: u64, alignment: u64, weights: [f64]) -> Vec<u32> fails { std.Malformed } {
+    check(total >= ranks && total <= std.u32.MAX.to_u64())?
+    let step = std.num.max(1u64, alignment)
+    let ends = Vec.with_capacity<u32>(ranks)
+    if weights.len() == 0 {
+        let each = total / ranks / step * step
+        for i in 1..ranks { ends.push((i * each).to_u32()) }
+        ends.push(total.to_u32())
+        return ends
+    }
+    check(step <= total || ranks == 1)?
+    if ranks == 1 {
+        check(weights[0].is_finite())?
+        ends.push(total.to_u32())
+        return ends
+    }
+    let fastest: u64 = 0
+    let sum: f64 = 0.0
+    for i in 0..ranks {
+        check(weights[i].is_finite())?
+        let w = weights[i]
+        let best = weights[fastest]
+        if w > best || (w == best && w.to_bits() <= best.to_bits()) { fastest = i }
+        sum += weights[i].max(0.0)
+    }
+    check(sum.is_finite())?
+    let counts = Vec.with_capacity<u64>(ranks)
+    let taken: u64 = 0
+    for w in weights {
+        let share = if sum > 0.0 { total.to_f64() * w.max(0.0) / sum } else { total.to_f64() / ranks.to_f64() }
+        check(share.is_finite())?
+        let count = std.num.max(1u64, (share / step.to_f64()).floor().to_u64()) * step
+        taken += count
+        counts.push(count)
+    }
+    let others = taken - counts[fastest]
+    check(others < total)?
+    counts[fastest] = total - others
+    let end: u64 = 0
+    for n in counts {
+        end += n
+        ends.push(end.to_u32())
+    }
+    ends
+}
+
+fn split(rank: u32, ranks: u64, tokens: u64, heads: u64, alignment: u64, rows_by: [f64], heads_by: [f64]) -> Shard fails { std.Malformed } {
+    check(rank.to_u64() < ranks && ranks <= 4096)?
+    let rows = cut(tokens, ranks, alignment, rows_by)?
+    let columns = cut(heads, ranks, 1, heads_by)?
+    let spans = Vec.with_capacity<h3wire.ShardSpan>(ranks)
+    let t: u32 = 0
+    let h: u32 = 0
+    for i in 0..ranks {
+        spans.push(h3wire.ShardSpan { tokens: [t, rows[i]], heads: [h, columns[i]] })
+        t = rows[i]
+        h = columns[i]
+    }
+    validate(rank, spans, tokens, heads)?
+    Shard { rank, spans: move spans }
+}
+
+pub fn Shard.even(rank: u32, ranks: u32, tokens: u64, heads: u64, alignment: u64) -> Shard fails { std.Malformed } {
+    split(rank, ranks.to_u64(), tokens, heads, alignment, [], [])?
+}
+
+pub fn Shard.weighted(rank: u32, rows_by: [f64], heads_by: [f64], tokens: u64, heads: u64, alignment: u64) -> Shard fails { std.Malformed } {
+    check(rows_by.len() == heads_by.len())?
+    split(rank, rows_by.len(), tokens, heads, alignment, rows_by, heads_by)?
+}
+
+pub fn Shard.from_wire(rank: u32, ranks: u32, spans: [h3wire.ShardSpan], tokens: u64, heads: u64) -> Shard fails { std.Malformed } {
+    if spans.len() == 0 { return Shard.even(rank, ranks, tokens, heads, 1)? }
+    check(spans.len() == ranks.to_u64())?
+    validate(rank, spans, tokens, heads)?
+    let table = Vec.with_capacity<h3wire.ShardSpan>(spans.len())
+    for span in spans { table.push(span) }
+    Shard { rank, spans: move table }
+}

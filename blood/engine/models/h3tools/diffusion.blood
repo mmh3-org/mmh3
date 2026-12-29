@@ -1,0 +1,170 @@
+namespace h3tools
+
+fn Tensor.video_shape(t: Tensor) fails { h3graph.Problem } {
+    let s = t.shape
+    if s.len() != 4 || s[0] != 24 || s[2]%2 != 0 || s[3]%2 != 0 { fail problem("expected [24, frames, even height, even width]") }
+}
+
+fn Tensor.audio_frames(t: Tensor) -> u64 fails { h3graph.Problem } {
+    if t.shape.len() != 3 || t.shape[0] != 32 || t.shape[1] != 2 { fail problem("expected [32, 2, frames]") }
+    t.shape[2]
+}
+
+fn Golden.count(f: Golden, key: str) -> u64 fails { h3graph.Problem } {
+    if f.field(key).is_none() { return 0 }
+    f.number(key)?
+}
+
+fn Golden.shift(f: Golden, key: str) -> f32 fails { h3graph.Problem } {
+    let n = std.num.parse_f64(f.metadata(key)?) ?? fail problem("bad $key")
+    if !n.to_f32().is_finite() || n.to_f32() <= 0.0 { fail problem("bad $key") }
+    n.to_f32()
+}
+
+fn Golden.grid(f: Golden, o: h3cli.Options, uniform: bool) -> h3sampler.Schedule fails { h3graph.Problem } {
+    let steps = f.number("steps")?
+    if steps == 0 || steps > f.index.tensors.len() { fail problem("invalid golden step count") }
+    if uniform { return h3sampler.Schedule.uniform(steps,o.shift_video,o.shift_audio) }
+    let json = f.metadata("sigmas_video")?
+    let sigmas = std.json.decode<Vec<f64>>(json) ?? fail problem("bad sigmas_video")
+    if sigmas.len() != steps+1 { fail problem("invalid sigma count") }
+    let video = Vec.new<f32>()
+    for n in sigmas {
+        if !(n >= 0.0 && n <= 1.0) || (!video.is_empty() && n.to_f32() >= video[video.len()-1]) { fail problem("invalid sigma sequence") }
+        video.push(n.to_f32())
+    }
+    h3sampler.Schedule { video: move video, audio: [] }
+}
+
+fn add_audio(f: Golden, i: u64, mut rows: Vec<Vec<f32>>) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let t = f.tensor("sound.$i.latent",false)?
+    let n = t.audio_frames()?
+    rows.push(h3lead.audio_rows(t.data,32)?)
+    n
+}
+
+fn conditions(f: Golden, dir: str, shape: Vec<u64>, tags: Vec<h3layout.Modality>, audio: u64,
+    mut inputs: Map<str,Vec<f32>>) -> h3layout.PackedLayout
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let keys = Vec.new<h3layout.KeyframeShape>()
+    let refs = Vec.new<h3layout.ReferenceShape>()
+    let rows = Vec.new<Vec<f32>>()
+    if f.field("frame_indices").is_some() {
+        let indices = f.indices()?
+        for i in 0..indices.len() {
+            let t = f.tensor("keyframe.$i.augmented",false)?
+            if t.shape != [24,1,shape[2],shape[3]] { fail problem("keyframe $i shape mismatch") }
+            keys.push(h3layout.KeyframeShape { frame_index: indices[i], latent_frames: 1, audio_frames: 0 })
+            rows.push(h3lead.video_rows(t.data,shape[3],24)?)
+        }
+    }
+    for i in 0..f.count("reference_pictures")? {
+        let t = f.tensor("reference.$i.augmented",false)?
+        t.video_shape()?
+        if t.shape[1] != 1 { fail problem("expected a single picture") }
+        refs.push(.Picture { latent_height: t.shape[2], latent_width: t.shape[3] })
+        rows.push(h3lead.video_rows(t.data,t.shape[3],24)?)
+    }
+    let tracks = "$dir/soundtracks.safetensors"
+    for i in 0..f.count("reference_clips")? {
+        let t = f.tensor("clip.$i.augmented",false)?
+        t.video_shape()?
+        let n = if std.sys.Fs.exists(tracks) ?? false { add_audio(golden(tracks)?,i,mut rows)? } else { 0 }
+        refs.push(.Video { latent_frames: t.shape[1], latent_height: t.shape[2], latent_width: t.shape[3], audio_frames: n })
+        rows.push(h3lead.video_rows(t.data,t.shape[3],24)?)
+    }
+    for i in 0..f.count("reference_sounds")? {
+        let n = add_audio(f,i,mut rows)?
+        refs.push(.Audio { audio_frames: n })
+    }
+    let layout = h3layout.PackedLayout.new(tags.len(),shape[1],shape[2],shape[3],audio,keys,refs)
+    layout.set_text_modalities(tags)
+    for i in 0..rows.len() { inputs.insert("condition.${i+1}.0",rows[i].clone()) }
+    layout
+}
+
+fn evaluate(f: Golden, i: u64, kind: str, mut t: Tensor, move delta: Vec<f32>, sigmas: [f32], sample: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    if t.data.len() != delta.len() { fail problem("invalid $kind velocity length") }
+    if sample {
+        h3sampler.euler_step(mut t.data,delta,sigmas[i],sigmas[i+1])
+        compare("step $i $kind",t,f.tensor("step$i.latent.$kind",true)?,"")?
+    } else {
+        // ComfyUI stores the data-ward prediction, the negative of flow velocity.
+        for j in 0..delta.len() { delta[j] = -delta[j] }
+        let prediction = Tensor { shape: t.shape.clone(), data: move delta }
+        compare(kind,prediction,f.tensor("step$i.velocity.$kind",true)?,"")?
+    }
+}
+
+fn diffusion(root: str, mut r: Request)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+    fails { h3cli.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let f = golden("${r.dir}/dit.safetensors")?
+    let text = golden("${r.dir}/text.safetensors")?
+    let sample = r.mode == "sample"
+    let has_audio = f.index.lookup("noise.audio").is_some()
+    let begin = if sample { 0u64 } else { f.number("capture_step")? }
+    let prefix = if sample { "noise" } else { "step$begin.input" }
+    let video = f.tensor("$prefix.video",true)?
+    video.video_shape()?
+    let audio = if has_audio { f.tensor("$prefix.audio",true)? } else { Tensor { shape: [32,2,0], data: [] } }
+    let context = text.tensor("context",false)?
+    let tags = text.tags()?
+    if context.shape.len() != 2 || context.shape[0] != tags.len() { fail problem("context and token tags differ") }
+    let inputs = Map.new<str,Vec<f32>>()
+    let layout = conditions(f,r.dir,video.shape,tags,audio.audio_frames()?,mut inputs)?
+    let refs = f.count("reference_pictures")? > 0 || f.count("reference_clips")? > 0 || f.count("reference_sounds")? > 0
+    r.resolve(if refs { "reference-dit" } else { "dit" })?
+    let o = r.options.clone()
+    o.dit = r.weights.clone()
+    o.patch = h3cli.model_path(o,"patch")?
+    if o.attention == "veda" { o.veda_predictor = h3cli.model_path(o,"veda-predictor")? }
+    o.lora = h3cli.model_path(o,"lora")?
+    o.shift_video = f.shift("shift_video")?
+    o.shift_audio = f.shift("shift_audio")?
+    let grid = f.grid(o,sample && has_audio)?
+    if begin >= grid.steps() { fail problem("capture_step outside schedule") }
+    let end = if sample { grid.steps() } else { begin+1 }
+    let d = h3.device(root)?
+    defer h3gpu.Device.close(move d)
+    h3.configure(mut d,o)?
+    let weights = h3gpu.Weights.new(d,h3gpu.Files.new())
+    defer h3gpu.Weights.close(move weights)
+    let base = h3graph.Graph.new()
+    let model = h3.add_transformer(mut base,mut weights.files,o)?
+    if model.video_cols != 96 || (has_audio && model.audio_cols != 32) || context.shape[1] != model.text_cols {
+        fail problem("incompatible golden latent or context width")
+    }
+    let prep = base.clone()
+    let x = prep.floats(tags.len(),model.text_cols,move context.data)?
+    let y = h3.refine(mut prep,model,x,h3.Attention { precision: h3lead.denoiser_precision(o)?, fused_qkv: d.fused_qkv })?
+    let projection = h3.run_one(d,weights.files,prep,Map.new(),y)?
+    if !sample { line("comparing final velocities only, the graph does not expose intermediate DiT blocks")? }
+    for i in begin..end {
+        let start = std.perf.now_ns()
+        let cfg = h3lead.setting(o,grid,i,layout.len(),base.has("blocks.0.attn.to_gate_compress.weight"))?
+        let g = base.clone()
+        let embedding = g.floats(tags.len(),model.width,projection.clone())?
+        let result = h3.step(mut g,model,layout,h3lead.Step { fused_qkv: d.fused_qkv, ..cfg },embedding)?
+        let rows = h3lead.video_rows(video.data,video.shape[3],24)?
+        if result.vsa is .Some(plan) { rows = plan.reorder_video(rows,96) }
+        inputs.insert("video.0",move rows)
+        if has_audio { inputs.insert("audio.0",h3lead.audio_rows(audio.data,32)?) }
+        let output = weights.execute(d,g,inputs,result.outputs)?
+        let velocity = Vec.filled<f32>(video.data.len(),0.0)
+        for j in 0..result.weights.len() {
+            if output[j].len() != velocity.len() { fail problem("invalid output head") }
+            for k in 0..velocity.len() { velocity[k] += result.weights[j]*output[j][k] }
+        }
+        if result.vsa is .Some(plan) { velocity = plan.restore_video(velocity,96) }
+        let delta = h3lead.video_velocity(velocity,video.shape[3],24)?
+        evaluate(f,i,"video",mut video,move delta,grid.video,sample)?
+        if has_audio {
+            let change = h3lead.audio_velocity(output[output.len()-1],32)?
+            evaluate(f,i,"audio",mut audio,move change,grid.audio,sample)?
+        }
+        line("step $i sigma ${cfg.sigma} in ${(std.perf.now_ns()-start)/1000000} ms")?
+    }
+}

@@ -82,6 +82,10 @@ inputs. Use `--devices` to pick a single card on a multi-GPU host. DWD can use d
 attention in the DiT. For four steps, use `--pih3-dwd 4`, `--steps 4` and
 `--dwd minimax_h3_pih3_4step_dwd.safetensors`.
 
+For a text prompt, [draft steps](draft-steps.md) can run the early steps at half width and
+height. Leave at least one full-size step for the pixel refiner. This changes the noise grid,
+so even the same seed can give a different composition.
+
 ### DWD benchmark
 
 These runs used the Tokyo rain prompt and seed 1 at 1344×768 and 124 frames. They used Sol-Attn at

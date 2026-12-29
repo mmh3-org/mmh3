@@ -1,0 +1,24 @@
+namespace h3
+
+pub fn context(mut g: h3graph.Graph, ids: [u32], half: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let pos = Vec.with_capacity<h3qwen.Position>(ids.len())
+    for i in 0..ids.len() { pos.push(h3qwen.Position { time: i, height: i, width: i }) }
+    h3qwen.encode_prompt(mut g, ids, pos, [], [], half)?.context
+}
+
+pub fn report(g: h3graph.Graph, outputs: [h3graph.Buffer]) needs { std.sys.Stdio } fails { h3graph.Problem } {
+    let plan = g.schedule(outputs)?
+    std.sys.Stdio.eprintln("graph ${g.ops.len()} operations, ${plan.reads} reads (${plan.traffic} bytes), peak live ${plan.peak} bytes")
+}
+
+pub fn trace(g: h3graph.Graph, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = ""
+    for op in g.ops {
+        if op is .Kernel { name, args, params, .. } {
+            log.push("$name\t${args.len()}\t${params.len()}\n")
+        }
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(log)
+    std.sys.Fs.write(path, bytes.into_vec())?
+}

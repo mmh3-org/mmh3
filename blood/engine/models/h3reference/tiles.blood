@@ -1,0 +1,52 @@
+namespace h3reference
+
+@derive(Copy)
+struct Tile { start: u64, kept: u64, overlap: u64 }
+
+fn split(n: u64) -> Vec<Tile> {
+    if n <= 16 { return [Tile { start: 0, kept: n, overlap: 0 }] }
+    let gaps = (n - 16 + 11) / 12
+    let extra = 16 + gaps * 12 - n
+    let start: u64 = 0
+    let overlap: u64 = 0
+    let tiles = Vec.with_capacity<Tile>(gaps + 1)
+    for i in 0..gaps {
+        let kept = 12 - extra / gaps - if i < extra % gaps { 1 } else { 0 }
+        tiles.push(Tile { start, kept, overlap })
+        start += kept
+        overlap = 16 - kept
+    }
+    tiles.push(Tile { start, kept: 16, overlap })
+    tiles
+}
+
+fn ramp(i: u64, overlap: u64) -> f32 {
+    if i >= overlap { 1.0 } else { i.to_f32() / overlap.to_f32() }
+}
+
+fn blend_map(rows: [Tile], cols: [Tile], h: u64, w: u64) -> Vec<u32> {
+    let th = std.num.min(h, 16)
+    let tw = std.num.min(w, 16)
+    let area = th * tw
+    let map = Vec.filled<u32>(5 * h * w, 0)
+    for r in 0..rows.len() {
+        let row = rows[r]
+        for c in 0..cols.len() {
+            let col = cols[c]
+            for y in 0..row.kept {
+                for x in 0..col.kept {
+                    let i = ((row.start + y) * w + col.start + x) * 5
+                    let here = (r * cols.len() + c) * area + y * tw + x
+                    let above = if y < row.overlap { here - cols.len() * area + (th - row.overlap) * tw } else { here }
+                    let left = if x < col.overlap { here - area + tw - col.overlap } else { here }
+                    map[i] = here.to_u32()
+                    map[i + 1] = above.to_u32()
+                    map[i + 2] = left.to_u32()
+                    map[i + 3] = ramp(y, row.overlap).to_bits()
+                    map[i + 4] = ramp(x, col.overlap).to_bits()
+                }
+            }
+        }
+    }
+    map
+}

@@ -1,0 +1,132 @@
+namespace h3
+
+struct PictureKey {
+    source: PromptIdentity
+    ids: Vec<u32>
+    positions: Vec<h3picture.Position>
+    starts: Vec<u64>
+}
+
+linear struct PicturePrefix {
+    key: PictureKey
+    states: Vec<f32>
+    storage: Option<h3gpu.Output>
+}
+
+fn close_storage(move storage: Option<h3gpu.Output>) needs { h3gpu.Gpu } {
+    if move storage is .Some(saved) { h3gpu.Output.close(move saved) }
+}
+
+fn close_prefix(move prefix: Option<PicturePrefix>) needs { h3gpu.Gpu } {
+    if move prefix is .Some(saved) {
+        let PicturePrefix { storage, .. } = move saved
+        close_storage(move storage)
+    }
+}
+
+priv fn prefix_rows(p: h3picture.VisionPrompt, media: Media) -> u64 {
+    let n = p.picture_starts.len()
+    if n == 0 || n != media.order.len() || n != media.patches.len() || p.positions.len() != p.ids.len() { return 0 }
+    for item in media.order { if !(item is .Picture(_)) { return 0 } }
+    let start = p.picture_starts[n-1]
+    let tokens = media.patches[n-1].grid.tokens()
+    if start >= p.ids.len() || tokens >= p.ids.len()-start || p.ids[start+tokens] != h3picture.VISION_END { return 0 }
+    start+tokens+1
+}
+
+fn picture_key(d: h3gpu.Device, g: h3graph.Graph, o: h3cli.Options, media: Media, p: h3picture.VisionPrompt,
+    identity: Option<PromptIdentity>) -> Option<PictureKey> needs { h3gpu.Gpu } fails { h3graph.Problem } {
+    let .Some(id) = identity else { return .None }
+    if o.vram_budget != 0.0 || !d.fast || !o.half_attention() || h3gpu.Gpu.backend() != 1 { return .None }
+    let rows = prefix_rows(p,media)
+    if h3qwen.prefix_bytes(g,rows,p.ids.len())?.is_none() { return .None }
+    .Some(PictureKey { source: id.clone(), ids: p.ids[..rows].to_vec(),
+        positions: p.positions[..rows].to_vec(), starts: p.picture_starts.clone() })
+}
+
+fn PictureKey.matches(a: PictureKey, b: PictureKey) -> bool {
+    if !same_prompt_source(a.source,b.source) || a.ids.len() != b.ids.len() || a.starts.len() != b.starts.len() { return false }
+    for i in 0..a.starts.len() { if a.starts[i] != b.starts[i] { return false } }
+    for i in 0..a.ids.len() {
+        if a.ids[i] != b.ids[i] || a.positions[i] != b.positions[i] { return false }
+    }
+    true
+}
+
+fn continue_picture(mut slot: Option<PicturePrefix>, d: h3gpu.Device, mut weights: h3gpu.Weights, reserve: Option<u64>,
+    mut g: h3graph.Graph, ids: [u32], positions: [h3qwen.Position]) -> Option<Vec<f32>>
+    needs { h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+    let .Some(saved) = slot.take() else { return .None }
+    defer close_prefix(std.mem.replace(mut slot,.Some(move saved)))
+    let rows = saved.key.ids.len()
+    if ids.len() == rows { return .Some(saved.states.clone()) }
+    let (out,input) = h3qwen.resume_prefix(mut g,ids[rows..],positions[rows..],rows)?
+    let .Some(suffix) = weights.try_retaining(d,g,out,input,mut saved.storage,reserve)? else { return .None }
+    let states = saved.states.clone()
+    for value in suffix { states.push(value) }
+    .Some(move states)
+}
+
+fn save_picture(mut slot: Option<PicturePrefix>, move key: PictureKey, d: h3gpu.Device, mut weights: h3gpu.Weights, reserve: Option<u64>,
+    mut g: h3graph.Graph, ids: [u32], positions: [h3qwen.Position], features: [h3qwen.Picture]) -> Option<Vec<f32>>
+    needs { h3gpu.Gpu, h3gpu.Reader, std.sys.Fs } fails { h3graph.Problem } {
+    let rows = key.ids.len()
+    let (out,store) = h3qwen.save_prefix(mut g,ids,positions,features,rows)?
+    let storage: Option<h3gpu.Output> = .None
+    defer close_storage(move storage)
+    let .Some(context) = weights.try_retaining(d,g,out,store,mut storage,reserve)? else { return .None }
+    require_unchanged(key.source.files)?
+    let states = context[..rows*out.cols].to_vec()
+    let saved = PicturePrefix { key: move key, states: move states, storage: storage.take() }
+    close_prefix(std.mem.replace(mut slot,.Some(move saved)))
+    .Some(move context)
+}
+
+test "picture prefix ends at the last vision boundary and excludes clips and sound" {
+    let grid = h3picture.VisionGrid { height: 2, width: 2 }
+    let media = Media {}
+    for _ in 0..2 {
+        media.order.push(.Picture(grid))
+        media.patches.push(VisionInput { grid, patches: [] })
+    }
+    let point = h3picture.Position { time: 1, height: 2, width: 3 }
+    let p = h3picture.VisionPrompt {
+        ids: [1,h3picture.IMAGE_PAD,h3picture.VISION_END,2,h3picture.IMAGE_PAD,h3picture.VISION_END,19],
+        picture_starts: [1,4], modalities: [], positions: Vec.filled<h3picture.Position>(7,point)
+    }
+    assert prefix_rows(p,media) == 6
+    p.ids[5] = 0
+    assert prefix_rows(p,media) == 0
+    p.ids[5] = h3picture.VISION_END
+    media.order[1] = .Sound
+    assert prefix_rows(p,media) == 0
+    media.order[1] = .Clip { grid, timestamps: [0.0] }
+    assert prefix_rows(p,media) == 0
+}
+
+test "only words after the saved picture prefix may change" {
+    let source = PromptIdentity { files: [], command: "image", precision: "fp16",
+        text: std.hash.blake3([1u8]), media: std.hash.blake3([2u8]) }
+    let point = h3picture.Position { time: 1, height: 2, width: 3 }
+    let a = PictureKey { source, ids: [1,2], positions: [point,point], starts: [1] }
+    let b = a.clone()
+    b.source.text = std.hash.blake3([3u8])
+    assert a.matches(b)
+    b.ids[1] = 5
+    assert !a.matches(b)
+    b = a.clone()
+    b.positions[1].time += 1
+    assert !a.matches(b)
+    b = a.clone()
+    b.starts[0] = 0
+    assert !a.matches(b)
+    b = a.clone()
+    b.source.media = std.hash.blake3([4u8])
+    assert !a.matches(b)
+    b = a.clone()
+    b.source.precision = "fp32"
+    assert !a.matches(b)
+    b = a.clone()
+    b.source.command = "generate"
+    assert !a.matches(b)
+}

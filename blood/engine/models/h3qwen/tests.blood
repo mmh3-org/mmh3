@@ -1,0 +1,231 @@
+namespace h3qwen
+
+test "embedding binds ordered BF16 rows including repeated tokens" {
+    let g = h3graph.Graph.new()
+    g.tensors.insert("embed_tokens.weight", h3graph.Tensor { shape: [10, 4], dtype: "BF16", offset: 100, bytes: 80, file: 9 })
+    let x = embed(mut g, [7, 0, 7])?
+    assert x.rows == 3 && x.cols == 4
+    let offsets: Vec<u64> = []
+    for op in g.ops {
+        if op is .Bind { buf, source } {
+            if source is .Checkpoint { key, file, offset } {
+                assert key == "embed_tokens.weight" && file == 9 && buf.bytes == 8
+                offsets.push(offset)
+            }
+        }
+    }
+    assert offsets.len() == 2 && offsets[0] == 156 && offsets[1] == 100
+    check_gather(g, x, 2, [0, 1, 0])?
+}
+
+priv fn check_gather(g: h3graph.Graph, x: h3graph.Buffer, rows: u64, order: [u32]) fails { h3graph.Problem } {
+    let plan = g.schedule([x])?
+    assert !plan.scratch[x.index()]
+    let .Kernel { name, args, params, .. } = g.ops[g.ops.len()-1] else { assert false; return }
+    assert name == "embedding" && args[0].rows == rows && args[2] == x
+    assert params == [x.len().to_u32(), x.cols.to_u32(), 0]
+    let index = args[1].index()
+    for op in g.ops {
+        if op is .Bind { buf, source } && buf.index() == index && source is .Words(values) {
+            assert values.len() == order.len()
+            for i in 0..order.len() { assert values[i] == order[i] }
+            return
+        }
+    }
+    assert false
+}
+
+test "repeated picture placeholders share one row in all embedding formats" {
+    for dtype in ["F32", "F16", "BF16"] {
+        let g = h3graph.Graph.new()
+        let bytes: u64 = if dtype == "F32" { 48 } else { 24 }
+        g.tensors.insert("embed_tokens.weight", h3graph.Tensor { shape: [3, 4], dtype: dtype.clone(), offset: 0, bytes })
+        let x = embed(mut g, Vec.filled<u32>(1024, 2))?
+        let reads: u64 = 0
+        for op in g.ops {
+            if op is .Bind { source, .. } && source is .Checkpoint { .. } { reads += 1 }
+        }
+        assert x.rows == 1024 && x.cols == 4 && reads == 1
+        check_gather(g, x, 1, Vec.filled<u32>(1024, 0))?
+    }
+}
+
+test "invalid tokens leave no reads and distinct tokens need no gather" {
+    let g = h3graph.Graph.new()
+    g.tensors.insert("embed_tokens.weight", h3graph.Tensor { shape: [3, 4], dtype: "F32", offset: 0, bytes: 48 })
+    assert (try embed(mut g, [1, 1, 3])).is_err()
+    assert g.ops.len() == 0
+    let _ = embed(mut g, [2, 1, 0])?
+    let .Kernel { name, .. } = g.ops[g.ops.len()-1] else { assert false; return }
+    assert name == "copy_rows"
+    let _ = embed(mut g, [2])?
+    let .Kernel { name: single, .. } = g.ops[g.ops.len()-1] else { assert false; return }
+    assert single == "copy_rows"
+}
+
+test "expanded prompts must fit the gather even if their table fits" {
+    let g = h3graph.Graph.new()
+    g.tensors.insert("embed_tokens.weight", h3graph.Tensor { shape: [1, 2147483648], dtype: "F16", offset: 0, bytes: 4294967296 })
+    assert (try embed(mut g, [0, 0])).is_err()
+    assert g.ops.len() == 0
+}
+
+test "interleaved MRoPE returns to time at frequency sixty" {
+    let a = angles([Position { time: 3, height: 5, width: 7 }])
+    let theta: f32 = 5000000.0
+    assert a[0] == 3.0 && a[1] == 5.0 / theta.pow(1.0 / 64.0)
+    assert a[59] == 7.0 / theta.pow(59.0 / 64.0)
+    assert a[61] == 3.0 / theta.pow(61.0 / 64.0)
+}
+
+priv fn text_fixture() -> h3graph.Graph {
+    let g = h3graph.Graph.new()
+    g.tensors.insert("embed_tokens.weight", h3graph.Tensor { shape: [2, 128], dtype: "BF16", bytes: 512, offset: 0 })
+    for name in ["input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm"] {
+        g.tensors.insert("layers.0.${name}.weight", h3graph.Tensor { shape: [128], dtype: "F32", bytes: 512, offset: 0 })
+    }
+    for name in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"] {
+        g.tensors.insert("layers.0.${name}.weight", h3graph.Tensor { shape: [128, 128], dtype: "F32", bytes: 65536, offset: 0 })
+    }
+    move g
+}
+
+test "capture precedes picture feature injection" {
+    let g = text_fixture()
+    let merged = g.input("merged", 1, 128)?
+    let feature = g.input("feature", 1, 128)?
+    let picture = Picture { start: 1, merged, deepstack: [feature] }
+    let p = Position { time: 0, height: 0, width: 0 }
+    let result = encode_prompt(mut g, [1, 0], [p, p], [move picture], [0], false)?
+    let captured = result.layers.lookup(0) ?? result.context
+    assert captured.index() < result.context.index()
+    assert g.last[captured.index()] == g.ops.len()
+    assert result.context.rows == 2 && result.context.cols == 128
+    let added = false
+    for op in g.ops {
+        if op is .Kernel { name, args, .. } {
+            if name == "binary_op" && args[1] == feature { added = args[0].index() > captured.index() }
+        }
+    }
+    assert added
+}
+
+test "FP32 vision attention forms a separate score matrix for each patch head" {
+    let g = h3graph.Graph.new()
+    let q = g.input("query", 12, 144)?
+    let k = g.input("key", 12, 144)?
+    let v = g.input("value", 12, 144)?
+    let result = vision_attention(mut g, q, k, v, 2, false)?
+    assert result.rows == 12 && result.cols == 144
+    let products: u64 = 0
+    let scores: u64 = 0
+    for op in g.ops {
+        if op is .Product { out, half, .. } {
+            assert !half && out.rows == 12
+            assert out.cols == (if products % 2 == 0 { 12 } else { 72 })
+            products += 1
+        }
+        if op is .Kernel { name, args, params, .. } {
+            if name == "softmax_rows" {
+                assert params[1] == (1.0f32 / 72.0f32.sqrt()).to_bits()
+                assert args[0].rows == 12 && args[0].cols == 12
+                scores += 1
+            }
+        }
+    }
+    assert products == 4 && scores == 2
+}
+
+priv fn prefix_fixture(layers: u64) -> h3graph.Graph {
+    let g = h3graph.Graph.new()
+    g.tensors.insert("embed_tokens.weight", h3graph.Tensor { shape: [2,256], dtype: "BF16", bytes: 1024, offset: 0 })
+    for layer in 0..layers {
+        for part in ["input_layernorm","post_attention_layernorm","self_attn.q_norm","self_attn.k_norm"] {
+            let n: u64 = if part.starts_with("self_attn.") { 128 } else { 256 }
+            g.tensors.insert("layers.${layer}.${part}.weight", h3graph.Tensor { shape: [n], dtype: "F32", bytes: n*4, offset: 0 })
+        }
+        for part in ["self_attn.q_proj","self_attn.k_proj","self_attn.v_proj","self_attn.o_proj","mlp.gate_proj","mlp.up_proj","mlp.down_proj"] {
+            let name = "layers.${layer}.${part}"
+            g.tensors.insert("${name}.weight", h3graph.Tensor { shape: [256,256], dtype: "I8", bytes: 65536, offset: 0 })
+            g.tensors.insert("${name}.weight_scale", h3graph.Tensor { shape: [256], dtype: "F32", bytes: 1024, offset: 0 })
+        }
+    }
+    move g
+}
+
+test "the text block shares packed rows for QKV and gate and up" {
+    for mixed in [false, true] {
+        let g = prefix_fixture(1)
+        for part in ["k_proj", "v_proj"] {
+            let key = "layers.0.self_attn.$part"
+            g.tensors.insert("${key}.weight", h3graph.Tensor { shape: [128,256], dtype: "I8", bytes: 32768, offset: 0 })
+            g.tensors.insert("${key}.weight_scale", h3graph.Tensor { shape: [128], dtype: "F32", bytes: 512, offset: 0 })
+        }
+        if mixed {
+            g.tensors.insert("layers.0.self_attn.k_proj.weight", h3graph.Tensor { shape: [128,256], dtype: "F32", bytes: 131072, offset: 0 })
+        }
+        let x = g.input("hidden", 3, 256)?
+        let rope = g.input("angles", 3, 64)?
+        let y = block(mut g, x, rope, 0, true, .None)?
+        let _ = g.schedule([y])?
+        let packs = Vec.new<u64>()
+        let inputs = Vec.new<u64>()
+        for op in g.ops {
+            if op is .Kernel { name, args, .. } {
+                if name == "rotate_pack_linear_input" { packs.push(args[1].index()) }
+                if name == "mpp_int8_short" { inputs.push(args[0].index()) }
+            }
+        }
+        assert packs.len() == 4
+        if mixed {
+            assert inputs == [packs[0], packs[0], packs[1], packs[2], packs[2], packs[3]]
+        } else {
+            assert inputs == [packs[0], packs[0], packs[0], packs[1], packs[2], packs[2], packs[3]]
+        }
+    }
+}
+
+test "a floating point projection anywhere in the text stack excludes a prefix" {
+    let g = prefix_fixture(2)
+    assert prefix_bytes(g, 3, 4)? is .Some(_)
+    for dtype in ["BF16", "F16", "F32"] {
+        g.tensors.insert("layers.1.mlp.down_proj.weight", h3graph.Tensor { shape: [256,256], dtype: dtype.clone(), bytes: 131072, offset: 0 })
+        assert prefix_bytes(g, 3, 4)? is .None
+    }
+}
+
+test "prefix budget includes FP32 states but returns only packed bytes" {
+    let g = prefix_fixture(1)
+    assert (prefix_bytes(g, 131072, 131073)? ?? 0) == 134217728
+    assert prefix_bytes(g, 131073, 131073)? is .None
+    assert prefix_bytes(g, std.u64.MAX, std.u64.MAX)? is .None
+    assert prefix_bytes(g, 4, 3)? is .None
+    assert prefix_bytes(g, 3, 8388608)? is .None
+    assert prefix_bytes(g, 0, 1)? is .None
+}
+
+test "picture prefix saves full context and resumes at the supplied absolute position" {
+    let g = prefix_fixture(1)
+    let merged = g.input("merged", 1, 256)?
+    let feature = g.input("feature", 1, 256)?
+    let pic = Picture { start: 1, merged, deepstack: [feature] }
+    let p = Position { time: 17, height: 18, width: 19 }
+    let (context, store) = save_prefix(mut g, [0, 1, 0, 1], [p, p, p, p], [move pic], 3)?
+    assert context.rows == 4 && store.bytes == 4608 && store.len() == 1152 && g.last[store.index()] == g.ops.len()
+    let plan = g.schedule([context, store])?
+    assert !plan.scratch[store.index()]
+    let suffix = prefix_fixture(1)
+    let (out, input) = resume_prefix(mut suffix, [1], [p], 3)?
+    assert out.rows == 1 && out.cols == 256 && input.bytes == store.bytes && input.len() == store.len()
+    let bound = false
+    let absolute = false
+    for op in suffix.ops {
+        if op is .Bind { buf, source } {
+            if source is .Input(key) { bound = key == "picture_prefix" && buf == input }
+            if source is .Floats(values) {
+                if buf.cols == 64 { absolute = values[0] == 17.0 }
+            }
+        }
+    }
+    assert bound && absolute
+}

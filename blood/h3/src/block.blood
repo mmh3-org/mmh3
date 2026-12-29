@@ -1,0 +1,257 @@
+namespace h3
+
+fn normal(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let bias = "${name}.bias"
+    let w = g.vector("${name}.weight")?
+    let result = g.norm(x, w, 0.00001, g.has(bias))?
+    if g.has(bias) {
+        let b = g.vector(bias)?
+        return g.add(result, b)?
+    }
+    result
+}
+
+fn adjust(mut g: h3graph.Graph, x: h3graph.Buffer, m: h3graph.Buffer, rows: h3graph.Buffer,
+    a: u32, b: u32, delta: Option<h3graph.Buffer>) -> h3graph.Buffer fails { h3graph.Problem } {
+    let value = delta ?? x
+    if value.rows != x.rows || value.cols != x.cols || rows.len() != x.rows || m.cols % x.cols != 0 ||
+        a.to_u64() >= m.cols / x.cols || b.to_u64() >= m.cols / x.cols {
+        fail h3graph.Problem { message: "invalid modulation dimensions" }
+    }
+    let out = g.empty(x.rows, x.cols)?
+    let gate: u32 = if delta is .Some(_) { 1 } else { 0 }
+    g.run("modulation", [x,m,rows,value,out],
+        [x.len().to_u32(),x.cols.to_u32(),m.cols.to_u32(),a,b,gate], x.len(), false)?
+    out
+}
+
+fn modulated(mut g: h3graph.Graph, x: h3graph.Buffer, m: h3graph.Buffer, rows: h3graph.Buffer,
+    name: str, a: u32, b: u32) -> h3graph.Buffer fails { h3graph.Problem } {
+    if g.has("${name}.bias") {
+        let norm = normal(mut g, x, name)?
+        return adjust(mut g, norm, m, rows, a, b, .None)?
+    }
+    let w = g.vector("${name}.weight")?
+    if w.len() != x.cols || rows.len() != x.rows || m.cols != 6 * x.cols {
+        fail h3graph.Problem { message: "invalid AdaLN shape in $name" }
+    }
+    let out = g.empty(x.rows, x.cols)?
+    let eps: f32 = 0.00001
+    g.run("normalize_modulate", [x,w,m,rows,out], [x.cols.to_u32(),eps.to_bits(),m.cols.to_u32(),a,b], x.rows, true)?
+    out
+}
+
+pub struct Attention {
+    precision: h3lead.AttentionPrecision = .Fp16
+    vsa: bool = false
+    veda: Option<h3veda.Pass> = .None
+    sparse: Option<h3attn.SparsePass> = .None
+    windows: u64 = 1
+    rank: Option<h3wire.ShardSpan> = .None
+    quantised_rank_adapter: bool = false
+    fused_qkv: bool = false
+}
+
+fn rotated_slice(mut g: h3graph.Graph, x: h3graph.Buffer, w: h3graph.Buffer, count: u64, col: u64,
+    rotation: h3graph.Buffer) -> h3graph.Buffer fails { h3graph.Problem } {
+    let width = count*h3shard.HEAD_DIM
+    let part = g.slice(x,0,x.rows,col,width)?.reshape(x.rows*count,h3shard.HEAD_DIM)?
+    let n = g.norm(part,w,0.00001,false)?.reshape(x.rows,width)?
+    g.rope(n,count,rotation)?
+}
+
+fn attention_inputs(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention)
+    -> h3attn.Inputs fails { h3graph.Problem } {
+    let q = g.vector("${p}.attn.q_norm.weight")?
+    let k = g.vector("${p}.attn.k_norm.weight")?
+    let name = "${p}.attn.qkv_proj"
+    if mode.fused_qkv && mode.precision == .Fp16 {
+        if x.qkv(mut g, name, heads, q, k, 0.00001, angles)? is .Some((query, key, value)) {
+            return h3attn.Inputs.from_half(query, key, value, heads, 128)?
+        }
+    }
+    let qkv = x.project(mut g, name)?
+    h3attn.inputs(mut g, qkv, heads, q, k, 0.00001, angles, mode.precision != .Fp32, false, mode.precision == .Int8Fp16)?
+}
+
+fn sparse_gate(mut g: h3graph.Graph, x: Rows, p: str, vsa: bool) -> Option<h3graph.Buffer> fails { h3graph.Problem } {
+    let gate = "${p}.attn.to_gate_compress"
+    if vsa && g.has("${gate}.weight") { .Some(x.project(mut g, gate)?) } else { .None }
+}
+
+fn self_attention(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let result = attend_block(mut g,x,p,heads,angles,mode,layer)?
+    h3linear.linear(mut g,result,"${p}.attn.out_proj")?
+}
+
+fn attend_block(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Option<h3graph.Buffer>, mode: Attention, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let native = mode.precision == .Bf16 || mode.precision == .Int8Fp8
+    if mode.rank is .Some(span) {
+        if mode.windows != 1 || mode.veda.is_some() || mode.vsa {
+            fail h3graph.Problem { message: "a shared step requires dense or Sol attention over one window" }
+        }
+        let .Plain(local) = x else { fail h3graph.Problem { message: "expected normalised local rows" } }
+        let .Some(rotation) = angles else { fail h3graph.Problem { message: "missing rotation for shared step" } }
+        let first = span.heads[0].to_u64()
+        let count = span.heads[1].to_u64()-first
+        let part = h3linear.project_heads(mut g,local,"${p}.attn.qkv_proj",rotation.rows,heads,first,count,mode.quantised_rank_adapter)?
+        let q = g.vector("${p}.attn.q_norm.weight")?
+        let k = g.vector("${p}.attn.k_norm.weight")?
+        let row = span.tokens[0].to_u64()
+        let col = first*h3shard.HEAD_DIM
+        let columns = heads*h3shard.HEAD_DIM
+        if native {
+            let packed = if mode.sparse is .Some(pass) {
+                h3attn.sparse_cuda_packed(mut g,pass,part,count,q,k,0.00001,.Some(rotation),1,.None,mode.precision == .Int8Fp8)?
+            } else {
+                h3attn.dense_cuda_packed(mut g,part,count,q,k,0.00001,.Some(rotation),1,mode.precision == .Int8Fp8)?
+            }
+            return g.scatter_bf16(packed,row,local.rows,col,columns)?
+        }
+        if mode.sparse is .Some(pass) {
+            let inputs = h3attn.inputs(mut g,part,count,q,k,0.00001,.Some(rotation),mode.precision != .Fp32,false,mode.precision == .Int8Fp16)?
+            let attended = h3attn.sparse(mut g,pass,inputs,.None)?
+            return g.scatter(attended,row,local.rows,col,columns)?
+        }
+        let width = count * h3shard.HEAD_DIM
+        // Round normalisation and rotation at the same boundaries as a Rust peer before exchanging heads.
+        let queries = rotated_slice(mut g,part,q,count,0,rotation)?
+        let keys = rotated_slice(mut g,part,k,count,width,rotation)?
+        let values = g.slice(part,0,part.rows,2*width,width)?
+        let result = h3attn.attention(mut g,queries,keys,values,count,count,false,mode.precision != .Fp32)?
+        return g.scatter(result,row,local.rows,col,columns)?
+    }
+    if native {
+        if mode.veda.is_some() || (mode.vsa && mode.sparse.is_none()) {
+            fail h3graph.Problem { message: "unsupported native CUDA attention mode" }
+        }
+        let q = g.vector("${p}.attn.q_norm.weight")?
+        let k = g.vector("${p}.attn.k_norm.weight")?
+        let qkv = x.project(mut g,"${p}.attn.qkv_proj")?
+        let result = if mode.sparse is .Some(pass) {
+            let gate = sparse_gate(mut g,x,p,mode.vsa)?
+            h3attn.sparse_cuda(mut g,pass,qkv,heads,q,k,0.00001,angles,mode.windows,gate,mode.precision == .Int8Fp8)?
+        } else {
+            h3attn.dense_cuda(mut g,qkv,heads,q,k,0.00001,angles,mode.windows,mode.precision == .Int8Fp8)?
+        }
+        return result
+    }
+    let prepared = attention_inputs(mut g, x, p, heads, angles, mode)?
+    let attended = if mode.veda is .Some(pass) {
+        let inputs = h3veda.Inputs.wrap(move prepared)?
+        h3veda.attend(mut g, pass, inputs, layer)?
+    } else if mode.sparse is .Some(pass) {
+        let scores = sparse_gate(mut g,x,p,mode.vsa)?
+        h3attn.sparse(mut g, pass, prepared, scores)?
+    } else {
+        h3attn.attend_inputs(mut g, prepared, mode.windows)?
+    }
+    attended
+}
+
+fn mlp(mut g: h3graph.Graph, x: h3graph.Buffer, p: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let gate = h3linear.linear(mut g, x, "${p}.mlp.fc1")?
+    h3linear.linear_gated(mut g, gate, "${p}.mlp.fc2")?
+}
+
+pub fn refine(mut g: h3graph.Graph, model: h3lead.Model, text: h3graph.Buffer, move mode: Attention) -> h3graph.Buffer fails { h3graph.Problem } {
+    // As in Rust, only the main denoiser quantises Q, K and V.
+    if mode.precision == .Int8Fp8 { mode.precision = .Bf16 }
+    let state = h3linear.linear(mut g, text, "condition_proj")?
+    for i in 0..model.refiners {
+        let p = "token_refiner.blocks.$i"
+        let x = normal(mut g, state, "${p}.norm1")?
+        let result = self_attention(mut g, .Plain(x), p, model.heads, .None, mode, i)?
+        state = g.add(state, result)?
+        let y = normal(mut g, state, "${p}.norm2")?
+        let out = mlp(mut g, y, p)?
+        state = g.add(state, out)?
+    }
+    normal(mut g, state, "token_refiner.final_norm")?
+}
+
+enum Rows {
+    Plain(h3graph.Buffer)
+    Packed(h3linear.Packed)
+}
+
+fn Rows.project(x: Rows, mut g: h3graph.Graph, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    match x {
+        .Plain(data) => h3linear.linear(mut g, data, name)?
+        .Packed(data) => h3linear.prepacked(mut g, data, name, false)?
+    }
+}
+
+fn Rows.qkv(x: Rows, mut g: h3graph.Graph, name: str, heads: u64, q_norm: h3graph.Buffer, k_norm: h3graph.Buffer,
+    epsilon: f32, angles: Option<h3graph.Buffer>) -> Option<(h3graph.Buffer, h3graph.Buffer, h3graph.Buffer)> fails { h3graph.Problem } {
+    match x {
+        .Plain(data) => h3linear.project_qkv(mut g, data, name, heads, q_norm, k_norm, epsilon, angles)?
+        .Packed(data) => h3linear.prepacked_qkv(mut g, data, name, heads, q_norm, k_norm, epsilon, angles)?
+    }
+}
+
+fn can_fuse(g: h3graph.Graph, model: h3lead.Model, vsa: bool) -> bool fails { h3graph.Problem } {
+    if !h3linear.supports_residual(model.width) { return false }
+    for i in 0..model.layers {
+        let p = "blocks.$i"
+        let gate = "${p}.attn.to_gate_compress.weight"
+        if vsa && g.has(gate) && g.kind(gate)? != "I8" { return false }
+        if g.kind("${p}.attn.qkv_proj.weight")? != "I8" || g.kind("${p}.mlp.fc1.weight")? != "I8" ||
+            g.has("${p}.norm1.bias") || g.has("${p}.norm2.bias") { return false }
+    }
+    true
+}
+
+fn output_prefix(g: h3graph.Graph, mode: Attention, first: u64, total: u64, block: str) -> u64 fails { h3graph.Problem } {
+    if !mode.fused_qkv || mode.precision != .Fp16 || mode.windows != 1 || mode.rank.is_some() { return 0 }
+    let skip = h3linear.discardable(first,total)
+    if skip == 0 { return 0 }
+    for part in ["attn.out_proj","mlp.fc1","mlp.fc2"] {
+        if !h3linear.can_stack_rows(g,"${block}.$part",total)? { return 0 }
+    }
+    skip
+}
+
+fn layers(mut g: h3graph.Graph, model: h3lead.Model, initial: h3graph.Buffer, time: h3graph.Buffer, move indices: Vec<u32>, angles: h3graph.Buffer,
+    mode: Attention, first: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let state = initial
+    let fused = mode.rank.is_none() && can_fuse(g, model, mode.vsa && mode.sparse.is_some())?
+    let skip = if fused && model.layers > 0 { output_prefix(g,mode,first,initial.rows,"blocks.${model.layers-1}")? } else { 0 }
+    let tail: Option<h3graph.Buffer> = if skip > 0 { .Some(g.words(indices[skip..].to_vec())?) } else { .None }
+    let rows = g.words(move indices)?
+    let pending: Option<h3linear.Update> = .None
+    for i in 0..model.layers {
+        let p = "blocks.$i"
+        let table = h3linear.linear(mut g, time, "${p}.adaln_proj.linear")?
+        let m = table.reshape(time.rows * 3, model.width * 6)?
+        if fused {
+            let w1 = g.vector("${p}.norm1.weight")?
+            let (hidden, q) = h3linear.residual(mut g, state, pending, w1, m, rows, 0, 1, 0.00001)?
+            let attended = attend_block(mut g,.Packed(move q),p,model.heads,.Some(angles),mode,i)?
+            // Conditioning rows influence every target through the last attention.
+            // The remaining projections and residuals operate on each row independently.
+            if i+1 == model.layers && tail is .Some(values) {
+                hidden = g.slice(hidden,skip,hidden.rows-skip,0,hidden.cols)?
+                attended = g.slice(attended,skip,attended.rows-skip,0,attended.cols)?
+                rows = values
+            }
+            let a = h3linear.linear(mut g,attended,"${p}.attn.out_proj")?
+            let w2 = g.vector("${p}.norm2.weight")?
+            let u = h3linear.Update { delta: a, gates: m, gate: 2 }
+            let (updated, y) = h3linear.residual(mut g, hidden, .Some(u), w2, m, rows, 3, 4, 0.00001)?
+            let gated = h3linear.prepacked(mut g, y, "${p}.mlp.fc1", true)?
+            let delta = h3linear.linear(mut g, gated, "${p}.mlp.fc2")?
+            state = updated
+            pending = .Some(h3linear.Update { delta, gates: m, gate: 5 })
+        } else {
+            let q = modulated(mut g, state, m, rows, "${p}.norm1", 0, 1)?
+            let a = self_attention(mut g, .Plain(q), p, model.heads, .Some(angles), mode, i)?
+            state = adjust(mut g, state, m, rows, 2, 2, .Some(a))?
+            let y = modulated(mut g, state, m, rows, "${p}.norm2", 3, 4)?
+            let z = mlp(mut g, y, p)?
+            state = adjust(mut g, state, m, rows, 5, 5, .Some(z))?
+        }
+    }
+    if pending is .Some(u) { state = adjust(mut g, state, u.gates, rows, u.gate, u.gate, .Some(u.delta))? }
+    state
+}

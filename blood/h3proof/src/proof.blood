@@ -1,0 +1,113 @@
+namespace h3proof
+
+// A bit in the consumer mask means this dispatch reads the corresponding buffer.
+// The oracle scans the trace independently of the planner's last-use table.
+@derive(Eq, Hash)
+struct Trace { actions: Vec<u8>, live: u8, terminal: bool }
+
+struct Lifetimes { omit_output: bool }
+
+fn check_schedule(s: Trace, omit_output: bool, inputs: u8) -> bool fails { h3graph.Problem } {
+    let g = h3graph.Graph.new()
+    let buffers = Vec.new<h3graph.Buffer>()
+    let outputs = Vec.new<h3graph.Buffer>()
+    let last = Vec.new<u64>()
+    for i in 0..s.actions.len() {
+        let a = s.actions[i]
+        if a == 0 {
+            let j = buffers.len()
+            if (inputs & (1u8 << j.to_u8())) == 0 {
+                buffers.push(g.empty(1, j+1)?)
+            } else {
+                buffers.push(g.input("input$j", 1, j+1)?)
+            }
+            last.push(i)
+            continue
+        }
+        let args = Vec.new<h3graph.Buffer>()
+        for j in 0..buffers.len() {
+            if (a & (1u8 << j.to_u8())) != 0 {
+                args.push(buffers[j])
+                last[j] = i
+            }
+        }
+        if i+1 == s.actions.len() {
+            outputs = move args
+        } else {
+            g.run("fixture", args, [0], 1, false)?
+        }
+    }
+    let plan = if omit_output { g.schedule([])? } else { g.schedule(outputs)? }
+    if plan.scratch.len() != buffers.len() { return false }
+    for j in 0..buffers.len() {
+        let host_input = (inputs & (1u8 << j.to_u8())) != 0
+        let exported = last[j] == s.actions.len()-1
+        if plan.scratch[j] != (!host_input && !exported) { return false }
+    }
+    let seen = Vec.filled<bool>(last.len(), false)
+    let current: u64 = 0
+    let peak: u64 = 0
+    let bound: u64 = 0
+    for i in 0..plan.release.len() {
+        if i < g.ops.len() && s.actions[i] == 0 {
+            current += buffers[bound].bytes
+            bound += 1
+            peak = std.num.max(current, peak)
+        }
+        for j in plan.release[i] {
+            if j >= bound || seen[j] || i != last[j] { return false }
+            seen[j] = true
+            current -= buffers[j].bytes
+        }
+    }
+    peak == plan.peak && current == 0 && bound == buffers.len()
+}
+
+impl verify.Model<Trace, u8> for Lifetimes {
+    fn init(_m: Self, mut out: Vec<Trace>) {
+        out.push(Trace { actions: [], live: 0, terminal: false })
+    }
+
+    fn actions(_m: Self, s: Trace, mut out: Vec<u8>) {
+        if s.terminal { return }
+        if s.actions.len() < 5 && s.live < 3 { out.push(0) }
+        let limit = 1u8 << s.live
+        for mask in 1u8..limit {
+            if s.actions.len() < 5 { out.push(mask) }
+            out.push(mask + 8)
+        }
+    }
+
+    fn step(_m: Self, s: Trace, a: u8) -> Option<Trace> {
+        if s.terminal || a > 15 || a == 8 || (a == 0 && s.live == 3) ||
+            (a < 8 && s.actions.len() == 5) || (a & 7) >= (1u8 << s.live) { return .None }
+        let actions = s.actions.clone()
+        actions.push(a & 7)
+        .Some(Trace { actions: move actions, live: if a == 0 { s.live + 1 } else { s.live }, terminal: a > 7 })
+    }
+
+    fn check(m: Self, s: Trace, mut broken: Vec<verify.FailureId>) {
+        if !s.terminal { return }
+        let limit = 1u8 << s.live
+        for inputs in 0u8..limit {
+            if !(check_schedule(s, m.omit_output, inputs) ?? false) {
+                broken.push(verify.FailureId.invariant("buffer use", verify.FailureKind.Custom("invalid scratch, release or peak bytes")))
+                return
+            }
+        }
+    }
+}
+
+test "through five operations only internal temporaries are scratch and every buffer is released once" {
+    let model = verify.spec<Lifetimes, Trace, u8>(Lifetimes { omit_output: false })
+    let result = model.try_explore(verify.ExploreOptions {})
+    result.verdict.assert_proved()
+    assert result.space.is_exhausted()
+    assert result.space.states_len() == 1059
+}
+
+test "forgetting requested outputs has a counterexample" {
+    let model = verify.spec<Lifetimes, Trace, u8>(Lifetimes { omit_output: true })
+    let result = model.try_explore(verify.ExploreOptions {})
+    result.verdict.assert_violated()
+}
