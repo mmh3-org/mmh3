@@ -35,6 +35,7 @@ pub(crate) struct DitFiles {
 }
 
 impl DitFiles {
+    #[cfg(any(feature = "cuda", feature = "metal", test))]
     pub fn open(
         options: &HashMap<&str, &str>,
         name: &str,
