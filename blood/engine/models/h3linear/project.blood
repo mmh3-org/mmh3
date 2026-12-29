@@ -41,13 +41,13 @@ fn finish(mut g: h3graph.Graph, name: str, w: h3graph.Buffer) -> Finish fails { 
     f
 }
 
-fn adapter(mut g: h3graph.Graph, name: str, w: h3graph.Buffer) -> Option<(str, str)> fails { h3graph.Problem } {
+fn adapter(g: h3graph.Graph, name: str, inputs: u64, outputs: u64) -> Option<(str, str)> fails { h3graph.Problem } {
     let down = "lora.${name}.down"
     let up = "lora.${name}.up"
     if !g.has(down) && !g.has(up) { return .None }
-    let a = g.weight(down)?
-    let b = g.weight(up)?
-    if g.shape(down)?.len() != 2 || g.shape(up)?.len() != 2 || a.cols != w.cols || b.cols != a.rows || b.rows != w.rows {
+    let a = g.shape(down)?
+    let b = g.shape(up)?
+    if a.len() != 2 || b.len() != 2 || a[1] != inputs || b[1] != a[0] || b[0] != outputs {
         fail h3graph.Problem { message: "LoRA does not fit $name" }
     }
     .Some((move down, move up))
@@ -69,26 +69,34 @@ fn addend(mut g: h3graph.Graph, x: h3graph.Buffer, down: str, up: str, mode: Pre
     lora_half(mut g, mid, u)?
 }
 
+fn packed_down(mut g: h3graph.Graph, p: Packed, down: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let d = g.array(down)?
+    let rotated = rotate(mut g, d)?
+    let q = pack_rows(mut g, rotated, .Int8, .Plain)?
+    product(mut g, p, q.values, Finish { scales: .Some(q.scales) })?
+}
+
 fn packed_finish(mut g: h3graph.Graph, p: Packed, name: str, w: h3graph.Buffer) -> Finish fails { h3graph.Problem } {
     let f = finish(mut g, name, w)?
-    if adapter(mut g, name, w)? is .Some((down, up)) {
+    if adapter(g, name, w.cols, w.rows)? is .Some((down, up)) {
         if p.precision == .MpsFp16 {
             f.addend = .Some(addend(mut g, p.original ?? fail h3graph.Problem { message: "LoRA requires uncompressed rows" }, down, up, p.precision)?)
         } else {
-            let d = g.array(down)?
-            let rotated = rotate(mut g, d)?
-            let q = pack_rows(mut g, rotated, .Int8, .Plain)?
-            f.mid = .Some(product(mut g, p, q.values, Finish { scales: .Some(q.scales) })?)
+            f.mid = .Some(packed_down(mut g, p, down)?)
             f.up = .Some(half_weight(mut g, up)?)
         }
     }
     f
 }
 
-fn packed_projection(mut g: h3graph.Graph, p: Packed, name: str, w: h3graph.Buffer, gated: bool) -> h3graph.Buffer fails { h3graph.Problem } {
-    if w.bytes != w.len() || g.kind("${name}.weight")? != "I8" {
+fn check_packed_weight(g: h3graph.Graph, name: str, w: h3graph.Buffer, cols: u64) fails { h3graph.Problem } {
+    if w.cols != cols || w.bytes != w.len() || g.kind("${name}.weight")? != "I8" {
         fail h3graph.Problem { message: "invalid packed INT8 layer $name" }
     }
+}
+
+fn packed_projection(mut g: h3graph.Graph, p: Packed, name: str, w: h3graph.Buffer, gated: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    check_packed_weight(g, name, w, p.values.cols)?
     let f = packed_finish(mut g, p, name, w)?
     f.gated = gated && p.precision == .Int8 && w.rows % 32 == 0
     let out = product(mut g, p, w, f)?
@@ -98,7 +106,7 @@ fn packed_projection(mut g: h3graph.Graph, p: Packed, name: str, w: h3graph.Buff
 
 pub fn prepacked(mut g: h3graph.Graph, p: Packed, name: str, gated: bool) -> h3graph.Buffer fails { h3graph.Problem } {
     let w = g.weight("${name}.weight")?
-    if w.cols != p.values.cols || (gated && w.rows % 2 != 0) {
+    if gated && w.rows % 2 != 0 {
         fail h3graph.Problem { message: "mismatched packed projection $name" }
     }
     packed_projection(mut g, p, name, w, gated)?
@@ -198,7 +206,7 @@ pub fn project(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, precision: Pr
         _ => fail h3graph.Problem { message: "unsupported projection type $kind" }
     }
     let f = finish(mut g, name, w)?
-    if adapter(mut g, name, w)? is .Some((down, up)) {
+    if adapter(g, name, w.cols, w.rows)? is .Some((down, up)) {
         f.addend = .Some(addend(mut g, x, down, up, mode)?)
     }
     let y = if code == 3 { rotate(mut g, x)? } else { x }

@@ -48,6 +48,7 @@ pub struct Attention {
     sparse: Option<h3attn.SparsePass> = .None
     windows: u64 = 1
     rank: Option<h3wire.ShardSpan> = .None
+    quantised_rank_adapter: bool = false
     fused_qkv: bool = false
 }
 
@@ -104,7 +105,7 @@ fn attend_block(mut g: h3graph.Graph, x: Rows, p: str, heads: u64, angles: Optio
         let .Some(rotation) = angles else { fail h3graph.Problem { message: "missing rotation for shared step" } }
         let first = span.heads[0].to_u64()
         let count = span.heads[1].to_u64()-first
-        let part = h3linear.project_heads(mut g,local,"${p}.attn.qkv_proj",rotation.rows,heads,first,count)?
+        let part = h3linear.project_heads(mut g,local,"${p}.attn.qkv_proj",rotation.rows,heads,first,count,mode.quantised_rank_adapter)?
         let q = g.vector("${p}.attn.q_norm.weight")?
         let k = g.vector("${p}.attn.k_norm.weight")?
         let width = count * h3shard.HEAD_DIM

@@ -20,6 +20,7 @@ pub struct Step {
     dwd: bool = false, sparse: Option<h3layout.SparseMethod> = .None
     precision: AttentionPrecision = .Fp16, windows: u64 = 1
     rank: Option<h3wire.ShardSpan> = .None
+    quantised_rank_adapter: bool = false
     fused_qkv: bool = false
 }
 

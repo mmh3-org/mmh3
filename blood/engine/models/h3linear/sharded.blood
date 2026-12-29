@@ -13,8 +13,20 @@ priv fn subset(mut g: h3graph.Graph, src: str, name: str, total: u64, first: u64
     g.tensors.insert(name.clone(), move spec)
 }
 
+priv fn exchanged_down(mut g: h3graph.Graph, input: Packed, down: str, quantised: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    if quantised { return packed_down(mut g,input,down)? }
+    // A Metal rank uses the original FP16 down weight. Undo the symmetric
+    // rotation on the exchanged rows to match the peer's rounding points.
+    let values = input.values
+    let restored = g.empty(values.rows,values.cols)?
+    g.run("dequantize_rows",[values,input.scales,restored],[values.len().to_u32(),values.cols.to_u32()],values.len(),false)?
+    let rows = rotate(mut g,restored)?
+    let w = half_weight(mut g,down)?
+    lora_half(mut g,rows,w)?
+}
+
 pub fn project_heads(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, tokens: u64,
-    heads: u64, first: u64, count: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    heads: u64, first: u64, count: u64, quantised_adapter: bool) -> h3graph.Buffer fails { h3graph.Problem } {
     if heads == 0 || heads > 65536 || first >= heads || count == 0 || count > heads-first {
         fail h3graph.Problem { message: "invalid attention heads" }
     }
@@ -22,20 +34,28 @@ pub fn project_heads(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, tokens:
     let p = pack_rows(mut g,rotated,.Int8,.Plain)?
     let (all,scales) = g.gather(p.values,p.scales,tokens)?
     let input = Packed { original: .None, values: all, scales, precision: .Int8 }
+    let mid: Option<h3graph.Buffer> = .None
+    if adapter(g,name,all.cols,3*heads*128)? is .Some((down,_)) {
+        mid = .Some(exchanged_down(mut g,input,down,quantised_adapter)?)
+    }
     let parts = Vec.new<h3graph.Buffer>()
     for j in 0..3 {
-        let key = "${name}.heads_$j"
+        let key = "${name}.heads_${first}_${count}_$j"
         let start = (j*heads+first)*128
         for field in ["weight","weight_scale","bias"] {
             if field == "bias" && !g.has("${name}.bias") { continue }
             subset(mut g,"${name}.$field","${key}.$field",3*heads*128,start,count*128)?
         }
-        if g.has("lora.${name}.down") || g.has("lora.${name}.up") {
-            let down = g.spec("lora.${name}.down")?
-            g.tensors.insert("lora.${key}.down",move down)
-            subset(mut g,"lora.${name}.up","lora.${key}.up",3*heads*128,start,count*128)?
+        let w = g.weight("${key}.weight")?
+        check_packed_weight(g,key,w,all.cols)?
+        let f = finish(mut g,key,w)?
+        if mid is .Some(shared) {
+            let up = "lora.${key}.up"
+            subset(mut g,"lora.${name}.up",up,3*heads*128,start,count*128)?
+            f.mid = .Some(shared)
+            f.up = .Some(half_weight(mut g,up)?)
         }
-        parts.push(prepacked(mut g,input,key,false)?)
+        parts.push(product(mut g,input,w,f)?)
     }
     g.concat(parts,true)?
 }
@@ -46,15 +66,15 @@ test "a rank reads only its columns of the three projections" {
     conv(mut g,"qkv",n,256)
     tensor(mut g,"qkv.bias","F32",n,1)
     let x = g.empty(5,256)?
-    let y = project_heads(mut g,x,"qkv",9,4,1,2)?
+    let y = project_heads(mut g,x,"qkv",9,4,1,2,false)?
     let plan = g.schedule([y])?
     assert y.rows == 9 && y.cols == 3*2*128
     assert plan.traffic == 3*256*(256+4+4)
     for j in 0..3 {
-        let spec = g.spec("qkv.heads_$j.weight")?
+        let spec = g.spec("qkv.heads_1_2_$j.weight")?
         assert spec.offset == (j*4+1)*128*256 && spec.bytes == 256*256
     }
-    assert (try project_heads(mut g,x,"qkv",9,4,2,3)) is .Err(_)
+    assert (try project_heads(mut g,x,"qkv",9,4,2,3,false)) is .Err(_)
 }
 
 test "all three head ranges use the coefficient of the original up projection" {
@@ -65,9 +85,9 @@ test "all three head ranges use the coefficient of the original up projection" {
     let scale: f32 = -0.25
     g.tensors.insert("lora.qkv.up",h3graph.Tensor { shape: [n,16], dtype: "F16", offset: 96, bytes: n*32, file: 7, scale })
     let x = g.empty(5,256)?
-    let _ = project_heads(mut g,x,"qkv",9,4,1,2)?
+    let _ = project_heads(mut g,x,"qkv",9,4,1,2,false)?
     for j in 0..3 {
-        let up = g.spec("lora.qkv.heads_$j.up")?
+        let up = g.spec("lora.qkv.heads_1_2_$j.up")?
         assert up.file == 7 && up.offset == 96+(j*4+1)*128*32 && up.bytes == 256*32 && up.scale == scale
     }
     let converted: u64 = 0
@@ -80,4 +100,70 @@ test "all three head ranges use the coefficient of the original up projection" {
         }
     }
     assert converted == 3
+}
+
+test "a rank shares one adapter product across all three head ranges" {
+    for quantised in [false,true] {
+        for tokens in [9u64,65u64] {
+            let g = h3graph.Graph.new()
+            let n = 3*4*128u64
+            conv(mut g,"qkv",n,256)
+            tensor(mut g,"lora.qkv.down","BF16",64,256)
+            tensor(mut g,"lora.qkv.up","BF16",n,64)
+            let x = g.empty(5,256)?
+            let y = project_heads(mut g,x,"qkv",tokens,4,1,1,quantised)?
+            assert y.rows == tokens && y.cols == 3*128
+            assert g.schedule([y])?.traffic == 64*256*2 + 3*128*(256+4+64*2)
+            let shared: Option<h3graph.Buffer> = .None
+            let uses: u64 = 0
+            let base = if tokens < 64 { "mpp_int8_short" } else { "mpp_int8_narrow" }
+            for op in g.ops {
+                if op is .Kernel { name, args, params, .. } {
+                    if name == "mpp_lora" || name == base {
+                        if params[1] == 64 {
+                            assert shared.is_none() && name == (if quantised { base } else { "mpp_lora" })
+                            shared = .Some(args[2])
+                        } else {
+                            assert name == base && params[1] == 128 && params[3] == 9
+                            assert params[4] == 64 && shared == .Some(args[6])
+                            uses += 1
+                        }
+                    }
+                }
+            }
+            assert uses == 3
+            assert dispatch(g,"scaled_half_weight",[16384,2,1065353216],16384,false) == !quantised
+            assert dispatch(g,"dequantize_rows",[(tokens*256).to_u32(),256],tokens*256,false) == !quantised
+        }
+    }
+}
+
+test "two head ranges in one graph bind distinct weight and adapter slices" {
+    let g = h3graph.Graph.new()
+    conv(mut g,"qkv",768,256)
+    tensor(mut g,"lora.qkv.down","F16",16,256)
+    tensor(mut g,"lora.qkv.up","F16",768,16)
+    let x = g.empty(3,256)?
+    let a = project_heads(mut g,x,"qkv",5,2,0,1,false)?
+    let b = project_heads(mut g,x,"qkv",5,2,1,1,false)?
+    assert g.schedule([a,b])?.traffic == 16*256*2 + 768*(256+4+16*2)
+    for j in 0..3 {
+        let left = g.weight("qkv.heads_0_1_$j.weight")?
+        let right = g.weight("qkv.heads_1_1_$j.weight")?
+        assert left.index() != right.index()
+        let lo = g.weight("lora.qkv.heads_0_1_$j.up")?
+        let hi = g.weight("lora.qkv.heads_1_1_$j.up")?
+        assert lo.index() != hi.index()
+    }
+}
+
+test "exchanged rows reject incomplete or incompatible adapters" {
+    for malformed in [0u64,1u64,2u64,3u64,4u64] {
+        let g = h3graph.Graph.new()
+        conv(mut g,"qkv",768,256)
+        if malformed != 0 { tensor(mut g,"lora.qkv.down","F16",16,if malformed == 2 { 512 } else { 256 }) }
+        if malformed != 1 { tensor(mut g,"lora.qkv.up","F16",if malformed == 3 { 769 } else { 768 },if malformed == 4 { 32 } else { 16 }) }
+        let x = g.empty(3,256)?
+        assert (try project_heads(mut g,x,"qkv",5,2,0,1,false)) is .Err(_)
+    }
 }

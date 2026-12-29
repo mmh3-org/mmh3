@@ -209,7 +209,10 @@ fn do_step(s: ActiveStep, mut m: ResidentModel, mut weights: h3gpu.Weights, d: h
     let cfg = h3lead.Step { sigma: step.sigma, next: 0.0, video_shift: s.video_shift, audio_shift: s.audio_shift, precision: if d.fast { .Fp16 } else { .Fp32 },
         sparse: h3lead.session_attention(s.sparse,step.step,s.steps,s.layout.len())? }
     let tr = h3lead.Trajectory { seed: 0, rng: h3sampler.NormalSampler.new(0), samples: move samples }
-    if !s.whole { cfg.rank = .Some(s.span) }
+    if !s.whole {
+        cfg.rank = .Some(s.span)
+        cfg.quantised_rank_adapter = h3gpu.Gpu.backend() == 2
+    }
     let (rows,outputs) = provide { Peers(s.mesh) } {
         try {
             let (g, rows) = m.dit.step_graph(d,s.layout,cfg)?

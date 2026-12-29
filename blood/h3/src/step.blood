@@ -131,7 +131,8 @@ pub fn step(mut g: h3graph.Graph, model: h3lead.Model, layout: h3layout.PackedLa
         indices = move local
     }
     let time = g.floats(steps.values.len(), model.rank, steps.time_embedding(model.table, model.grid, model.rank))?
-    let mode = Attention { precision: cfg.precision, windows: cfg.windows, rank: cfg.rank, fused_qkv: cfg.fused_qkv }
+    let mode = Attention { precision: cfg.precision, windows: cfg.windows, rank: cfg.rank,
+        quantised_rank_adapter: cfg.quantised_rank_adapter, fused_qkv: cfg.fused_qkv }
     let plan: Option<h3layout.VsaPlan> = .None
     if cfg.sparse is .Some(method) {
         match method {
