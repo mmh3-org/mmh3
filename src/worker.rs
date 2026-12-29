@@ -4185,15 +4185,17 @@ fn serve_shard(
         shift_video: open.shift_video,
         shift_audio: open.shift_audio,
     };
-    let tokens = PackedLayout::for_inputs(&inputs).len();
+    let layout = PackedLayout::for_inputs(&inputs);
+    let tokens = layout.len();
     let sparse = sparse_attention(&open.sparse);
     #[cfg(feature = "metal")]
     if open.ranks > 1 {
         if open.sparse.method != worker::SparseSettings::DENSE && sparse.is_none() {
             return Err("unknown sparse attention method".into());
         }
-        dit.check_shared_session(sparse.as_ref(), open.steps as usize, tokens)?;
+        dit.check_shared_session(sparse.as_ref(), open.steps as usize, &layout)?;
     }
+    drop(layout);
     let shard = session_shard(
         open.rank as usize,
         open.ranks as usize,

@@ -578,6 +578,45 @@ impl Weights {
             .is_some_and(|(dtype, _)| dtype == DType::I8)
     }
 
+    pub(crate) fn check_rank_projection(
+        &self,
+        name: &str,
+        inputs: usize,
+        outputs: usize,
+    ) -> Result<()> {
+        // The exchanged buffer has the model's stride. A newly added patch can
+        // introduce a gate with no base weight against which to check it.
+        if !self
+            .describe(&format!("{name}.weight"))
+            .is_some_and(|(dtype, shape)| {
+                dtype == DType::I8 && shape == [outputs, inputs] && inputs.is_multiple_of(256)
+            })
+        {
+            return Err(Error::new(format!(
+                "{name}: shared INT8 attention projections require a [{outputs}, {inputs}] weight"
+            )));
+        }
+        for field in ["weight_scale", "bias"] {
+            let key = format!("{name}.{field}");
+            let Some((dtype, shape)) = self.describe(&key) else {
+                if field == "bias" {
+                    continue;
+                }
+                return Err(Error::new(format!("missing tensor {key}")));
+            };
+            let valid = match field {
+                "weight_scale" => dtype == DType::F32,
+                _ => matches!(dtype, DType::F32 | DType::F16 | DType::BF16),
+            };
+            if !valid || shape.first() != Some(&outputs) || !shape[1..].iter().all(|&n| n == 1) {
+                return Err(Error::new(format!(
+                    "{key}: expected one value per output row"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn can_stack_rows(&self, name: &str, rows: usize) -> bool {
         if !matches!(
             self.linear_precision,
@@ -1447,6 +1486,36 @@ fn gather_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rank_projection_checks_unloaded_patch_shapes_before_exchange() {
+        let mut w = Weights {
+            device: Device::new().unwrap(),
+            tensors: HashMap::new(),
+            int4: HashMap::new(),
+            loaded: RefCell::default(),
+            absent: HashMap::from([
+                ("gate.weight".into(), (DType::I8, vec![384, 512])),
+                ("gate.weight_scale".into(), (DType::F32, vec![384, 1])),
+            ]),
+            adapters: HashMap::new(),
+            linear_precision: LinearPrecision::Fp32,
+            attention_precision: AttentionPrecision::Fp32,
+        };
+        w.check_rank_projection("gate", 512, 384).unwrap();
+        assert!(w.check_rank_projection("gate", 768, 384).is_err());
+        assert!(w.check_rank_projection("gate", 512, 256).is_err());
+        w.absent.insert("gate.bias".into(), (DType::F16, vec![384]));
+        w.check_rank_projection("gate", 512, 384).unwrap();
+        for key in ["gate.bias", "gate.weight_scale"] {
+            for shape in [vec![383], vec![384, 2], vec![1, 384], vec![]] {
+                w.absent.insert(key.into(), (DType::F32, shape));
+                assert!(w.check_rank_projection("gate", 512, 384).is_err(), "{key}");
+            }
+            w.absent.remove(key);
+        }
+        assert!(w.check_rank_projection("gate", 512, 384).is_err());
+    }
 
     #[test]
     fn projection_sizes_fit_the_indices_used_by_the_product() {

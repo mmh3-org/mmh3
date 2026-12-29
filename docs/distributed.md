@@ -290,11 +290,13 @@ mixed run is a different video rather than a noisier one, and is reproducible on
 
 - A single Metal worker runs the same projections and attention as a local step. It keeps the
   refined prompt for the session and returns packed rows to the leader. This works with dense
-  attention, Sol-Attn and VSA. With several ranks, Metal supports dense attention and
-  Sol-Attn. The exchange requires INT8 QKV projections in every block and 128-wide heads.
-  Each rank routes the full sequence for its own heads. A step that activates Sol can
-  have at most 262,144 tokens, including text, audio and conditions.
-  Use `--attention dense` when splitting a VSA model across Metal workers.
+  attention, Sol-Attn and VSA. Several Metal ranks can share any of these modes when
+  every block uses INT8 QKV projections and 128-wide heads. Each rank routes the full
+  sequence for its own heads. When a VSA patch includes gates, the rank projects its
+  matching gate columns from the same exchanged rows. Those gates must use INT8.
+- An active Sol step can have at most 262,144 tokens. For VSA the limit is 4,096 tiles
+  across the full layout. Each prefix segment starts a fresh tile, and a partial 4×4×4
+  video cube counts as a full tile. The leader restores video order after assembly.
 - Metal workers refuse merged LoRA patches and attention precisions they cannot run. The leader
   can still run the steps locally if its own backend supports the requested options.
 - A Metal build refuses a merged LoRA and an attention precision other than its own only when it

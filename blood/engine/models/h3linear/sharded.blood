@@ -27,35 +27,52 @@ priv fn exchanged_down(mut g: h3graph.Graph, input: Packed, down: str, quantised
 
 pub fn project_heads(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, tokens: u64,
     heads: u64, first: u64, count: u64, quantised_adapter: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let (qkv,_) = project_rank(mut g,x,name,.None,tokens,heads,first,count,quantised_adapter)?
+    qkv
+}
+
+pub fn project_rank(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, gate: Option<str>, tokens: u64,
+    heads: u64, first: u64, count: u64, quantised_adapter: bool) -> (h3graph.Buffer,Option<h3graph.Buffer>) fails { h3graph.Problem } {
     if heads == 0 || heads > 65536 || first >= heads || count == 0 || count > heads-first {
         fail h3graph.Problem { message: "invalid attention heads" }
     }
     let p = if direct_rotation(x) { pack(mut g,x,.Int8)? } else { split_rotation(mut g,x)? }
     let (all,scales) = g.gather(p.values,p.scales,tokens)?
     let input = Packed { original: .None, values: all, scales, precision: .Int8 }
+    let qkv = project_columns(mut g,input,name,3,heads,first,count,quantised_adapter)?
+    let mask: Option<h3graph.Buffer> = if gate is .Some(key) {
+        .Some(project_columns(mut g,input,key,1,heads,first,count,quantised_adapter)?)
+    } else { .None }
+    (qkv,mask)
+}
+
+priv fn project_columns(mut g: h3graph.Graph, input: Packed, name: str, projections: u64, heads: u64,
+    first: u64, count: u64, quantised_adapter: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let all = input.values
     let mid: Option<h3graph.Buffer> = .None
-    if adapter(g,name,all.cols,3*heads*128)? is .Some((down,_)) {
+    if adapter(g,name,all.cols,projections*heads*128)? is .Some((down,_)) {
         mid = .Some(exchanged_down(mut g,input,down,quantised_adapter)?)
     }
     let parts = Vec.new<h3graph.Buffer>()
-    for j in 0..3 {
+    for j in 0..projections {
         let key = "${name}.heads_${first}_${count}_$j"
         let start = (j*heads+first)*128
         for field in ["weight","weight_scale","bias"] {
             if field == "bias" && !g.has("${name}.bias") { continue }
-            subset(mut g,"${name}.$field","${key}.$field",3*heads*128,start,count*128)?
+            subset(mut g,"${name}.$field","${key}.$field",projections*heads*128,start,count*128)?
         }
         let w = g.weight("${key}.weight")?
         check_packed_weight(g,key,w,all.cols)?
         let f = finish(mut g,key,w)?
         if mid is .Some(shared) {
             let up = "lora.${key}.up"
-            subset(mut g,"lora.${name}.up",up,3*heads*128,start,count*128)?
+            subset(mut g,"lora.${name}.up",up,projections*heads*128,start,count*128)?
             f.mid = .Some(shared)
             f.up = .Some(half_weight(mut g,up)?)
         }
         parts.push(product(mut g,input,w,f)?)
     }
+    if projections == 1 { return parts[0] }
     g.concat(parts,true)?
 }
 
