@@ -369,6 +369,16 @@ template <int D> struct AttentionState {
 
 // A block holds 64 queries of one head. SPLIT assigns each half to a separate threadgroup
 // so that two SIMD groups can share cached keys without waiting for two more.
+template <bool SPLIT, bool INT8, bool SAVED> inline int query_start(thread uint &group) {
+    static_assert(!SPLIT || (!INT8 && SAVED), "split attention needs zero-padded query fragments");
+    if constexpr (SPLIT) {
+        const int start = (group % 2) * (ATTENTION_QUERIES / 2);
+        group /= 2;
+        return start;
+    }
+    return 0;
+}
+
 template <int D, bool INT8, bool UNMASKED = false, bool SPLIT = false>
 void flash_attention(device half *q, device half *k, device half *v, device float *o,
                      device const int8_t *q8, device const int8_t *k8, device const float *scales,
@@ -380,9 +390,7 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
     // together instead is far slower.
     const int blocks = (rows + ATTENTION_QUERIES - 1) / ATTENTION_QUERIES;
     const uint groups_per_window = blocks * heads;
-    const int start = SPLIT ? (g % 2) * (ATTENTION_QUERIES / 2) : 0;
-    if constexpr (SPLIT)
-        g /= 2;
+    const int start = query_start<SPLIT, INT8, UNMASKED>(g);
     const uint window = g / groups_per_window;
     const size_t query_offset = size_t(window) * rows * heads;
     const size_t key_offset = size_t(window) * count * kv_heads;
@@ -490,14 +498,13 @@ ATTENTION(unmasked_128, 128, !FRAGMENT_PAIRS)
 }
 
 // Block-sparse attention on the matrix units over heads of 128, the last step of Sol-Attn and VSA
-// (see ops.metal): flash_attention over the tiles one query tile attends token by token, a
-// threadgroup of four SIMD groups a query tile of at most 64 tokens. Sol-Attn centers the keys by
+// (see ops.metal). Both halves of a query tile follow the same routes. Sol-Attn centres the keys by
 // their mean, which a row takes off its scores, and merges the pooled tail at the end. Gated VSA
 // adds the gate times the coarse output.
 //
 // Parameters: tiles, heads, the method (0 for Sol-Attn, 1 for VSA), whether VSA is gated, and the
 // scale in log2 units.
-template <bool INT8, bool SAVE_QUERIES = false>
+template <bool INT8, bool SAVE_QUERIES = false, bool SPLIT = false>
 void sparse_attention(device half *q, device half *k, device half *v, device float *o,
                       device const uint *starts, device const uint *lengths,
                       device const ushort *routes, device const uint *counts,
@@ -508,9 +515,13 @@ void sparse_attention(device half *q, device half *k, device half *v, device flo
     const int tiles = p[0], heads = p[1], gated = p[3];
     const bool sol = p[2] == 0;
     const float scale_log2 = as_type<float>(p[4]);
+    const int start = query_start<SPLIT, INT8, SAVE_QUERIES>(g);
     const int tile = g % tiles, head = g / tiles, index = g;
-    const int first = starts[tile] + simd * FRAGMENT;
-    const int mine = int(lengths[tile]) - int(simd) * FRAGMENT;
+    if (uint(start) >= lengths[tile])
+        return;
+    const int row = start + int(simd) * FRAGMENT;
+    const int first = starts[tile] + row;
+    const int mine = int(lengths[tile]) - row;
     const short2 at = fragment_coord(lane);
     const int stride = heads * D;
     device const half *queries = q + (first * heads + head) * D;
@@ -542,12 +553,13 @@ void sparse_attention(device half *q, device half *k, device half *v, device flo
             const int keys = min(ATTENTION_KEYS, length - block);
             auto seen = [](int, int) { return true; };
             auto attend = [&](thread const auto &scores) {
-                if (keys == ATTENTION_KEYS && mine >= FRAGMENT)
+                const bool pace = !SPLIT || block == 0;
+                if (keys == ATTENTION_KEYS && (SPLIT || mine >= FRAGMENT))
                     state.template attend<false>(scores, mine, v + at_key, stride, keys, scale_log2,
-                                                 offset, seen, at);
+                                                 offset, seen, at, pace);
                 else
                     state.template attend<true>(scores, mine, v + at_key, stride, keys, scale_log2,
-                                                offset, seen, at);
+                                                offset, seen, at, pace);
             };
             if constexpr (INT8)
                 attend(Int8Scores<D>{q8 + (first * heads + head) * D, k8 + at_key,
@@ -592,18 +604,24 @@ void sparse_attention(device half *q, device half *k, device half *v, device flo
     }
 }
 
-[[kernel, max_total_threads_per_threadgroup(128)]] void mpp_sparse_attention_128(
-    device half *q [[buffer(0)]], device half *k [[buffer(1)]], device half *v [[buffer(2)]],
-    device float *o [[buffer(3)]], device const uint *starts [[buffer(4)]],
-    device const uint *lengths [[buffer(5)]], device const ushort *routes [[buffer(6)]],
-    device const uint *counts [[buffer(7)]], device const float *tails [[buffer(8)]],
-    device const float *key_mean [[buffer(9)]], device const float *gate [[buffer(10)]],
-    constant uint *p [[buffer(11)]], uint g [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    sparse_attention<false, !FRAGMENT_PAIRS>(q, k, v, o, starts, lengths, routes, counts, tails,
-                                             key_mean, gate, nullptr, nullptr, nullptr, p, g, simd,
-                                             lane);
-}
+#define SPARSE_ATTENTION(NAME, THREADS)                                                            \
+    [[kernel, max_total_threads_per_threadgroup(THREADS)]] void NAME(                              \
+        device half *q [[buffer(0)]], device half *k [[buffer(1)]], device half *v [[buffer(2)]],  \
+        device float *o [[buffer(3)]], device const uint *starts [[buffer(4)]],                    \
+        device const uint *lengths [[buffer(5)]], device const ushort *routes [[buffer(6)]],       \
+        device const uint *counts [[buffer(7)]], device const float *tails [[buffer(8)]],          \
+        device const float *key_mean [[buffer(9)]], device const float *gate [[buffer(10)]],       \
+        constant uint *p [[buffer(11)]], uint g [[threadgroup_position_in_grid]],                  \
+        uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {   \
+        sparse_attention<false, !FRAGMENT_PAIRS, THREADS == 64>(                                   \
+            q, k, v, o, starts, lengths, routes, counts, tails, key_mean, gate, nullptr, nullptr,  \
+            nullptr, p, g, simd, lane);                                                            \
+    }
+SPARSE_ATTENTION(mpp_sparse_attention_128, 128)
+#if !FRAGMENT_PAIRS
+SPARSE_ATTENTION(mpp_sparse_attention_128_split, 64)
+#endif
+#undef SPARSE_ATTENTION
 
 // mpp_sparse_attention_128 with the scores of INT8 queries and keys, one scale a token and head.
 // Parameters: those of mpp_sparse_attention_128, and the tokens.

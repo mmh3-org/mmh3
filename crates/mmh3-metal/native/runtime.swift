@@ -784,7 +784,7 @@ func metalDispatch(
                     // Rust and Blood both count whole tiles. Newer libraries can divide
                     // one tile between threadgroups of two SIMD groups each.
                     let factor = switch key {
-                    case "mpp_attention_unmasked_128": 2
+                    case "mpp_attention_unmasked_128", "mpp_sparse_attention_128": 2
                     case "mpp_int8_inside", "mpp_int8_halves_inside": 4
                     default: 1
                     }

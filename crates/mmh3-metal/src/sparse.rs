@@ -622,8 +622,15 @@ mod tests {
     #[test]
     fn sol_attn_matches_the_reference() {
         let device = Device::new().unwrap();
-        let layout = PackedLayout::text_to_video(100, 3, 16, 24, 20);
+        for tail in [31, 32, 33, 44] {
+            check_sol_tail(&device, tail);
+        }
+    }
+
+    fn check_sol_tail(device: &Device, tail: usize) {
+        let layout = PackedLayout::text_to_video(56 + tail, 3, 16, 24, 20);
         let (tokens, heads) = (layout.len(), 2);
+        assert_eq!(tokens % SPARSE_BLOCK, tail);
         let sinks = SparseSinks::for_layout(&layout);
         let (q, k, v) = (
             inputs(tokens, heads, 1),
@@ -634,13 +641,14 @@ mod tests {
         let (expected, routed) =
             mmh3_core::dit::sparse::reference(&q, &k, &v, tokens, heads, HEAD, 1.3, scale, sinks);
         assert!(routed < 1.0, "every block routed, which tests nothing");
-        let upload = |x: &[f32]| Array::from_f32(&device, tokens, heads * HEAD, x).unwrap();
-        for (half, tolerance) in precisions(&device) {
-            let sparse = SparsePass::sol(&device, tokens, heads, 1.3, sinks).unwrap();
+        let upload = |x: &[f32]| Array::from_f32(device, tokens, heads * HEAD, x).unwrap();
+        for (half, tolerance) in precisions(device) {
+            let sparse = SparsePass::sol(device, tokens, heads, 1.3, sinks).unwrap();
             let inputs =
                 AttentionInputs::from_arrays(&upload(&q), &upload(&k), &upload(&v), heads, half)
                     .unwrap();
             let out = sparse.attend(&inputs, None).unwrap().to_f32().unwrap();
+            assert!(out.iter().all(|value| value.is_finite()));
             let difference = largest_difference(&out, &expected);
             assert!(
                 difference < tolerance,
