@@ -4,9 +4,10 @@ use crate::{
     Buffer, Device, Error, Result,
     model::Weight,
     ops::{Array, dtype_code},
+    streaming::{Batch, read_chunks},
 };
 use mmh3_core::numeric::f32_to_f16;
-use mmh3_core::safetensors::SafeTensors;
+use mmh3_core::safetensors::{DType, SafeTensors, TensorInfo};
 use mmh3_core::tensor::Tensor;
 
 pub(crate) const CHANNEL_CHUNK: usize = 16;
@@ -23,11 +24,59 @@ pub(crate) struct Convolution {
 
 impl Convolution {
     pub fn centred(device: &Device, file: &SafeTensors, name: &str) -> Result<Self> {
-        Self::load(device, file, name, None)
+        Self::load(device, file, name, None, None)
     }
 
+    #[cfg(test)]
     pub fn causal(device: &Device, file: &SafeTensors, name: &str, taps: usize) -> Result<Self> {
-        Self::load(device, file, name, Some(taps))
+        Self::load(device, file, name, Some(taps), None)
+    }
+
+    /// Loads `names` in parallel chunks from `file` into packed FP16 convolution weights,
+    /// falling back to per-tensor loading when the staging region does not fit in memory.
+    pub fn load_many(
+        device: &Device,
+        file: &SafeTensors,
+        names: &[String],
+        causal_taps: Option<usize>,
+    ) -> Result<Vec<Self>> {
+        read_chunks(
+            device,
+            file,
+            names,
+            |name| {
+                file.get(&format!("{name}.weight"))
+                    .filter(|info| matches!(info.dtype, DType::F32 | DType::F16 | DType::BF16))
+                    .into_iter()
+                    .collect::<Vec<&TensorInfo>>()
+            },
+            |name| Self::packed_bytes(file, name, causal_taps),
+            |_| 0,
+            |name, batch| Self::load(device, file, name, causal_taps, batch),
+        )
+    }
+
+    fn packed_bytes(file: &SafeTensors, name: &str, causal_taps: Option<usize>) -> usize {
+        let Some(info) = file.get(&format!("{name}.weight")) else {
+            return 0;
+        };
+        if info.element_count() == 0 {
+            return 0;
+        }
+        let [outputs, sources, frames, kernel, width] = info.shape[..] else {
+            return 0;
+        };
+        if kernel != width || !matches!(kernel, 1 | 3) {
+            return 0;
+        }
+        let taps = causal_taps.unwrap_or(frames).min(frames);
+        let inputs = sources.next_multiple_of(CHANNEL_CHUNK);
+        outputs
+            .saturating_mul(inputs)
+            .saturating_mul(taps)
+            .saturating_mul(kernel)
+            .saturating_mul(kernel)
+            .saturating_mul(2)
     }
 
     fn load(
@@ -35,6 +84,7 @@ impl Convolution {
         file: &SafeTensors,
         name: &str,
         causal_taps: Option<usize>,
+        batch: Option<&Batch>,
     ) -> Result<Self> {
         let get = |suffix: &str| {
             let key = format!("{name}.{suffix}");
@@ -71,12 +121,20 @@ impl Convolution {
             )));
         }
         let taps_per_channel = frames * kernel * kernel;
-        let weight = if crate::streaming::fits(info.byte_count() + count * 2)? {
-            let raw = Weight::floating(device, file, info)?;
+        let raw = match batch {
+            Some(batch) if matches!(info.dtype, DType::F32 | DType::F16 | DType::BF16) => {
+                Some(batch.wrap(device, info)?)
+            }
+            _ if crate::streaming::fits(info.byte_count() + count * 2)? => {
+                Some(Weight::floating(device, file, info)?.buffer)
+            }
+            _ => None,
+        };
+        let weight = if let Some(raw) = raw {
             let weight = device.alloc(count * 2, None)?;
             device.run(
                 "pack_convolution_weight",
-                &[&raw.buffer, &weight],
+                &[&raw, &weight],
                 &[
                     count as u32,
                     dtype_code(info.dtype)?,
@@ -235,5 +293,46 @@ mod tests {
         let skip = Convolution::causal(&device, &file, "skip", 3).unwrap();
         assert_eq!(skip.taps, 1);
         assert_eq!(skip.weight.to_bytes().unwrap().len(), 2 * 16 * 2);
+    }
+
+    #[test]
+    fn batched_convolutions_match_single_loads_on_disk() {
+        let path =
+            std::env::temp_dir().join(format!("mmh3-convolution-batch-{}", std::process::id()));
+        let values: Vec<f32> = (0..2 * 3 * 27).map(|i| (i as f32 - 80.0) / 91.0).collect();
+        write_f32(
+            &path,
+            &[
+                ("layer.weight", &[2, 3, 3, 3, 3], &values),
+                ("layer.bias", &[2], &[1.25, -0.5]),
+                ("skip.weight", &[2, 3, 1, 1, 1], &values[..6]),
+                ("skip.bias", &[2], &[0.25, -0.75]),
+            ],
+            &[],
+        )
+        .unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+        let device = Device::new().unwrap();
+        let names = vec!["layer".to_owned(), "skip".to_owned()];
+        let batched = Convolution::load_many(&device, &file, &names, None).unwrap();
+        let single_layer = Convolution::centred(&device, &file, "layer").unwrap();
+        let single_skip = Convolution::centred(&device, &file, "skip").unwrap();
+        assert_eq!(
+            batched[0].weight.to_bytes().unwrap(),
+            single_layer.weight.to_bytes().unwrap()
+        );
+        assert_eq!(
+            batched[0].bias.to_bytes().unwrap(),
+            single_layer.bias.to_bytes().unwrap()
+        );
+        assert_eq!(
+            batched[1].weight.to_bytes().unwrap(),
+            single_skip.weight.to_bytes().unwrap()
+        );
+        assert_eq!(
+            batched[1].bias.to_bytes().unwrap(),
+            single_skip.bias.to_bytes().unwrap()
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 }

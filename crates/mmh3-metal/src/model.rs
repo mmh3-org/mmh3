@@ -55,6 +55,10 @@ impl Weight {
         if self.dtype == DType::F16 && scale == 1.0 {
             return Ok(self.buffer.clone());
         }
+        self.scaled_half_owned(device, scale)
+    }
+
+    fn scaled_half_owned(&self, device: &Device, scale: f32) -> Result<Buffer> {
         let count = self.buffer.0.bytes / self.dtype.size_in_bytes();
         let len = u32::try_from(count)
             .map_err(|_| Error::new("adapter is too large for Metal".into()))?;
@@ -91,6 +95,85 @@ enum Adapter {
 }
 
 impl Adapter {
+    fn load_staged(
+        device: &Device,
+        file: &SafeTensors,
+        down: &TensorInfo,
+        up: &TensorInfo,
+        scale: f32,
+        convrot: bool,
+        batch: Option<&crate::streaming::Batch>,
+    ) -> Result<Self> {
+        let half = device.supports_tensor_ops();
+        let rank = down.shape[0];
+        let outputs = up.shape[0];
+        let d = down.element_count();
+        let u = up.element_count();
+        Self::check_sizes(d, u, half)?;
+
+        if half
+            && let Some(batch) = batch
+            && matches!(down.dtype, DType::F32 | DType::F16 | DType::BF16)
+            && matches!(up.dtype, DType::F32 | DType::F16 | DType::BF16)
+        {
+            let raw_down = Weight {
+                buffer: batch.wrap(device, down)?,
+                shape: down.shape.clone(),
+                dtype: down.dtype,
+            };
+            let rotated = convrot
+                .then(|| {
+                    PackedRows::from_down(
+                        device,
+                        &raw_down.buffer,
+                        raw_down.dtype,
+                        [rank, down.shape[1]],
+                    )
+                })
+                .transpose()?;
+            // Always write into a standalone FP16 buffer so the shared staging region drops.
+            let down = raw_down.scaled_half_owned(device, 1.0)?;
+            drop(raw_down);
+            let raw_up = Weight {
+                buffer: batch.wrap(device, up)?,
+                shape: up.shape.clone(),
+                dtype: up.dtype,
+            };
+            let up = raw_up.scaled_half_owned(device, scale)?;
+            return Ok(Self::Fp16 {
+                down,
+                up,
+                rank,
+                outputs,
+                rotated,
+            });
+        }
+
+        Self::load(device, file, down, up, scale, convrot)
+    }
+
+    fn output_bytes(down: &TensorInfo, up: &TensorInfo, convrot: bool) -> usize {
+        let rank = down.shape[0];
+        let d = down.element_count();
+        let u = up.element_count();
+        let rotated = if convrot {
+            d.saturating_add(4usize.saturating_mul(rank))
+        } else {
+            0
+        };
+        d.saturating_add(u)
+            .saturating_mul(2)
+            .saturating_add(rotated)
+    }
+
+    fn rotation_scratch_bytes(down: &TensorInfo, convrot: bool) -> usize {
+        if convrot && !PackedRows::direct_rotation(down.shape[0], down.shape[1]) {
+            8usize.saturating_mul(down.element_count())
+        } else {
+            0
+        }
+    }
+
     fn load(
         device: &Device,
         file: &SafeTensors,
@@ -1405,7 +1488,7 @@ impl Weights {
             return Err(Error::new("LoRA strength must be finite".into()));
         }
 
-        let mut adapters = Vec::new();
+        let mut specs = Vec::new();
         const PREFIX: &str = "diffusion_model.";
         for info in file.tensors() {
             let Some(layer) = info
@@ -1441,18 +1524,35 @@ impl Weights {
                 return Err(Error::new(format!("{layer} already has a LoRA")));
             }
 
-            adapters.push((
-                layer.to_owned(),
-                Adapter::load(
-                    &self.device,
-                    file,
-                    down,
-                    up,
-                    strength * alpha.data[0] / down.shape[0] as f32,
-                    self.is_int8(layer) && shape[1].is_multiple_of(256),
-                )?,
-            ));
+            let scale = strength * alpha.data[0] / down.shape[0] as f32;
+            let convrot = self.is_int8(layer) && shape[1].is_multiple_of(256);
+            specs.push((layer.to_owned(), down, up, scale, convrot));
         }
+
+        let tensor_ops = self.device.supports_tensor_ops();
+        let adapters = crate::streaming::read_chunks(
+            &self.device,
+            file,
+            &specs,
+            |(_, down, up, _, _)| {
+                if tensor_ops
+                    && matches!(down.dtype, DType::F32 | DType::F16 | DType::BF16)
+                    && matches!(up.dtype, DType::F32 | DType::F16 | DType::BF16)
+                {
+                    vec![*down, *up]
+                } else {
+                    Vec::new()
+                }
+            },
+            |(_, down, up, _, convrot)| Adapter::output_bytes(down, up, *convrot),
+            |(_, down, _, _, convrot)| Adapter::rotation_scratch_bytes(down, *convrot),
+            |(layer, down, up, scale, convrot), batch| {
+                Ok((
+                    layer.clone(),
+                    Adapter::load_staged(&self.device, file, down, up, *scale, *convrot, batch)?,
+                ))
+            },
+        )?;
 
         let count = adapters.len();
         self.adapters.extend(adapters);
@@ -2033,5 +2133,192 @@ mod tests {
         for (a, b) in values.iter().zip(&twice) {
             assert!((a - b).abs() < 1e-5, "{a} came back as {b}");
         }
+    }
+
+    #[test]
+    fn batched_add_lora_matches_single_adapter_load() {
+        let device = Device::new().unwrap();
+        let rank = 64;
+        let inputs = 256;
+        let outputs = 32;
+        let down: Vec<f32> = (0..rank * inputs)
+            .map(|i| ((i * 19 % 89) as f32 - 44.0) / 37.0)
+            .collect();
+        let up: Vec<f32> = (0..outputs * rank)
+            .map(|i| ((i * 23 % 83) as f32 - 41.0) / 41.0)
+            .collect();
+        let path = std::env::temp_dir().join(format!("mmh3-lora-batch-{}", std::process::id()));
+        mmh3_core::safetensors::write_f32(
+            &path,
+            &[
+                ("diffusion_model.a.lora_A.weight", &[rank, inputs], &down),
+                ("diffusion_model.a.lora_B.weight", &[outputs, rank], &up),
+                ("diffusion_model.a.alpha", &[], &[rank as f32]),
+                ("diffusion_model.b.lora_A.weight", &[rank, inputs], &down),
+                ("diffusion_model.b.lora_B.weight", &[outputs, rank], &up),
+                ("diffusion_model.b.alpha", &[], &[rank as f32 * 0.5]),
+            ],
+            &[],
+        )
+        .unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+        let weight_a = vec![1u8; outputs * inputs];
+        let scales_a = vec![0.01f32; outputs];
+        let weight_b = vec![0.02f32; outputs * inputs];
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "a.weight".into(),
+            Weight {
+                buffer: device.alloc(weight_a.len(), Some(&weight_a)).unwrap(),
+                shape: vec![outputs, inputs],
+                dtype: DType::I8,
+            },
+        );
+        tensors.insert(
+            "a.weight_scale".into(),
+            Weight {
+                buffer: Array::from_f32(&device, 1, outputs, &scales_a)
+                    .unwrap()
+                    .buffer,
+                shape: vec![outputs],
+                dtype: DType::F32,
+            },
+        );
+        tensors.insert(
+            "b.weight".into(),
+            Weight {
+                buffer: Array::from_f32(&device, outputs, inputs, &weight_b)
+                    .unwrap()
+                    .buffer,
+                shape: vec![outputs, inputs],
+                dtype: DType::F32,
+            },
+        );
+        let mut weights = Weights {
+            device: device.clone(),
+            tensors,
+            int4: HashMap::new(),
+            loaded: RefCell::default(),
+            absent: HashMap::new(),
+            adapters: HashMap::new(),
+            linear_precision: if device.supports_tensor_ops() {
+                LinearPrecision::Int8
+            } else {
+                LinearPrecision::Fp32
+            },
+            attention_precision: AttentionPrecision::Fp32,
+        };
+        assert_eq!(weights.add_lora(&file, 1.0).unwrap(), 2);
+
+        let x_data: Vec<f32> = (0..4 * inputs).map(|i| (i % 17) as f32 * 0.05).collect();
+        let x = Array::from_f32(&device, 4, inputs, &x_data).unwrap();
+        let got_a = weights.linear(&x, "a").unwrap().buffer.to_bytes().unwrap();
+        let got_b = weights.linear(&x, "b").unwrap().buffer.to_bytes().unwrap();
+
+        for (layer, scale, convrot) in [("a", 1.0, true), ("b", 0.5, false)] {
+            let down_info = file
+                .get(&format!("diffusion_model.{layer}.lora_A.weight"))
+                .unwrap();
+            let up_info = file
+                .get(&format!("diffusion_model.{layer}.lora_B.weight"))
+                .unwrap();
+            let expected =
+                Adapter::load(&device, &file, down_info, up_info, scale, convrot).unwrap();
+            weights.adapters.insert(layer.to_owned(), expected);
+        }
+        assert_eq!(
+            got_a,
+            weights.linear(&x, "a").unwrap().buffer.to_bytes().unwrap()
+        );
+        assert_eq!(
+            got_b,
+            weights.linear(&x, "b").unwrap().buffer.to_bytes().unwrap()
+        );
+
+        // Also verify unlinked-file fallback succeeds identically.
+        std::fs::remove_file(&path).unwrap();
+        weights.adapters.clear();
+        assert_eq!(weights.add_lora(&file, 1.0).unwrap(), 2);
+        assert_eq!(
+            got_a,
+            weights.linear(&x, "a").unwrap().buffer.to_bytes().unwrap()
+        );
+        assert_eq!(
+            got_b,
+            weights.linear(&x, "b").unwrap().buffer.to_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn staged_f16_adapter_with_unit_scale_releases_staging_region() {
+        let device = Device::new().unwrap();
+        if !device.supports_tensor_ops() {
+            return;
+        }
+        let rank = 64;
+        let inputs = 256;
+        let outputs = 32;
+        let down: Vec<u8> = (0..rank * inputs)
+            .flat_map(|i| f32_to_f16(((i * 19 % 89) as f32 - 44.0) / 37.0).to_le_bytes())
+            .collect();
+        let up: Vec<u8> = (0..outputs * rank)
+            .flat_map(|i| f32_to_f16(((i * 23 % 83) as f32 - 41.0) / 41.0).to_le_bytes())
+            .collect();
+        let header = format!(
+            "{{\"down\":{{\"dtype\":\"F16\",\"shape\":[{rank},{inputs}],\"data_offsets\":[0,{d}]}},\
+              \"up\":{{\"dtype\":\"F16\",\"shape\":[{outputs},{rank}],\"data_offsets\":[{d},{end}]}}}}",
+            d = down.len(),
+            end = down.len() + up.len()
+        );
+        let path = std::env::temp_dir().join(format!("mmh3-lora-f16-{}", std::process::id()));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&down);
+        bytes.extend_from_slice(&up);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let file = SafeTensors::open(&path).unwrap();
+        let down_info = file.get("down").unwrap();
+        let up_info = file.get("up").unwrap();
+        let mut region = None;
+        let staged = crate::streaming::read_chunks(
+            &device,
+            &file,
+            &[()],
+            |_| vec![down_info, up_info],
+            |_| Adapter::output_bytes(down_info, up_info, true),
+            |_| Adapter::rotation_scratch_bytes(down_info, true),
+            |_, batch| {
+                let batch = batch.expect("small F16 LoRA should stage");
+                region = Some(batch.region());
+                Adapter::load_staged(&device, &file, down_info, up_info, 1.0, true, Some(batch))
+            },
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        device.synchronize().unwrap();
+        assert!(
+            crate::streaming::wait_region_unused(region.as_ref().unwrap()),
+            "F16 scale=1.0 adapter must not pin the shared staging region"
+        );
+
+        let expected = Adapter::load(&device, &file, down_info, up_info, 1.0, true).unwrap();
+        match (&staged, &expected) {
+            (
+                Adapter::Fp16 {
+                    down: gd, up: gu, ..
+                },
+                Adapter::Fp16 {
+                    down: ed, up: eu, ..
+                },
+            ) => {
+                assert_eq!(gd.to_bytes().unwrap(), ed.to_bytes().unwrap());
+                assert_eq!(gu.to_bytes().unwrap(), eu.to_bytes().unwrap());
+            }
+            _ => panic!("expected FP16 adapters on tensor-ops device"),
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }
