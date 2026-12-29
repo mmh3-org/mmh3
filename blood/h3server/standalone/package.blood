@@ -1,0 +1,5 @@
+Package {
+    name: "h3server.standalone"
+    entry: "h3server.standalone.main"
+    deps: [Dep { name: "h3server" }]
+}

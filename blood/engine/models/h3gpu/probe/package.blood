@@ -1,0 +1,5 @@
+Package {
+    name: "h3gpu.probe"
+    entry: "h3gpu.probe.main"
+    deps: [Dep { name: "h3gpu", allow_ffi: true }, Dep { name: "h3graph" }]
+}
