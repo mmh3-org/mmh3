@@ -1,5 +1,19 @@
 namespace h3lead
 
+fn phase_method(o: h3cli.Options, gated: bool, draft: bool, tokens: u64) -> (str,u32) {
+    let method = h3cli.attention_method(o,gated)
+    if method != "sol" { return (method,0) }
+    let limit = o.sparse_min_tokens ?? if draft { 0 } else { h3layout.SparseAttention.default().min_tokens.to_u32() }
+    if tokens < limit.to_u64() { ("dense",0) } else { (method,limit) }
+}
+
+fn session_settings(o: h3cli.Options, gated: bool, draft: bool, tokens: u64) -> h3wire.SparseSettings {
+    let (method,limit) = phase_method(o,gated,draft,tokens)
+    let mode = if method == "sol" { h3wire.SOL } else if method == "vsa" { h3wire.VSA } else { h3wire.DENSE }
+    h3wire.SparseSettings { method: mode, tau: o.sparse_tau, vsa_sparsity: o.vsa_sparsity,
+        start_fraction: o.sparse_start, min_tokens: limit }
+}
+
 pub fn session_attention(s: h3wire.SparseSettings, i: u32, steps: u32, tokens: u64)
     -> Option<h3layout.SparseMethod> fails { h3net.Remote } {
     if !s.start_fraction.is_finite() || s.start_fraction < 0.0 || s.start_fraction > 1.0 ||

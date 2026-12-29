@@ -42,6 +42,7 @@ pub struct Options {
     pub linear_precision: str = "",
     pub sparse_tau: f32 = 1.3,
     pub sparse_start: f32 = 0.0,
+    pub sparse_min_tokens: Option<u32> = .None,
     pub vsa_sparsity: f64 = 0.9,
     pub veda_sparsity: f64 = 0.9,
     pub veda_reference_sparsity: f64 = 0.9,
@@ -77,7 +78,7 @@ priv fn allowed(name: str, image: bool) -> bool {
         "prompt" | "prompt-file" | "context" | "reference" | "out" | "models" |
         "width" | "height" | "steps" | "seed" | "seeds" | "batch-size" | "dit" |
         "text-encoder" | "attention-precision" | "linear-precision" | "vram-budget" | "devices" |
-        "attention" | "sparse-tau" | "sparse-start" | "draft-steps" | "latent-upscaler" |
+        "attention" | "sparse-tau" | "sparse-start" | "sparse-min-tokens" | "draft-steps" | "latent-upscaler" |
         "patch" | "lora" | "lora-strength" | "lora-mode" | "consistent" => true,
         "min-generation-area" | "vae" | "save-latent" | "save-context" |
         "renoise-sigma" | "shift" => image,

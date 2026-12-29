@@ -1,5 +1,31 @@
 namespace h3lead
 
+test "local steps and worker sessions agree on Sol thresholds in both phases" {
+    let o = h3cli.Options { command: "generate", out: "out.mp4", attention: "sol", draft_steps: 1 }
+    let grid = h3sampler.Schedule.uniform(2,1.0,1.0)
+    for (i,tokens,expected) in [(0u64,19u64,true),(1,12287,false),(1,12288,true)] {
+        let s = session_settings(o,false,i == 0,tokens)
+        assert setting(o,grid,i,tokens,false)?.sparse.is_some() == expected
+        assert session_attention(s,i.to_u32(),2,tokens)?.is_some() == expected
+    }
+    o.sparse_min_tokens = .Some(5544)
+    for i in 0u64..2 {
+        for tokens in [5543u64,5544] {
+            let s = session_settings(o,false,i == 0,tokens)
+            assert setting(o,grid,i,tokens,false)?.sparse.is_some() == (tokens == 5544)
+            assert session_attention(s,i.to_u32(),2,tokens)?.is_some() == (tokens == 5544)
+            if tokens == 5544 { assert s.min_tokens == 5544 && s.method == h3wire.SOL }
+        }
+    }
+    o.sparse_min_tokens = .Some(0)
+    o.sparse_start = 0.5
+    for i in 0u64..2 {
+        let s = session_settings(o,false,i == 0,1)
+        assert setting(o,grid,i,1,false)?.sparse.is_some() == (i == 1)
+        assert session_attention(s,i.to_u32(),2,1)?.is_some() == (i == 1)
+    }
+}
+
 priv fn test_dit(path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let tensors = Vec.new<h3file.F32Tensor>()
     for (name,rows,cols) in [

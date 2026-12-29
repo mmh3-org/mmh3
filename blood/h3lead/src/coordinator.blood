@@ -71,11 +71,7 @@ fn plan_session(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32]
     -> (h3wire.OpenSession,Vec<u8>) fails { std.Malformed, h3graph.Problem } {
     let precision = session_precision(o,peers)?
     let (named,payload) = encode_session_inputs(shape,prompt,conditions)?
-    let method = h3cli.attention_method(o,plan.gated)
-    let mode = if method == "sol" { h3wire.SOL } else if method == "vsa" { h3wire.VSA } else { h3wire.DENSE }
-    if mode == h3wire.SOL && !draft && layout.len() < 12288 { mode = h3wire.DENSE }
-    let sparse = h3wire.SparseSettings { method: mode, tau: o.sparse_tau, vsa_sparsity: o.vsa_sparsity,
-        start_fraction: o.sparse_start, min_tokens: if mode == h3wire.SOL && !draft { 12288 } else { 0 } }
+    let sparse = session_settings(o,plan.gated,draft,layout.len())
     let processes = Vec.new<u64>()
     for p in peers { processes.push(p.welcome.process) }
     let ranks = peers.len().to_u32()
