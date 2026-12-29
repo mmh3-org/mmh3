@@ -45,18 +45,40 @@ pub fn render(root: str, move o: h3cli.Options) needs { h3net.Route, h3net.Reque
     let d = device_on(root,index)?
     defer h3gpu.Device.close(move d)
     configure(mut d, o)?
-    let (shape,prompt,conditions) = conditioning(d,mut o,root)?
     let weights = h3gpu.Weights.new(d, h3gpu.Files.new())
     defer h3gpu.Weights.close(move weights)
-    let remote = provide { h3server.Status.Silent } { shared_sample(d,mut weights,o,shape,prompt,conditions)? }
+    let graph = h3graph.Graph.new()
+    let draft: Option<h3lead.SessionPlan> = match o.draft_file {
+        .None => .None
+        _ => .Some(bind_model(mut graph,mut weights.files,o)?)
+    }
+    let resume: Option<h3lead.Trajectory> = .None
+    let (shape,prompt,conditions) = if o.draft_file is .Resume(path) {
+        let full = h3lead.dimensions(o)?
+        let .Some(plan) = draft else { fail std.Malformed { at: 0 } }
+        let (context,tr) = h3lead.read_draft(path,o,full,plan.sources)?
+        resume = .Some(move tr)
+        (full,move context,h3lead.Conditions {})
+    } else if draft.is_some() && !o.context.is_empty() {
+        let .Some(plan) = draft else { fail std.Malformed { at: 0 } }
+        (h3lead.dimensions(o)?,plan.sources.context(o.context)?,h3lead.Conditions {})
+    } else { conditioning(d,mut o,root)? }
+    let output = h3lead.output_shape(o,shape)?
+    let remote = provide { h3server.Status.Silent } { shared_sample(d,mut weights,o,shape,prompt,conditions,mut resume,draft)? }
     if remote is .Some(samples) {
         let path = h3cli.output_path(o,o.seed)
-        write_media(d,o,shape,samples,path)?
+        write_media(d,o,output,samples,path)?
         return
     }
     let seeds = o.seeds.clone()
     if seeds.is_empty() { seeds.push(o.seed) }
-    let dit = prepare_model(d, mut weights, o, shape, prompt)?
+    let (dit,sources): (Denoiser,Option<h3lead.DraftModel>) = if draft.take() is .Some(plan) {
+        plan.sources.verify()?
+        let h3lead.SessionPlan { model, gated, sources } = move plan
+        (denoiser(move graph,move model,gated),.Some(move sources))
+    } else { (load_denoiser(mut weights,o)?,.None) }
+    dit.plan(o,shape,prompt)?
+    dit.read_prompt(d,mut weights,h3lead.denoiser_precision(o)?,prompt)?
     dit.conditions = move conditions
     let batch = std.num.min(seeds.len(), std.num.max(o.batch_size, 1u64))
     let media = MediaCache.new(d, false)
@@ -64,7 +86,8 @@ pub fn render(root: str, move o: h3cli.Options) needs { h3net.Route, h3net.Reque
     let begin: u64 = 0
     while begin < seeds.len() {
         let count = std.num.min(seeds.len() - begin, batch)
-        let paths = provide { h3server.Status.Silent } { dit.sample(d, mut weights, o, shape, seeds[begin..begin+count])? }
+        let paths = provide { h3server.Status.Silent } { dit.sample(d, mut weights, o, shape, seeds[begin..begin+count],resume.take())? }
+        if sources is .Some(model) { paths[0].save_preview(o,shape,dit.grid,prompt,model)? }
         begin += count
         let (bytes, hits, reads) = weights.stats()
         if bytes > 0 { std.sys.Stdio.eprintln("DiT read $reads bytes, retained $bytes bytes, reused $hits weights") }
@@ -73,7 +96,7 @@ pub fn render(root: str, move o: h3cli.Options) needs { h3net.Route, h3net.Reque
         media.keep = o.vram_budget == 0.0 && paths.len() > 1 && weights.stats().0 == 0
         for tr in paths {
             let out = h3cli.output_path(o, tr.seed)
-            write_media_using(d, mut media, o, shape, tr.samples, out)?
+            write_media_using(d, mut media, o, output, tr.samples, out)?
             let stats = d.stats()
             std.sys.Stdio.eprintln("wrote $out in ${(std.perf.now_ns()-start)/1000000} ms, peak device bytes ${stats[3]}")
         }
@@ -84,7 +107,7 @@ pub fn render(root: str, move o: h3cli.Options) needs { h3net.Route, h3net.Reque
 pub fn dispatch(args: [str]) needs { h3rdma.Native, h3codec.Media, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, h3net.Requests, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, h3gpu.Reader, std.tasks.Tasks, std.os.Libc, h3net.Route, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
     fails { h3cli.Error, h3media.Error, h3server.Error, h3net.Remote, std.sys.IoError, std.Malformed, h3graph.Problem } {
     if args.is_empty() || args[0] == "--help" {
-        std.sys.Stdio.eprintln("Usage: mmh3-blood image|generate (--prompt TEXT | --context FILE) --out PATH --models DIR [--devices CARD] [options]\n       mmh3-blood server [--devices CARD] [options]\n       mmh3-blood worker [--listen ADDRESS] --models DIR [--token FILE] [--devices CARD,CARD...] | --probe ADDRESS\n       mmh3-blood encode plan|run REPO MODEL PROMPT OUT")
+        std.sys.Stdio.eprintln("Usage: mmh3-blood image (--prompt TEXT | --context FILE) --out PATH --models DIR [--devices CARD] [options]\n       mmh3-blood generate (--prompt TEXT | --context FILE | --resume-draft FILE) --out PATH --models DIR [--devices CARD] [options]\n       mmh3-blood server [--devices CARD] [options]\n       mmh3-blood worker [--listen ADDRESS] --models DIR [--token FILE] [--devices CARD,CARD...] | --probe ADDRESS\n       mmh3-blood encode plan|run REPO MODEL PROMPT OUT")
         return
     }
     if args[0] == "encode" { encode_cli(args[1..])?; return }

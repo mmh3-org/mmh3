@@ -17,10 +17,18 @@ pub fn resize_draft(shape: h3layout.GenerationShape, move latent: Vec<f32>) -> V
 pub fn saved_prompt(path: str, dit: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     let fd = std.sys.Fs.open(dit,.Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    let header = h3file.read_header(fd)?
+    load_context(path,context_width(h3file.read_header(fd)?)?)?
+}
+
+pub fn DraftModel.context(model: DraftModel, path: str) -> Vec<f32> needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    load_context(path,model.width)?
+}
+
+fn context_width(header: h3file.Index) -> u64 fails { h3graph.Problem } {
     let .Some(projection) = header.lookup("condition_proj.weight") else { fail h3graph.Problem { message: "missing condition projection" } }
     if projection.shape.len() != 2 || projection.shape[1] == 0 { fail h3graph.Problem { message: "invalid condition projection" } }
-    load_context(path,projection.shape[1])?
+    projection.shape[1]
 }
 
 fn load_context(path: str, width: u64) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {

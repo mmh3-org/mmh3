@@ -60,3 +60,25 @@ pub fn NormalSampler.samples(mut rng: NormalSampler, count: u64) -> Vec<f32> {
     for _ in 0..count { values.push(rng.sample()) }
     values
 }
+
+pub fn NormalSampler.checkpoint(rng: NormalSampler) -> str {
+    let state = "${rng.a} ${rng.b} ${rng.c} ${rng.d}"
+    if rng.spare is .Some(spare) { return "$state ${std.f64.to_bits(spare)}" }
+    state
+}
+
+pub fn NormalSampler.restore(text: str) -> Option<NormalSampler> {
+    let state = Vec.with_capacity<u64>(5)
+    for word in std.text.split_whitespace(text) {
+        if state.len() >= 5 { return .None }
+        state.push(std.num.parse_u64(word) ?? return .None)
+    }
+    if state.len() < 4 || (state[0] | state[1] | state[2] | state[3]) == 0 { return .None }
+    let rng = NormalSampler { a: state[0], b: state[1], c: state[2], d: state[3], spare: .None }
+    if state.len() == 5 {
+        let x = std.f64.from_bits(state[4])
+        if !x.to_f32().is_finite() { return .None }
+        rng.spare = .Some(x)
+    }
+    .Some(rng)
+}

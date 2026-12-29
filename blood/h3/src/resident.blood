@@ -166,11 +166,26 @@ fn release_resident(move state: std.sync.Shared<std.sync.Mutex<Resident>>) needs
     })
 }
 
+fn ModelIdentity.verify_loaded(identity: ModelIdentity, sources: h3lead.DraftModel) fails { h3graph.Problem } {
+    if identity.files.len() != sources.versions.len() { fail h3graph.Problem { message: "unexpected model files" } }
+    for i in 0..identity.files.len() {
+        let expected = identity.files[i]
+        let (path,version) = sources.versions[i]
+        if path != expected.path || !h3lead.same_version(version,expected.version) {
+            fail h3graph.Problem { message: "a different model file was opened" }
+        }
+    }
+}
+
 fn load_model(mut weights: h3gpu.Weights, o: h3cli.Options, move identity: ModelIdentity) -> ResidentModel
     needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let first = weights.files.position()
     errdefer { let end = weights.files.position(); weights.forget(first,end) }
-    let dit = load_denoiser(mut weights,o)?
+    let graph = h3graph.Graph.new()
+    let plan = bind_model(mut graph,mut weights.files,o)?
+    identity.verify_loaded(plan.sources)?
+    let h3lead.SessionPlan { model, gated, .. } = move plan
+    let dit = denoiser(move graph,move model,gated)
     dit.keep = true
     require_unchanged(identity.files)?
     ResidentModel { identity: move identity, first, end: weights.files.position(), dit: move dit }
@@ -185,7 +200,7 @@ fn ResidentModel.sample(mut m: ResidentModel, mut weights: h3gpu.Weights, card: 
         m.dit.read_prompt(card,mut weights,h3lead.denoiser_precision(o)?,prompt.context)?
         m.refined = prompt.identity.clone()
     }
-    let paths = m.dit.sample(card,mut weights,o,shape,seeds)?
+    let paths = m.dit.sample(card,mut weights,o,shape,seeds,.None)?
     if file_change(m.identity.files) == .Rewritten { fail h3graph.Problem { message: "a model file was overwritten during sampling" } }
     paths
 }
@@ -299,7 +314,8 @@ fn ResidentDevice.generate(mut r: ResidentDevice, root: str, mut o: h3cli.Option
     let conditions = r.inputs(o,root,media,mut kept)?
     report_memory(r.card)
     let prompt = kept.entries[0]
-    if shared_sample(r.card,mut r.media.weights,o,shape,prompt.context,conditions)? is .Some(samples) {
+    let resume: Option<h3lead.Trajectory> = .None
+    if shared_sample(r.card,mut r.media.weights,o,shape,prompt.context,conditions,mut resume,.None)? is .Some(samples) {
         r.write(o,shape,samples,h3cli.output_path(o,o.seed))?
         return
     }

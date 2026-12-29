@@ -1,9 +1,9 @@
 namespace h3
 
-fn shared_sample(d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32], conditions: h3lead.Conditions)
+fn shared_sample(d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32], conditions: h3lead.Conditions, mut resume: Option<h3lead.Trajectory>, draft: Option<h3lead.SessionPlan>)
     -> Option<h3lead.Samples> needs { h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Reader, h3gpu.Disk }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
-    h3lead.shared_sample(o,shape,prompt,conditions,{ current,move latent =>
+    h3lead.shared_sample(o,shape,prompt,conditions,mut resume,draft,{ current,move latent =>
         try enlarge(d,mut weights,o,current,move latent)
     })?
 }

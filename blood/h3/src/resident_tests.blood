@@ -146,3 +146,28 @@ test "the resident encoder and the cache see the same prompt file contents" {
         assert h3cli.read_prompt(raw)? == "after"
     }
 }
+
+test "a restored symlink cannot cache the wrong worker model under the requested identity" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let link = "$dir/link"
+        put("$dir/a","a")?
+        put("$dir/b","b")?
+        std.sys.Fs.symlink("a",link)?
+        let o = h3cli.Options { command: "generate", out: "", dit: link.clone() }
+        let wanted = model_identity(o)?
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink("b",link)?
+        let fd = std.sys.Fs.open(link,.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink("a",link)?
+        require_unchanged(wanted.files)?
+        let sources = h3lead.DraftModel { width: 5120, digest: 1, adapters: [], versions: [(link.clone(),std.sys.Fs.stat_fd(fd)?)] }
+        assert (try wanted.verify_loaded(sources)).is_err()
+        sources.versions[0] = (link.clone(),wanted.files[0].version)
+        wanted.verify_loaded(sources)?
+    }
+}

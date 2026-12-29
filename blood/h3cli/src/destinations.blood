@@ -36,7 +36,23 @@ priv fn destination(path: str) -> Destination needs { std.sys.Fs } fails { Error
     identity(meta, name, path)?
 }
 
+pub fn check_draft_output(path: str, out: str) needs { std.sys.Fs } fails { Error } {
+    if destination(path)? == destination(out)? { fail bad("the draft and output share a file") }
+}
+
 pub fn check_destinations(o: Options) needs { std.sys.Fs } fails { Error } {
+    match o.draft_file {
+        .Save(path) => {
+            if std.sys.Fs.exists(path) ?? fail bad("cannot access $path") { fail bad("draft already exists at $path") }
+            check_draft_output(path,o.out)?
+        }
+        .Resume(path) => {
+            let file = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail bad("cannot access $path")
+            if file.kind != .File { fail bad("--resume-draft needs a file") }
+            check_draft_output(path,o.out)?
+        }
+        .None => ()
+    }
     if o.seeds.is_empty() { return }
     let seen = Set.new<Destination>()
     if o.raw.contains("save-context") {

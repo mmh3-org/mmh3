@@ -108,3 +108,32 @@ test "short prefix, oversized header, invalid UTF-8 and mismatched writer shape"
         assert std.sys.Fs.read(path)?.len() == 9
     }
 }
+
+test "new FP32 files are private and never replace an existing entry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("checkpoint")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let path = "$dir/a.safetensors"
+        let tensors: Vec<F32Tensor> = [F32Tensor { name: "x", shape: [1], values: [0.25] }]
+        create_f32(path,tensors,[("format","test")])?
+        assert (std.sys.Fs.stat(path)?.mode & 63u16) == 0
+        assert open(path)?.metadata == [("format","test")]
+        let bytes = std.sys.Fs.read(path)?
+        std.sys.Fs.symlink("a.safetensors","$dir/b")?
+        std.sys.Fs.symlink("absent","$dir/c")?
+        for name in [path.clone(),"$dir/b","$dir/c"] {
+            let exists = try {
+                create_f32(name,[],[])?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind == .Exists
+                _ => ?
+            }
+            assert exists
+            assert std.sys.Fs.read(path)? == bytes
+        }
+        assert !std.sys.Fs.exists("$dir/absent")?
+        assert std.sys.Fs.list(dir)?.len() == 3
+    }
+}

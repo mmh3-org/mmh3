@@ -163,7 +163,18 @@ pub fn parse(command: str, args: [str]) -> Options fails { Error } {
     o.out = m.get("out") ?? fail bad("missing --out")
     let prompt = m.contains("prompt")
     let file = m.contains("prompt-file")
-    if (prompt && file) || ((prompt || file) == m.contains("context")) { fail bad("give exactly one of --prompt, --prompt-file or --context") }
+    if m.lookup("resume-draft") is .Some(path) {
+        if path.is_empty() || prompt || file || m.contains("context") || m.contains("save-draft") {
+            fail bad("--resume-draft needs a path and supplies its own context without saving another draft")
+        }
+        o.draft_file = .Resume(path.clone())
+    } else {
+        if (prompt && file) || ((prompt || file) == m.contains("context")) { fail bad("give exactly one of --prompt, --prompt-file or --context") }
+        if m.lookup("save-draft") is .Some(path) {
+            if path.is_empty() { fail bad("--save-draft needs a path") }
+            o.draft_file = .Save(path.clone())
+        }
+    }
     o.prompt = m.get("prompt") ?? ""
     o.prompt_file = m.get("prompt-file") ?? ""
     o.context = m.get("context") ?? ""
@@ -185,6 +196,9 @@ pub fn parse(command: str, args: [str]) -> Options fails { Error } {
     o.veda_predictor = m.get("veda-predictor") ?? ""
     o.consistent = m.contains("consistent")
     o.draft_steps = number(m, "draft-steps", 0)?
+    if !(o.draft_file is .None) && (o.draft_steps == 0 || m.contains("seeds")) {
+        fail bad("draft files need --draft-steps and a single seed")
+    }
     o.seed = number(m, "seed", 0)?
     let refs = !o.references.is_empty() || !o.reference_audio.is_empty() || !o.reference_video.is_empty()
     let keyframe = m.contains("first-frame") || m.contains("last-frame")
