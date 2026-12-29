@@ -28,7 +28,7 @@ private final class Context {
     let tensorSource: String
     var tensorLibrary: MTLLibrary?
     lazy var fragmentLayout = probeFragments()
-    var pipelines: [String: (state: MTLComputePipelineState, split: Bool)] = [:]
+    var pipelines: [String: (state: MTLComputePipelineState, parts: Int)] = [:]
     var pending: MTLCommandBuffer?
     var activeEncoder: MTLComputeCommandEncoder?
     var activePipeline: MTLComputePipelineState?
@@ -750,9 +750,9 @@ func metalDispatch(
             do {
                 let key = String(cString: name)
                 let pipeline: MTLComputePipelineState
-                let split: Bool
+                let parts: Int
                 if let cached = ctx.pipelines[key] {
-                    (pipeline, split) = cached
+                    (pipeline, parts) = cached
                 } else {
                     var library = ctx.library
                     if key.hasPrefix("mpp_") {
@@ -781,17 +781,22 @@ func metalDispatch(
                         library = ctx.tensorLibrary!
                     }
 
-                    // Both hosts submit 64 queries per group. Only libraries with consecutive
-                    // fragments offer the entry point that processes half of that block.
-                    let canSplit = key == "mpp_attention_unmasked_128" && ctx.fragmentLayout == .consecutive
-                    let halfBlock = canSplit ? library.makeFunction(name: key + "_split") : nil
-                    guard let function = halfBlock ?? library.makeFunction(name: key) else {
+                    // Rust and Blood both count whole tiles. Newer libraries can divide
+                    // one tile between threadgroups of two SIMD groups each.
+                    let factor = switch key {
+                    case "mpp_attention_unmasked_128": 2
+                    case "mpp_int8_inside", "mpp_int8_halves_inside": 4
+                    default: 1
+                    }
+                    let canSplit = factor > 1 && ctx.fragmentLayout == .consecutive
+                    let partial = canSplit ? library.makeFunction(name: key + "_split") : nil
+                    guard let function = partial ?? library.makeFunction(name: key) else {
                         throw BridgeError.message("Missing Metal kernel: \(key)")
                     }
 
                     pipeline = try ctx.device.makeComputePipelineState(function: function)
-                    split = halfBlock != nil
-                    ctx.pipelines[key] = (pipeline, split)
+                    parts = partial != nil ? factor : 1
+                    ctx.pipelines[key] = (pipeline, parts)
                 }
 
                 guard
@@ -801,10 +806,10 @@ func metalDispatch(
                     throw BridgeError.message("Tiled attention requires 32-thread SIMD groups")
                 }
 
-                if split, !groups || groupSize != 128 || threads < 0 || threads > Int(UInt32.max) / 2 {
-                    throw BridgeError.message("Invalid split attention grid")
+                if parts > 1, !groups || groupSize != 64 * parts || threads < 0 || threads > Int(UInt32.max) / parts {
+                    throw BridgeError.message("Invalid split Metal grid")
                 }
-                let width = split ? groupSize / 2 : groupSize
+                let width = groupSize / parts
                 guard width <= pipeline.maxTotalThreadsPerThreadgroup else {
                     throw BridgeError.message("Could not create Metal compute command")
                 }
@@ -819,7 +824,7 @@ func metalDispatch(
                 }
 
                 encoder.setBytes(parameters, length: bytes, index: count)
-                let grid = MTLSize(width: split ? threads * 2 : threads, height: 1, depth: 1)
+                let grid = MTLSize(width: threads * parts, height: 1, depth: 1)
                 let group = MTLSize(width: width, height: 1, depth: 1)
                 if groups {
                     encoder.dispatchThreadgroups(grid, threadsPerThreadgroup: group)

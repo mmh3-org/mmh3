@@ -2750,9 +2750,12 @@ mod tests {
         if !device.supports_tensor_ops() {
             return;
         }
-        for (rows, outputs, cols, rank) in
-            [(37, 96, 256, 20), (151, 160, 512, 32), (128, 256, 768, 0)]
-        {
+        for (rows, outputs, cols, rank) in [
+            (37, 96, 256, 20),
+            (129, 64, 256, 17),
+            (151, 160, 512, 32),
+            (128, 256, 768, 0),
+        ] {
             let array = |m, n| {
                 let values: Vec<_> = (0..m * n)
                     .map(|i| ((i * 43 + 5) % 97) as f32 / 53.0 - 0.9)
@@ -2775,7 +2778,7 @@ mod tests {
             .unwrap();
             let bias = array(1, outputs);
             let bytes: Vec<_> = (0..outputs * rank)
-                .flat_map(|i| f32_to_f16((i % 17) as f32 * 0.013).to_le_bytes())
+                .flat_map(|i| f32_to_f16((i % 23) as f32 * 0.009).to_le_bytes())
                 .collect();
             let up = (rank != 0).then(|| device.alloc(bytes.len(), Some(&bytes)).unwrap());
             let product = |swiglu| {
@@ -3327,6 +3330,7 @@ mod tests {
             (129, 73, 256),
             (257, 128, 256),
             (65, 129, 256),
+            (129, 193, 256),
             (64, 257, 256),
             (65, 257, 256),
         ] {
@@ -3426,6 +3430,7 @@ mod tests {
             (150, 200, 272, 20),
             (31, 267, 256, 20),
             (64, 259, 256, 16),
+            (129, 193, 256, 17),
             (131, 97, 512, 19),
         ] {
             check_finish(&device, rows, outputs, cols, rank);

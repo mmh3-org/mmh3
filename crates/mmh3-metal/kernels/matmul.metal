@@ -717,10 +717,17 @@ void lora_up(thread fragment_float (&result)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAG
 // eight groups side by side and repeat the last row for lanes that never write.
 // Narrow projections such as LoRA down have few column tiles. Give each SIMD group
 // its own threadgroup so it can run independently and skip empty columns.
-template <bool INSIDE, bool HALVES, bool SHORT, bool NARROW>
+template <bool INSIDE, bool HALVES, bool SHORT, int THREADS>
 void int8_product(device int8_t *a, device int8_t *b, device float *c, device const float *scales,
                   device const float *outputs, device const float *bias, device float *mid,
                   device half *up, constant uint *p, uint g, uint simd, uint lane) {
+    constexpr bool NARROW = THREADS == 32;
+    if constexpr (THREADS == 64) {
+        // Adjacent pairs of SIMD groups share the same rows. Each pair can advance
+        // through the depth without waiting for the other six groups of the tile.
+        simd += (g % 4) * 2;
+        g /= 4;
+    }
     constexpr int TM = NARROW ? PRODUCT_GROUP_ROWS : PRODUCT_TILE;
     constexpr int TN = NARROW ? PRODUCT_GROUP_COLS : PRODUCT_TILE;
     constexpr int GROUP_COLUMNS = TN / PRODUCT_GROUP_COLS;
@@ -738,10 +745,15 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     const int own_col =
         SHORT ? (int(g) * GROUPS + int(simd)) * PRODUCT_GROUP_COLS
               : (in_band / band_rows) * TN + int(simd % GROUP_COLUMNS) * PRODUCT_GROUP_COLS;
+    if constexpr (THREADS == 64) {
+        // Only a whole pair can leave before the first barrier.
+        if (own_row >= M || own_col - int(simd % 2) * PRODUCT_GROUP_COLS >= N)
+            return;
+    }
     const int row = INSIDE ? min(own_row, M - PRODUCT_GROUP_ROWS) : own_row;
     const int col = INSIDE || SHORT ? min(own_col, N - PRODUCT_GROUP_COLS) : own_col;
-    // A group past the last rows or columns still takes every depth, since the eight take it
-    // together; its checked loads read nothing, or with INSIDE it reads the last outputs again.
+    // A spare SIMD group in a live threadgroup still takes every depth. Its checked loads
+    // read nothing, or with INSIDE it reads the last outputs again.
     const int rows = M - row, cols = N - col;
     const short2 at = fragment_coord(lane);
 
@@ -838,8 +850,8 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
         device float *mid [[buffer(6)]], device half *up [[buffer(7)]],                            \
         constant uint *p [[buffer(8)]], uint g [[threadgroup_position_in_grid]],                   \
         uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {   \
-        int8_product<INSIDE, HALVES, SHORT, THREADS == 32>(a, b, c, scales, outputs, bias, mid,    \
-                                                           up, p, g, simd, lane);                  \
+        int8_product<INSIDE, HALVES, SHORT, THREADS>(a, b, c, scales, outputs, bias, mid, up, p,   \
+                                                     g, simd, lane);                               \
     }
 INT8_PRODUCT(mpp_int8, false, false, false, 256)
 INT8_PRODUCT(mpp_int8_inside, true, false, false, 256)
@@ -848,6 +860,10 @@ INT8_PRODUCT(mpp_int8_halves, false, true, false, 256)
 INT8_PRODUCT(mpp_int8_halves_inside, true, true, false, 256)
 INT8_PRODUCT(mpp_int8_short, false, false, true, 256)
 INT8_PRODUCT(mpp_int8_halves_short, false, true, true, 256)
+#if !FRAGMENT_PAIRS
+INT8_PRODUCT(mpp_int8_inside_split, true, false, false, 64)
+INT8_PRODUCT(mpp_int8_halves_inside_split, true, true, false, 64)
+#endif
 #undef INT8_PRODUCT
 
 // DiT stores [3, heads, 128]. DWD stores [heads, 3, 64], so its 128-column
