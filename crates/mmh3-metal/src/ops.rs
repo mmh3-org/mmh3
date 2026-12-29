@@ -1139,6 +1139,7 @@ impl Array {
     }
 
     /// `swiglu` of rows whose values alternate 16 gates and their 16 up values.
+    #[cfg(test)]
     pub(crate) fn swiglu_interleaved(&self) -> Result<Self> {
         if !self.cols.is_multiple_of(32) {
             return Err(Error::new(

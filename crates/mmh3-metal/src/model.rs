@@ -1058,60 +1058,40 @@ impl Weights {
         )
     }
 
-    /// Reorders the rows of SwiGLU layer `name`, its weights, their scales and its bias, to
-    /// alternate 16 gate rows and their 16 up rows, in place. The INT8 product then writes SwiGLU
-    /// of its result itself, and `linear_swiglu` and `linear_swiglu_prepacked` are what apply the
-    /// layer from then on: `linear` would answer with its outputs in that order.
-    pub(crate) fn interleave_swiglu(&mut self, name: &str) -> Result<()> {
-        // An adapter's outputs would stay in the layer's own order.
-        if self.adapters.contains_key(name) {
-            return Err(Error::new(format!(
-                "{name}: an adapter's outputs cannot follow reordered rows"
-            )));
-        }
-        for suffix in ["weight", "weight_scale", "bias"] {
-            let Some(weight) = self.tensors.get(&format!("{name}.{suffix}")) else {
-                if suffix == "bias" {
-                    continue;
-                }
-                return Err(Error::new(format!("missing tensor {name}.{suffix}")));
-            };
-            let (rows, bytes) = (weight.shape[0], weight.buffer.0.bytes);
-            if !rows.is_multiple_of(32) || !bytes.is_multiple_of(rows) {
-                return Err(Error::new(format!(
-                    "{name}.{suffix}: {rows} rows do not split into groups of 32"
-                )));
-            }
-            let reordered = self.device.alloc(bytes, None)?;
-            self.device.run(
-                "interleave_swiglu_rows",
-                &[&weight.buffer, &reordered],
-                &[rows as u32, (bytes / rows) as u32],
-                bytes,
-                false,
-            )?;
-            weight.buffer.copy_range(&reordered, 0, 0, bytes)?;
-        }
-        Ok(())
-    }
-
-    /// SwiGLU of layer `name` applied to `x`, once `interleave_swiglu` has reordered its rows.
+    /// SwiGLU of checkpoint-ordered layer `name` applied to `x`, pairing gate and up halves inside
+    /// the INT8 product when supported rather than reordering the weights on load.
     pub(crate) fn linear_swiglu(&self, x: &Array, name: &str) -> Result<Array> {
-        self.linear(x, name)?.swiglu_interleaved()
+        if self.linear_precision == LinearPrecision::Int8
+            && self.can_stack_rows(name, x.rows)
+            && !self.adapter_reads_rows(name)
+            && x.cols.is_multiple_of(256)
+            && self
+                .describe(&format!("{name}.weight"))
+                .is_some_and(|(_, shape)| {
+                    shape.len() == 2 && shape[1] == x.cols && SwiGlu::fits(shape[0])
+                })
+        {
+            let packed = x.pack(Packing::Rotate, self.linear_precision)?;
+            return self.project_prepacked(&packed, None, name, Some(SwiGlu::Halves));
+        }
+        self.linear(x, name)?.swiglu()
     }
 
-    /// `linear_swiglu` of rows packed for the layer, which the INT8 product finishes itself.
+    /// `linear_swiglu` of rows packed for the layer, pairing gate and up halves inside the INT8
+    /// product when supported.
     pub(crate) fn linear_swiglu_prepacked(
         &self,
         packed: &crate::ops::PackedRows,
         normed: Option<&Array>,
         name: &str,
     ) -> Result<Array> {
-        if self.linear_precision == LinearPrecision::Int8 {
-            self.project_prepacked(packed, normed, name, Some(SwiGlu::Interleaved))
+        if self.linear_precision == LinearPrecision::Int8
+            && !matches!(self.adapters.get(name), Some(Adapter::Fp32 { .. }))
+            && SwiGlu::fits(self.shape(&format!("{name}.weight"))?[0])
+        {
+            self.project_prepacked(packed, normed, name, Some(SwiGlu::Halves))
         } else {
-            self.linear_prepacked(packed, normed, name)?
-                .swiglu_interleaved()
+            self.linear_prepacked(packed, normed, name)?.swiglu()
         }
     }
 

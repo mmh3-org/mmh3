@@ -13,7 +13,10 @@ use crate::direct_file::{DIRECT_ALIGNMENT, DirectFile};
 use crate::safetensors::{DType, SafeTensors, TensorInfo};
 use std::alloc::{Layout, alloc, dealloc};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
 
 /// Tensors of a unit start at multiples of this, which every kernel's vector loads accept.
 pub const UNIT_ALIGNMENT: usize = 256;
@@ -233,13 +236,180 @@ impl Drop for AlignedBuffer {
 // SAFETY: the buffer is plain memory owned by one reader.
 unsafe impl Send for AlignedBuffer {}
 
+struct ReadJob {
+    file: usize,
+    offset: u64,
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: Every ReadJob in a batch points to a disjoint subslice of the caller's `&mut [u8]`,
+// and `ReadPool::run` waits until all queued and active jobs finish before returning (including
+// on unwind via `InFlightGuard`), so no worker ever accesses memory past the borrow's lifetime.
+unsafe impl Send for ReadJob {}
+
+struct PoolState {
+    queue: Vec<ReadJob>,
+    active: usize,
+    error: Option<io::Error>,
+    shutdown: bool,
+}
+
+struct ReadPool {
+    shared: Arc<(Mutex<PoolState>, Condvar, Condvar)>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl ReadPool {
+    fn new(files: Arc<Vec<DirectFile>>, background_threads: usize) -> io::Result<Self> {
+        let shared = Arc::new((
+            Mutex::new(PoolState {
+                queue: Vec::new(),
+                active: 0,
+                error: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+        let mut workers = Vec::with_capacity(background_threads);
+        for _ in 0..background_threads {
+            let worker_shared = Arc::clone(&shared);
+            let worker_files = Arc::clone(&files);
+            let handle = std::thread::Builder::new()
+                .name("unit-reader".to_owned())
+                .spawn(move || Self::worker_loop(worker_shared, worker_files));
+            match handle {
+                Ok(h) => workers.push(h),
+                Err(error) => {
+                    let (lock, work_cv, _) = &*shared;
+                    lock.lock().unwrap_or_else(PoisonError::into_inner).shutdown = true;
+                    work_cv.notify_all();
+                    for w in workers {
+                        let _ = w.join();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(ReadPool { shared, workers })
+    }
+
+    fn execute_job(files: &[DirectFile], job: ReadJob) -> io::Result<()> {
+        // SAFETY: `ReadPool::run` guarantees the slice is disjoint from all other jobs in the
+        // batch and remains uniquely borrowed for the entire duration of active workers.
+        let place = unsafe { std::slice::from_raw_parts_mut(job.ptr, job.len) };
+        if files[job.file].read_at(job.offset, place)? != place.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the checkpoint is shorter than its header says",
+            ));
+        }
+        Ok(())
+    }
+
+    fn worker_loop(shared: Arc<(Mutex<PoolState>, Condvar, Condvar)>, files: Arc<Vec<DirectFile>>) {
+        let (lock, work_cv, done_cv) = &*shared;
+        loop {
+            let job = {
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(job) = state.queue.pop() {
+                        state.active += 1;
+                        break job;
+                    }
+                    if state.shutdown {
+                        return;
+                    }
+                    state = work_cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| Self::execute_job(&files, job)))
+                .unwrap_or_else(|_| Err(io::Error::other("a reader thread panicked")));
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(error) = result {
+                state.queue.clear();
+                if state.error.is_none() {
+                    state.error = Some(error);
+                }
+            }
+            state.active -= 1;
+            if state.active == 0 && state.queue.is_empty() {
+                done_cv.notify_one();
+            }
+        }
+    }
+
+    fn run(&mut self, files: &[DirectFile], jobs: Vec<ReadJob>) -> io::Result<()> {
+        struct InFlightGuard<'a>(&'a (Mutex<PoolState>, Condvar, Condvar));
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                let (lock, _, done_cv) = self.0;
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                state.queue.clear();
+                while state.active > 0 {
+                    state = done_cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+
+        let (lock, work_cv, done_cv) = &*self.shared;
+        {
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            debug_assert!(state.queue.is_empty() && state.active == 0);
+            state.queue = jobs;
+            state.error = None;
+            work_cv.notify_all();
+        }
+        let _guard = InFlightGuard(&self.shared);
+        loop {
+            let job = {
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                state.queue.pop()
+            };
+            let Some(job) = job else {
+                break;
+            };
+            if let Err(error) = Self::execute_job(files, job) {
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                state.queue.clear();
+                if state.error.is_none() {
+                    state.error = Some(error);
+                }
+                break;
+            }
+        }
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.active > 0 {
+            state = done_cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        match state.error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ReadPool {
+    fn drop(&mut self) {
+        let (lock, work_cv, _) = &*self.shared;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).shutdown = true;
+        work_cv.notify_all();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Reads units from their checkpoints with direct reads, so that a unit read at every step leaves
-/// nothing in the page cache. Where the files take reads at any offset, several threads read each
-/// tensor straight into its place. A file that takes only aligned reads goes through a staging
-/// buffer. The in-place reader honours MMH3_READ_WORKERS, including the calling thread.
+/// nothing in the page cache. Where the files take reads at any offset, a persistent pool of
+/// threads reads each tensor straight into its place. A file that takes only aligned reads goes
+/// through a staging buffer. The in-place reader honours MMH3_READ_WORKERS, including the calling
+/// thread.
 pub struct UnitReader {
-    files: Vec<DirectFile>,
+    files: Arc<Vec<DirectFile>>,
     threads: usize,
+    pool: Option<ReadPool>,
     /// Allocated only when some file takes only aligned reads.
     staging: Option<AlignedBuffer>,
 }
@@ -288,9 +458,10 @@ impl UnitReader {
             .any(DirectFile::is_direct)
             .then(|| AlignedBuffer::new(STAGING_BYTES));
         Ok(UnitReader {
-            files,
+            files: Arc::new(files),
             staging,
             threads,
+            pool: None,
         })
     }
 
@@ -316,18 +487,17 @@ impl UnitReader {
         }
         match self.staging.as_mut() {
             Some(staging) => Self::read_staged(&self.files, staging, unit, destination),
-            None => Self::read_in_place(&self.files, unit, destination, READ_BYTES, self.threads),
+            None => self.read_in_place(unit, destination, READ_BYTES),
         }
     }
 
     /// Reads each run of bytes that lies end to end in both a file and the unit straight into
     /// `destination`, with several threads, in reads of at most `read_bytes`.
     fn read_in_place(
-        files: &[DirectFile],
+        &mut self,
         unit: &Unit,
         destination: &mut [u8],
         read_bytes: usize,
-        threads: usize,
     ) -> io::Result<()> {
         // (file, offset in the file, offset in the unit, bytes), joined where they continue.
         let mut runs: Vec<(usize, u64, usize, usize)> = Vec::new();
@@ -374,7 +544,7 @@ impl UnitReader {
         reads.sort_by_key(|read| std::cmp::Reverse((read.0, read.1)));
 
         let read = |(file, offset, place): (usize, u64, &mut [u8])| {
-            if files[file].read_at(offset, place)? != place.len() {
+            if self.files[file].read_at(offset, place)? != place.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "the checkpoint is shorter than its header says",
@@ -382,31 +552,24 @@ impl UnitReader {
             }
             Ok(())
         };
-        let threads = threads.min(reads.len());
+        let threads = self.threads.min(reads.len());
         if threads <= 1 {
             return reads.into_iter().rev().try_for_each(read);
         }
 
-        let reads = std::sync::Mutex::new(reads);
-        let cancel = |_: &io::Error| reads.lock().unwrap().clear();
-        let drain = || -> io::Result<()> {
-            loop {
-                let Some(part) = reads.lock().unwrap().pop() else {
-                    return Ok(());
-                };
-                read(part).inspect_err(cancel)?;
-            }
-        };
-        std::thread::scope(|scope| {
-            let workers = (1..threads)
-                .map(|_| std::thread::Builder::new().spawn_scoped(scope, drain))
-                .collect::<io::Result<Vec<_>>>()
-                .inspect_err(cancel)?;
-            drain()?;
-            workers
-                .into_iter()
-                .try_for_each(|worker| worker.join().expect("a reader thread panicked"))
-        })
+        if self.pool.is_none() {
+            self.pool = Some(ReadPool::new(Arc::clone(&self.files), self.threads - 1)?);
+        }
+        let jobs = reads
+            .into_iter()
+            .map(|(file, offset, place)| ReadJob {
+                file,
+                offset,
+                ptr: place.as_mut_ptr(),
+                len: place.len(),
+            })
+            .collect();
+        self.pool.as_mut().unwrap().run(&self.files, jobs)
     }
 
     /// Reads aligned ranges covering the pieces into `staging` and copies the pieces from there.
@@ -707,11 +870,17 @@ mod tests {
 
         let reader = UnitReader::new(&files).unwrap();
         // Reads in place need a file that takes reads at any offset, which a direct one may not.
-        let buffered = [DirectFile::open_buffered(&path).unwrap()];
         for threads in [1, 2, 8] {
-            for read_bytes in [READ_BYTES, 1000] {
+            let mut buffered = UnitReader {
+                files: Arc::new(vec![DirectFile::open_buffered(&path).unwrap()]),
+                threads,
+                pool: None,
+                staging: None,
+            };
+            for read_bytes in [READ_BYTES, 1000, 1000] {
                 let mut destination = vec![0u8; unit.bytes()];
-                UnitReader::read_in_place(&buffered, &unit, &mut destination, read_bytes, threads)
+                buffered
+                    .read_in_place(&unit, &mut destination, read_bytes)
                     .unwrap();
                 assert!(
                     destination == expected,
@@ -725,16 +894,68 @@ mod tests {
             UnitReader::read_staged(&reader.files, &mut staging, &unit, &mut destination).unwrap();
             assert!(destination == expected, "staged through {staging_bytes}");
         }
-        let truncated = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        truncated.set_len(0).unwrap();
+        let saved = std::fs::read(&path).unwrap();
         for threads in [1, 2, 8] {
+            let mut buffered = UnitReader {
+                files: Arc::new(vec![DirectFile::open_buffered(&path).unwrap()]),
+                threads,
+                pool: None,
+                staging: None,
+            };
+            // Warm the persistent pool, fail on a truncated file, restore, and reuse the pool.
             let mut destination = vec![0u8; unit.bytes()];
-            let error =
-                UnitReader::read_in_place(&buffered, &unit, &mut destination, 1000, threads)
-                    .unwrap_err();
+            buffered
+                .read_in_place(&unit, &mut destination, 1000)
+                .unwrap();
+            assert!(destination == expected);
+
+            let truncated = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            truncated.set_len(0).unwrap();
+            let error = buffered
+                .read_in_place(&unit, &mut destination, 1000)
+                .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+
+            std::fs::write(&path, &saved).unwrap();
+            destination.fill(0);
+            buffered
+                .read_in_place(&unit, &mut destination, 1000)
+                .unwrap();
+            assert!(destination == expected, "{threads} readers after error");
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn worker_panic_surfaces_as_io_error_without_hanging() {
+        let files = Arc::new(Vec::<DirectFile>::new());
+        let mut pool = ReadPool::new(Arc::clone(&files), 1).unwrap();
+        let mut buf = [0u8; 4];
+        // Push one out-of-range file job directly onto the pool queue and park the caller until
+        // the background worker runs it and unwinds, proving worker_loop recovers cleanly.
+        let (lock, work_cv, done_cv) = &*pool.shared;
+        {
+            let mut state = lock.lock().unwrap();
+            state.queue.push(ReadJob {
+                file: 99,
+                offset: 0,
+                ptr: buf.as_mut_ptr(),
+                len: buf.len(),
+            });
+            work_cv.notify_all();
+        }
+        let mut state = lock.lock().unwrap();
+        while !state.queue.is_empty() || state.active > 0 {
+            state = done_cv.wait(state).unwrap();
+        }
+        let err = state
+            .error
+            .take()
+            .expect("worker panic must record an error");
+        assert!(err.to_string().contains("panicked"));
+        drop(state);
+        // The pool remains usable for an empty follow-up batch and shuts down cleanly on drop.
+        pool.run(&files, Vec::new()).unwrap();
     }
 
     #[test]
