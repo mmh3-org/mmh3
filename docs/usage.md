@@ -74,9 +74,16 @@ through ffmpeg on a GPU or in a container without NVENC.
   official pipeline's Euler step. `renoise` takes the clean latent the step predicts and noises it
   again to the next sigma with fresh noise from the seed, the rule DMD-style students such as
   [DMAD](dmad.md) are trained with.
-- `--draft-steps N` (default 0): Runs the first N steps on a canvas of half the width and height,
-  and the rest at full size. With a 4-step model, about 2 is the limit. See
-  [Draft steps](draft-steps.md).
+- `--draft-steps N` runs the first N steps on a smaller video grid and the rest at full size.
+  Zero disables [draft steps](draft-steps.md) by default.
+- `--draft-mode spatial|temporal|both` chooses which axes shrink. The default, `spatial`,
+  halves the width and height. Experimental `temporal` keeps every other video latent and
+  the last one, and `both` also halves the width and height. Temporal drafts need local DiT
+  steps. A server uses a worker even on one GPU unless the request uses `dwd`, so temporal
+  drafts on the server require `dwd`. The audio always runs at full length.
+- `--save-draft FILE` stops after the draft, saves a new checkpoint and writes a preview video
+  to `--out`. `--resume-draft FILE` uses that checkpoint in place of a prompt. These are local
+  command-line paths, unavailable as server fields. See [Preview and resume](draft-steps.md#preview-and-resume).
 - `--latent-upscaler FILE` (default none): The latent upscaler that enlarges the draft of
   `--draft-steps`, a path or a file name in `latent_upscale_models` of the models directory, such as
   `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`. Without it, the draft is enlarged
@@ -90,6 +97,11 @@ through ffmpeg on a GPU or in a container without NVENC.
 - `--attention-precision bf16|int8-fp8` (default `bf16`): INT8 QK / FP8 PV in the DiT, with FP32
   softmax and accumulation. Changes generated details.
 - `--sparse-tau X` (default 1.3): Sol-Attn's routing threshold. Higher is sparser.
+- `--sparse-min-tokens N` sets the minimum sequence length for `--attention sol`. The count
+  includes text, audio, video and conditions. The default is 12,288 at full size and zero for
+  draft steps. An explicit value applies to both. Use zero with `--sparse-start 0` to try
+  Sol-Attn on every step, even on a short clip. Routing can cost more than it saves and
+  changes the sample.
 - `--sparse-start X` (default 0.2 for Sol-Attn, 0 for VSA): Fraction of the steps that stay dense
   before the sparse attention starts.
 - `--vsa-sparsity X` (default 0.9): Fraction of the video tiles VSA leaves out for each query tile.
@@ -108,6 +120,12 @@ through ffmpeg on a GPU or in a container without NVENC.
   its down projection on the layer's INT8 input. `merge` adds it into the INT8 weights at load time,
   like ComfyUI, so the steps run as fast as without a LoRA, but updates smaller than the INT8 step
   are lost: most of the TaoMate LoRA, with visibly worse detail.
+- `--dit-weights int8|int4` selects how `mmh3 generate` stores the DiT on one local Metal device.
+  The default keeps the original weights and can stream blocks from disk. Experimental `int4`
+  keeps the main blocks resident and uses 18 bytes per 32 ConvRot weights, including their minimum
+  and maximum. It unpacks one matrix at a time for the usual products, with the original scales
+  and adapters. Allow room for those products and the activations. Loading fails if the compressed
+  DiT cannot fit. This is lossy and can slow down a run whose original weights already fit.
 - `--linear-precision int8|nvfp4` (default `int8`): `nvfp4` runs the video rows of the DiT blocks'
   linear layers in NVFP4, which takes about a quarter off each step and loses some detail.
   Experimental, see [NVFP4 linear layers](nvfp4.md).

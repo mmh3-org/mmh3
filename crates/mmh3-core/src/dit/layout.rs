@@ -16,6 +16,10 @@ const FRAME_RESCALE: f64 = 5.0 / 3.0;
 /// Spatial coordinates span this many units across a frame of equal height and width.
 const SPATIAL_EXTENT: f64 = 32.0;
 
+pub(super) fn frame_duration(frame: usize) -> f64 {
+    FRAME_RESCALE * FRAME_PER_TOKEN[frame % FRAME_PER_TOKEN.len()]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentKind {
     Text,
@@ -136,9 +140,7 @@ fn patch_axis(dimension: usize, square_root_area: f64) -> Vec<f64> {
 
 /// Units of the time axis `frames` latent frames of video take.
 fn video_span(frames: usize) -> f64 {
-    (0..frames)
-        .map(|frame| FRAME_RESCALE * FRAME_PER_TOKEN[frame % FRAME_PER_TOKEN.len()])
-        .sum()
+    (0..frames).map(frame_duration).sum()
 }
 
 /// The coordinates of the 2 × 2 patches along the height and width of a latent grid.
@@ -169,7 +171,7 @@ fn video_positions(
                 positions.push([frame_time, height, width]);
             }
         }
-        frame_time += FRAME_RESCALE * FRAME_PER_TOKEN[frame % FRAME_PER_TOKEN.len()];
+        frame_time += frame_duration(frame);
     }
 }
 

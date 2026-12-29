@@ -227,6 +227,14 @@ one with Sol-Attn, whose routing follows a threshold. With VSA it moves as far a
 when its attention changes to INT8/FP8: VSA keeps a tenth of the video tiles by their pooled scores,
 so a small difference in the scores keeps a different tenth.
 
+The default 672×384, 73-frame clip has 5,544 video tokens. With a short prompt and no
+references it falls below Sol-Attn's 12,288-token threshold, even with `--sparse-start 0`.
+Compare `make generate LORA=pih3-dwd` with the same command and
+`OUTPUT_OPTIONS="--sparse-min-tokens 0"`. A step that ran Sol-Attn reports its routed fraction.
+For a model-free comparison of dense and sparse attention alone, run
+`cargo test -p mmh3-metal --release --lib profile_sol_threshold -- --ignored --nocapture`.
+The synthetic inputs have eight heads and their routing can differ from a real generation.
+
 ## Approximate speed
 
 These times for a 672×384, 73-frame clip include loading, generation and MP4 output. The FastH3,

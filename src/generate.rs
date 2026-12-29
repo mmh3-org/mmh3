@@ -15,8 +15,38 @@ use mmh3_core::safetensors::SafeTensors;
 #[cfg(any(feature = "cuda", not(feature = "metal")))]
 use mmh3_core::worker::CAPABILITY_DECODE_AUDIO;
 use mmh3_core::worker::CAPABILITY_DECODE_VIDEO;
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
+
+fn command_options<'a>(
+    arguments: &'a [String],
+    usage: &str,
+) -> Result<HashMap<&'a str, &'a str>, Box<dyn Error>> {
+    parse_options(
+        arguments,
+        &[
+            OPTIONS,
+            &["out", "audio-vae", "save-draft", "resume-draft"],
+            #[cfg(feature = "metal")]
+            &["dit-weights", "seeds", "batch-size"],
+        ]
+        .concat(),
+        FLAGS,
+        usage,
+    )
+}
+
+fn output_shape(
+    options: &HashMap<&str, &str>,
+    settings: &Settings,
+) -> Result<mmh3_core::generation::GenerationShape, Box<dyn Error>> {
+    if options.contains_key("save-draft") {
+        settings.preview_shape(options)
+    } else {
+        Ok(settings.shape)
+    }
+}
 
 /// Generates video and audio, then passes the decoded media to the selected output backend.
 /// `usage` is what an argument this does not understand is answered with.
@@ -36,18 +66,7 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
     use std::time::Instant;
 
     let (arguments, ffmpeg_arguments) = split_ffmpeg_arguments(arguments);
-    let mut options = parse_options(
-        arguments,
-        &[
-            OPTIONS,
-            &["out", "audio-vae"],
-            #[cfg(feature = "metal")]
-            &["seeds", "batch-size"],
-        ]
-        .concat(),
-        FLAGS,
-        usage,
-    )?;
+    let mut options = command_options(arguments, usage)?;
     #[cfg(feature = "cuda")]
     {
         mmh3_cuda::check_device()?;
@@ -89,10 +108,17 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
     // Where the video goes is checked before this machine's cards are lent, so that a run that
     // could not write it starts no worker.
     let prepare = |settings: &Settings, seed| {
+        if options.contains_key("save-draft") {
+            let path = video_vae_path(&options)?;
+            if !Path::new(&path).is_file() {
+                return Err(format!("a draft preview needs a video VAE at {path}").into());
+            }
+        }
+        let shape = output_shape(&options, settings)?;
         let spec = MediaSpec {
-            width: settings.shape.width,
-            height: settings.shape.height,
-            frames: settings.shape.frames,
+            width: shape.width,
+            height: shape.height,
+            frames: shape.frames,
             fps: FPS,
             sample_rate: SAMPLE_RATE,
             channels: 2,
@@ -366,21 +392,17 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
     use std::time::Instant;
 
     let (arguments, ffmpeg_arguments) = split_ffmpeg_arguments(arguments);
-    let options = parse_options(
-        arguments,
-        &[OPTIONS, &["out", "audio-vae"]].concat(),
-        FLAGS,
-        usage,
-    )?;
+    let options = command_options(arguments, usage)?;
     let video_path = Path::new(options.get("out").ok_or(usage)?).to_path_buf();
     let settings = Settings::parse(&options, arguments)?;
     if settings.workers.is_empty() {
         return Err("this build runs nothing of its own: name a worker with --worker".into());
     }
+    let shape = output_shape(&options, &settings)?;
     let spec = MediaSpec {
-        width: settings.shape.width,
-        height: settings.shape.height,
-        frames: settings.shape.frames,
+        width: shape.width,
+        height: shape.height,
+        frames: shape.frames,
         fps: FPS,
         sample_rate: SAMPLE_RATE,
         channels: 2,
@@ -427,4 +449,38 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cli_preview_sets_the_output_size_on_any_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.safetensors");
+        let mut args = [
+            "--save-draft",
+            path.to_str().unwrap(),
+            "--draft-steps",
+            "1",
+            "--width",
+            "640",
+            "--height",
+            "384",
+            "--frames",
+            "73",
+        ]
+        .map(str::to_owned);
+        let dimensions = |args: &[String]| {
+            let options = command_options(args, "usage").unwrap();
+            let settings = Settings::parse(&options, args).unwrap();
+            let shape = output_shape(&options, &settings).unwrap();
+            (shape.width, shape.height, shape.frames)
+        };
+        assert_eq!(dimensions(&args), (320, 192, 73));
+        std::fs::write(path, b"draft").unwrap();
+        args[0] = "--resume-draft".into();
+        assert_eq!(dimensions(&args), (640, 384, 73));
+    }
 }

@@ -1,6 +1,6 @@
 //! Checkpoint paths and DiT settings shared by generation and golden-data checks.
 
-use crate::cli::option_float;
+use crate::cli::{option_float, option_number};
 #[cfg(feature = "metal")]
 pub use crate::metal::load_dit;
 #[cfg(feature = "cuda")]
@@ -235,8 +235,8 @@ pub fn save_algorithm_cache() {
 }
 
 /// Block-sparse attention settings from `--attention sol|vsa|veda`, `--sparse-tau`,
-/// `--sparse-start`, `--vsa-sparsity`, `--veda-sparsity` and `--veda-reference-sparsity`, or None
-/// for dense attention. Without `--attention`, DiTs with VSA gates
+/// `--sparse-min-tokens`, `--sparse-start`, `--vsa-sparsity`, `--veda-sparsity` and
+/// `--veda-reference-sparsity`, or None for dense attention. Without `--attention`, DiTs with VSA gates
 /// (`vsa_gates`) use VSA and others dense attention.
 pub fn sparse_attention(
     options: &HashMap<&str, &str>,
@@ -247,16 +247,25 @@ pub fn sparse_attention(
     use mmh3_core::dit::vsa::FASTH3_SPARSITY;
 
     let default = if vsa_gates { "vsa" } else { "dense" };
-    match options.get("attention").copied().unwrap_or(default) {
+    let method = options.get("attention").copied().unwrap_or(default);
+    if options.contains_key("sparse-min-tokens") && method != "sol" {
+        return Err("--sparse-min-tokens requires --attention sol".into());
+    }
+    match method {
         "dense" => Ok(None),
         "sol" => {
             let defaults = SparseAttention::default();
+            let min_tokens = option_number(options, "sparse-min-tokens", defaults.min_tokens)?;
+            // Worker sessions carry this count as a u32.
+            if min_tokens > u32::MAX as usize {
+                return Err("--sparse-min-tokens exceeds the worker token limit".into());
+            }
             Ok(Some(SparseAttention {
                 method: SparseMethod::Sol {
                     tau: option_float(options, "sparse-tau", 1.3)?,
                 },
                 start_fraction: option_float(options, "sparse-start", defaults.start_fraction)?,
-                ..defaults
+                min_tokens,
             }))
         }
         "vsa" => {
@@ -298,6 +307,22 @@ pub fn sparse_attention(
         }
         other => Err(format!("--attention must be dense, sol, vsa or veda, not {other}").into()),
     }
+}
+
+// The full-size steps redraw the layout, so drafts use sparse attention even on small
+// canvases unless the caller chose a threshold.
+pub(crate) fn phase_attention(
+    options: &HashMap<&str, &str>,
+    mut sparse: Option<mmh3_core::dit::sparse::SparseAttention>,
+    draft: bool,
+) -> Option<mmh3_core::dit::sparse::SparseAttention> {
+    if draft
+        && !options.contains_key("sparse-min-tokens")
+        && let Some(settings) = &mut sparse
+    {
+        settings.min_tokens = 0;
+    }
+    sparse
 }
 
 /// The path of `--name`, or `file` inside the models directory of `--models` or `MMH3_MODELS`.
@@ -370,6 +395,43 @@ mod tests {
         );
         assert!(resolve_cuda_attention("int8-fp8", || false).is_err());
         assert!(resolve_cuda_attention("fp16", || unreachable!()).is_err());
+    }
+
+    #[test]
+    fn sol_token_threshold_is_independent_of_the_first_sparse_step() {
+        let mut options = HashMap::from([("attention", "sol"), ("sparse-start", "0")]);
+        let sol = sparse_attention(&options, false).unwrap().unwrap();
+        assert!(sol.applies_to_step(0, 2));
+        assert_eq!(sol.min_tokens, 12_288);
+        assert_eq!(
+            phase_attention(&options, Some(sol), true)
+                .unwrap()
+                .min_tokens,
+            0
+        );
+        options.insert("sparse-min-tokens", "0");
+        assert_eq!(
+            sparse_attention(&options, false)
+                .unwrap()
+                .unwrap()
+                .min_tokens,
+            0
+        );
+        options.insert("sparse-min-tokens", "5_544");
+        let sol = sparse_attention(&options, false).unwrap();
+        for draft in [false, true] {
+            assert_eq!(
+                phase_attention(&options, sol, draft).unwrap().min_tokens,
+                5_544
+            );
+        }
+        for invalid in ["-1", "4294967296", "many"] {
+            options.insert("sparse-min-tokens", invalid);
+            assert!(sparse_attention(&options, false).is_err());
+        }
+        options.insert("sparse-min-tokens", "0");
+        options.insert("attention", "vsa");
+        assert!(sparse_attention(&options, false).is_err());
     }
 
     #[test]

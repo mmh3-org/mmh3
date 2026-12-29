@@ -24,7 +24,8 @@ use crate::vae::dwd::{DwdFeatures, mmh3_dwd_adaln};
 use crate::veda::{VedaPass, VedaWeights};
 use crate::{CudaError, DeviceBuffer, check, copy_device};
 use mmh3_core::dit::config::DitConfig;
-use mmh3_core::dit::inputs::DitInputs;
+use mmh3_core::dit::draft::TemporalDraft;
+use mmh3_core::dit::inputs::{DitInputs, VideoPass};
 use mmh3_core::dit::latent::{pack_audio, patchify_video, unpack_audio, unpatchify_video};
 use mmh3_core::dit::layout::{PackedLayout, SegmentKind};
 use mmh3_core::dit::sparse::{SparseAttention, SparseMethod, SparseSinks};
@@ -2370,7 +2371,16 @@ impl CudaDit {
         capture: &[usize],
         sparse: Option<&SparseAttention>,
     ) -> Result<DitOutputs, Error> {
-        self.forward_whole(inputs, capture, sparse, false)
+        self.forward_whole(inputs, capture, sparse, VideoPass::Velocity)
+    }
+
+    pub fn forward_temporal_draft(
+        &self,
+        inputs: &DitInputs,
+        sparse: Option<&SparseAttention>,
+        draft: TemporalDraft,
+    ) -> Result<DitOutputs, Error> {
+        self.forward_whole(inputs, &[], sparse, VideoPass::TemporalDraft(draft))
     }
 
     /// The last pi-H3 step returns audio velocity and the target video features for DWD.
@@ -2379,7 +2389,7 @@ impl CudaDit {
         inputs: &DitInputs,
         sparse: Option<&SparseAttention>,
     ) -> Result<(DitOutputs, DwdFeatures), Error> {
-        let mut outputs = self.forward_whole(inputs, &[], sparse, true)?;
+        let mut outputs = self.forward_whole(inputs, &[], sparse, VideoPass::Dwd)?;
         let features = outputs
             .dwd
             .take()
@@ -2392,10 +2402,10 @@ impl CudaDit {
         inputs: &DitInputs,
         capture: &[usize],
         sparse: Option<&SparseAttention>,
-        dwd: bool,
+        pass: VideoPass,
     ) -> Result<DitOutputs, Error> {
         loop {
-            match self.run(inputs, capture, sparse, None, dwd) {
+            match self.run(inputs, capture, sparse, None, pass) {
                 Err(error) if error.is_out_of_memory() && self.make_room()? => continue,
                 result => return result,
             }
@@ -2431,7 +2441,7 @@ impl CudaDit {
                 exchange: &mut watched,
                 timing: Default::default(),
             };
-            let result = self.run(inputs, &[], sparse, Some(&mut attempt), false);
+            let result = self.run(inputs, &[], sparse, Some(&mut attempt), VideoPass::Velocity);
             let timing = attempt.timing;
             context.timing.gather += timing.gather;
             context.timing.barrier += timing.barrier;
@@ -2456,13 +2466,17 @@ impl CudaDit {
         capture: &[usize],
         sparse: Option<&SparseAttention>,
         mut context: Option<&mut ShardContext<'_>>,
-        dwd: bool,
+        pass: VideoPass,
     ) -> Result<DitOutputs, Error> {
         let config = &self.config;
         let hidden = config.hidden;
         let video_shape = &inputs.video.shape;
         let text_tokens = inputs.context.shape[0];
-        let layout = PackedLayout::for_inputs(inputs);
+        let dwd = pass == VideoPass::Dwd;
+        let mut layout = PackedLayout::for_inputs(inputs);
+        if let VideoPass::TemporalDraft(draft) = pass {
+            draft.position(&mut layout).map_err(Error::Model)?;
+        }
         let tokens = layout.len();
         if let Some(context) = &context
             && !context.shard.covers(tokens, config.heads)

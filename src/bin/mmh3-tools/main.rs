@@ -24,10 +24,10 @@ const USAGE: &str = "usage:
                    [--attention-precision bf16|int8-fp8]
   mmh3-tools bench encoder [--models DIR] [--weights FILE] [--width N] [--height N] [--frames N] [--tile-size N] [--iterations N]
   mmh3-tools check dit --golden <directory> [--models DIR] [--weights FILE] [--patch FILE] [--lora FILE] [--lora-strength X] [--lora-mode adapter|merge]
-                 [--attention dense|sol|vsa] [--attention-precision bf16|int8-fp8] [--linear-precision int8|nvfp4] [--sparse-tau X] [--vsa-sparsity X]
+                 [--attention dense|sol|vsa] [--attention-precision bf16|int8-fp8] [--linear-precision int8|nvfp4] [--sparse-tau X] [--sparse-min-tokens N] [--vsa-sparsity X]
                  [--shard N] [--consistent] [--vram-budget GB]
   mmh3-tools check sample --golden <directory> [--models DIR] [--weights FILE] [--patch FILE] [--lora FILE] [--lora-strength X] [--lora-mode adapter|merge]
-                    [--attention dense|sol|vsa] [--attention-precision bf16|int8-fp8] [--linear-precision int8|nvfp4] [--sparse-tau X] [--sparse-start X] [--vsa-sparsity X]
+                    [--attention dense|sol|vsa] [--attention-precision bf16|int8-fp8] [--linear-precision int8|nvfp4] [--sparse-tau X] [--sparse-min-tokens N] [--sparse-start X] [--vsa-sparsity X]
   mmh3-tools check video-vae --golden <directory> [--models DIR] [--weights FILE] [--reference FILE]
                              [--tile-size N] [--tile-overlap N]
                              [--reference-tile-size N] [--reference-tile-overlap N]
@@ -39,11 +39,11 @@ const USAGE: &str = "usage:
   mmh3-tools latent (--prompt TEXT | --prompt-file FILE | --context <text.safetensors>) --out <latents.safetensors>
                     [--models DIR] [--width N] [--height N] [--frames N] [--first-frame FILE] [--last-frame FILE]
                     [--reference FILE]... [--reference-audio FILE]... [--reference-video FILE]...
-                    [--schedule uniform|taomate|pih3] [--steps N] [--sampler euler|renoise] [--draft-steps N] [--seed N]
+                    [--schedule uniform|taomate|pih3] [--steps N] [--sampler euler|renoise] [--draft-steps N] [--draft-mode spatial|temporal|both] [--seed N]
                     [--shift-video X] [--shift-audio X] [--dit FILE] [--text-encoder FILE] [--video-vae FILE]
                     [--audio-vae FILE] [--latent-upscaler FILE] [--patch FILE] [--lora FILE]
                     [--lora-strength X] [--lora-mode adapter|merge] [--attention dense|sol|vsa]
-                    [--attention-precision bf16|int8-fp8] [--linear-precision int8|nvfp4] [--sparse-tau X]
+                    [--attention-precision bf16|int8-fp8] [--linear-precision int8|nvfp4] [--sparse-tau X] [--sparse-min-tokens N]
                     [--sparse-start X] [--vsa-sparsity X]
                     [--devices CARD,CARD...] [--worker HOST[:PORT] [--worker-units UNITS]]...
                     [--local-worker [--worker-units UNITS]] [--token FILE] [--consistent] [--vram-budget GB]

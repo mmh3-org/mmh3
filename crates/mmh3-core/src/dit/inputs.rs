@@ -49,6 +49,13 @@ impl Reference {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoPass {
+    Velocity,
+    TemporalDraft(super::draft::TemporalDraft),
+    Dwd,
+}
+
 /// Inputs of one DiT call for text-to-video with audio.
 pub struct DitInputs {
     /// Normalized video latent `[channels, frames, height, width]`.

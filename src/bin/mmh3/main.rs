@@ -9,16 +9,17 @@ const USAGE: &str = "usage:
               [--token FILE] [--vram-budget GB] [--consistent] [--ffmpeg ARGS...]
   mmh3 worker [--listen ADDR] [--models DIR] [--token FILE] [--devices CARD,CARD...] [--vram-budget GB]
               [--idle-unload SECONDS]
-  mmh3 generate (--prompt TEXT | --prompt-file FILE | --context <text.safetensors>) --out <video.mp4|video.webm> [--models DIR]
+  mmh3 generate (--prompt TEXT | --prompt-file FILE | --context <text.safetensors> | --resume-draft FILE) --out <video.mp4|video.webm> [--models DIR]
                 [--width N] [--height N] [--frames N] [--first-frame FILE] [--last-frame FILE] [--reference FILE]...
                 [--reference-audio FILE]... [--reference-video FILE]...
-                [--schedule uniform|taomate|pih3] [--steps N] [--sampler euler|renoise] [--draft-steps N] [--seed N] [--shift-video X] [--shift-audio X]
+                [--schedule uniform|taomate|pih3] [--steps N] [--sampler euler|renoise] [--draft-steps N] [--draft-mode spatial|temporal|both] [--save-draft FILE] [--seed N] [--shift-video X] [--shift-audio X]
                 [--dit FILE] [--video-vae FILE] [--audio-vae FILE] [--text-encoder FILE] [--latent-upscaler FILE]
-                [--patch FILE | --dwd FILE] [--lora FILE] [--lora-strength X] [--lora-mode adapter|merge] [--attention dense|sol|vsa] [--attention-precision bf16|int8-fp8] [--linear-precision int8|nvfp4] [--sparse-tau X] [--sparse-start X] [--vsa-sparsity X]
+                [--patch FILE | --dwd FILE] [--lora FILE] [--lora-strength X] [--lora-mode adapter|merge] [--attention dense|sol|vsa] [--attention-precision bf16|int8-fp8] [--linear-precision int8|nvfp4] [--sparse-tau X] [--sparse-min-tokens N] [--sparse-start X] [--vsa-sparsity X]
                 [--devices CARD,CARD...] [--worker HOST[:PORT] [--worker-units UNITS]]...
                 [--local-worker [--worker-units UNITS]] [--token FILE] [--consistent] [--vram-budget GB]
                 [--ffmpeg [FFMPEG_ARGUMENTS...]]
 
+Metal DiT storage: --dit-weights int8 (default) or int4 (experimental, local steps only).
 Metal linear precision: int8 (MPP, default on macOS 26), fp16 (MPP), mps-fp16 (default before macOS 26), or fp32.
 Metal attention precision: fp16 (MPP, default on macOS 26) or fp32.
 

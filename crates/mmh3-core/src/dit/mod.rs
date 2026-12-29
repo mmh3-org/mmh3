@@ -2,6 +2,7 @@
 //! handling.
 
 pub mod config;
+pub mod draft;
 pub mod inputs;
 pub mod latent;
 pub mod layout;

@@ -1,7 +1,7 @@
 //! Independent noise streams for a group of text-conditioned Metal samples.
 
 use mmh3_core::dit::{
-    inputs::DitInputs,
+    inputs::{DitInputs, VideoPass},
     layout::PackedLayout,
     sampler::{Sampler, Schedule},
     sparse::SparseAttention,
@@ -105,8 +105,10 @@ impl Batch {
         {
             return Err("--seeds needs {seed} in the --out filename".into());
         }
-        if options.contains_key("save-latent") {
-            return Err("--save-latent takes a single --seed".into());
+        for name in ["save-latent", "save-draft", "resume-draft"] {
+            if options.contains_key(name) {
+                return Err(format!("--{name} takes a single --seed").into());
+            }
         }
         let batch = Self { seeds, size };
         batch.check_destinations(template, options.get("save-context").copied())?;
@@ -158,7 +160,7 @@ impl Batch {
     ) -> Result<(), Box<dyn Error>> {
         let prepared = dit.prepare_text(context)?;
         let Sampling {
-            video,
+            full,
             audio,
             shift_video,
             shift_audio,
@@ -166,26 +168,22 @@ impl Batch {
             sampler,
             options,
             draft_steps,
+            draft,
             sparse,
             dwd,
         } = sampling;
         let steps = schedule.steps();
         let mut size = self.size.min(self.seeds.len());
         if size > 1 {
-            let scale = if draft_steps > 0 { 2 } else { 1 };
-            let layout = PackedLayout::text_to_video(
-                context.shape[0],
-                video[1],
-                video[2] * scale,
-                video[3] * scale,
-                audio[2],
-            );
+            let layout =
+                PackedLayout::text_to_video(context.shape[0], full[1], full[2], full[3], audio[2]);
             let capacity = dit.batch_capacity(&layout)?;
             if capacity < size {
                 println!("reducing the batch from {size} to {capacity} seeds to fit in memory");
                 size = capacity;
             }
         }
+        let video = draft.initial(full);
         for seeds in self.seeds.chunks(size) {
             let mut noises: Vec<_> = seeds.iter().copied().map(NormalSampler::new).collect();
             let mut inputs: Vec<_> = noises
@@ -209,15 +207,24 @@ impl Batch {
                 for input in &mut inputs {
                     input.sigma = schedule.video[step];
                 }
-                let routing = crate::generation::phase_attention(sparse, step < draft_steps)
+                let routing = crate::models::phase_attention(options, sparse, step < draft_steps)
                     .filter(|s| s.applies_to_step(step, steps));
-                results =
-                    prepared.forward_batch(&inputs, routing.as_ref(), dwd && step + 1 == steps)?;
+                let pass = if dwd && step + 1 == steps {
+                    VideoPass::Dwd
+                } else if step < draft_steps
+                    && let Some(timeline) = draft.temporal
+                {
+                    VideoPass::TemporalDraft(timeline)
+                } else {
+                    VideoPass::Velocity
+                };
+                results = prepared.forward_batch_pass(&inputs, routing.as_ref(), pass)?;
                 let update = crate::generation::SamplingStep {
                     step,
                     draft_steps,
                     sampler,
                     sigmas: &schedule.video,
+                    draft,
                 };
                 for ((input, noise), (out, _)) in inputs.iter_mut().zip(&mut noises).zip(&results) {
                     update.video(&mut input.video, &out.video, noise, options)?;
@@ -241,14 +248,15 @@ impl Batch {
 }
 
 pub(crate) struct Sampling<'a> {
-    pub video: Vec<usize>,
+    pub full: Vec<usize>,
     pub audio: Vec<usize>,
     pub shift_video: f32,
     pub shift_audio: f32,
     pub schedule: &'a Schedule,
     pub sampler: Sampler,
-    pub options: &'a HashMap<&'a str, &'a str>,
     pub draft_steps: usize,
+    pub draft: crate::generation::DraftGrid,
+    pub options: &'a HashMap<&'a str, &'a str>,
     pub sparse: Option<SparseAttention>,
     pub dwd: bool,
 }
@@ -359,6 +367,8 @@ mod tests {
             ("out", "out.mp4"),
             ("batch-size", "0"),
             ("save-latent", "one.safetensors"),
+            ("save-draft", "one.safetensors"),
+            ("resume-draft", "one.safetensors"),
             ("save-context", "out-3.mp4"),
             ("local-worker", ""),
             ("reference-audio", "sound.wav"),

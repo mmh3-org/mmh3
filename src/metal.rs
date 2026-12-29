@@ -14,6 +14,11 @@ use std::{collections::HashMap, error::Error, path::Path};
 /// that asks for what only another backend runs. What a rank of this backend refuses it refuses
 /// for itself, when the session opens, and says so there.
 pub fn validate_step_options(options: &HashMap<&str, &str>) -> Result<(), Box<dyn Error>> {
+    if let Some(value) = options.get("dit-weights")
+        && !["int8", "int4"].contains(value)
+    {
+        return Err(format!("Metal supports --dit-weights int8 or int4, not {value}").into());
+    }
     if let Some(value) = options.get("lora-mode")
         && *value != "adapter"
     {
@@ -128,7 +133,17 @@ pub fn load_dit(
     let (precision, attention) = step_precision(options)?;
     let path = option_path(options, name, default_file)?;
     let started = std::time::Instant::now();
-    let mut dit = MetalDit::load_fitting(&SafeTensors::open(Path::new(&path))?, "")?;
+    let checkpoint = SafeTensors::open(Path::new(&path))?;
+    let mut dit = if options.get("dit-weights") == Some(&"int4") {
+        let before = mmh3_metal::allocated_bytes();
+        let dit = MetalDit::load_int4(&checkpoint, "")?;
+        let bytes = mmh3_metal::allocated_bytes().saturating_sub(before);
+        println!("resident DiT with INT4 blocks: {bytes} bytes before adapters");
+        dit
+    } else {
+        MetalDit::load_fitting(&checkpoint, "")?
+    };
+    drop(checkpoint);
     dit.set_linear_precision(precision)?;
     dit.set_attention_precision(attention)?;
     println!("Metal DiT INT8-weight products: {precision:?}, attention: {attention:?}");
@@ -174,7 +189,11 @@ mod tests {
     /// What only a step's machine runs is refused by the machine that runs the step.
     #[test]
     fn a_step_refuses_what_it_cannot_run() {
-        for (option, value) in [("attention-precision", "int8-fp8"), ("lora-mode", "merge")] {
+        for (option, value) in [
+            ("attention-precision", "int8-fp8"),
+            ("lora-mode", "merge"),
+            ("dit-weights", "int2"),
+        ] {
             let options = options(&[(option, value)]);
             assert!(
                 validate_step_options(&options).is_err(),
@@ -207,6 +226,8 @@ mod tests {
             ("vsa-sparsity", "0.9"),
             ("patch", "some.safetensors"),
             ("attention-precision", "int8-fp16"),
+            ("dit-weights", "int4"),
+            ("dit-weights", "int8"),
         ] {
             let options = options(&[(option, value)]);
             assert!(

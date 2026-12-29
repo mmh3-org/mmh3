@@ -5,6 +5,16 @@ use crate::tensor::Tensor;
 
 /// Maps a sigma from one exponential flow shift to another through the unshifted grid.
 pub fn time_shift_sigma(sigma: f32, from_shift: f32, to_shift: f32) -> f32 {
+    // All positive shifts fix the noise endpoint. Subtracting and adding one
+    // can round a fractional shift away, even to zero for a tiny shift.
+    if sigma == 1.0
+        && from_shift > 0.0
+        && from_shift.is_finite()
+        && to_shift > 0.0
+        && to_shift.is_finite()
+    {
+        return 1.0;
+    }
     let base = sigma / (from_shift + sigma * (1.0 - from_shift));
     to_shift * base / (1.0 + (to_shift - 1.0) * base)
 }
@@ -142,7 +152,10 @@ mod tests {
     fn shifts_between_schedules() {
         assert!((time_shift_sigma(0.5, 1.0, 12.0) - 12.0 / 13.0).abs() < 1e-6);
         assert!((time_shift_sigma(time_shift_sigma(0.3, 1.0, 12.0), 12.0, 1.0) - 0.3).abs() < 1e-6);
-        assert_eq!(time_shift_sigma(1.0, 12.0, 3.0), 1.0);
+        for (from, to) in [(12.0, 3.0), (1.0, 0.2), (0.2, 1e-20), (1e32, 1.0)] {
+            assert_eq!(time_shift_sigma(1.0, from, to), 1.0);
+            assert_eq!(time_shift_sigma(0.0, from, to), 0.0);
+        }
     }
 
     #[test]

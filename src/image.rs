@@ -26,7 +26,7 @@ pub const USAGE: &str = "usage:
              [--dit FILE] [--text-encoder FILE] [--vae FILE] [--save-latent <latent.safetensors>]
              [--save-context <text.safetensors>]
              [--attention-precision PRECISION] [--linear-precision PRECISION] [--vram-budget GB] [--consistent]
-             [--attention dense|sol] [--sparse-tau X] [--sparse-start X] [--draft-steps N] [--latent-upscaler FILE]
+             [--attention dense|sol] [--sparse-tau X] [--sparse-min-tokens N] [--sparse-start X] [--draft-steps N] [--latent-upscaler FILE]
              [--renoise-sigma X] [--steps N] [--shift X] [--patch FILE] [--lora FILE] [--lora-strength X] [--lora-mode adapter|merge]
 
 image generates a picture with MiniMax H3 Image from a prompt, used as given. The model expects a detailed English
@@ -249,6 +249,7 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             "vram-budget",
             "attention",
             "sparse-tau",
+            "sparse-min-tokens",
             "sparse-start",
             "draft-steps",
             "latent-upscaler",
@@ -482,10 +483,8 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let steps = sigmas.len() - 1;
     let (latent_height, latent_width) =
         (canvas_height / SPATIAL_RATIO, canvas_width / SPATIAL_RATIO);
-    let latent_shape = crate::generation::initial_shape(
-        vec![VIDEO_LATENT_CHANNELS, 1, latent_height, latent_width],
-        draft_steps,
-    );
+    let draft = crate::generation::DraftGrid::image(draft_steps);
+    let full = vec![VIDEO_LATENT_CHANNELS, 1, latent_height, latent_width];
     #[cfg(feature = "metal")]
     if let Some(batch) = batch {
         use crate::seeds::{Batch, Sampling};
@@ -495,7 +494,8 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             decoder_precision(&options)?,
         )?;
         let sampling = Sampling {
-            video: latent_shape,
+            full,
+            draft,
             audio: vec![0, 2, 0],
             shift_video: 1.0,
             shift_audio: 1.0,
@@ -517,6 +517,7 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             Ok(())
         });
     }
+    let latent_shape = draft.initial(full);
     let mut noise = NormalSampler::new(seed);
     let mut latent = Tensor::new(
         latent_shape.clone(),
@@ -543,7 +544,7 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let prepared = held.with_room(|| dit.prepare_text(&inputs.context))?;
     for step in 0..steps {
         let started = Instant::now();
-        let step_sparse = crate::generation::phase_attention(sparse, step < draft_steps)
+        let step_sparse = crate::models::phase_attention(&options, sparse, step < draft_steps)
             .filter(|sparse| sparse.applies_to_step(step, steps));
         inputs.video = latent.clone();
         inputs.sigma = sigmas[step];
@@ -559,6 +560,7 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             draft_steps,
             sampler: Sampler::Euler,
             sigmas: &sigmas,
+            draft,
         };
         let enlarging = update.video(&mut latent, &outputs.video, &mut noise, &options)?;
         let routing = outputs.routed_fraction.map_or(String::new(), |fraction| {

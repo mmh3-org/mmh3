@@ -1,7 +1,10 @@
+mod int4;
+
 use crate::{
     AttentionPrecision, Buffer, Device, Error, LinearPrecision, Region, Result,
     ops::{Array, Finish, Lora, PackedRows, Packing, QkvLayout, SwiGlu, convert, dtype_code},
 };
+use int4::Int4;
 use mmh3_core::{
     numeric::f32_to_f16,
     safetensors::{DType, SafeTensors, TensorInfo, check_int8_convrot},
@@ -311,6 +314,7 @@ pub(crate) struct Weights {
     pub linear_precision: LinearPrecision,
     pub attention_precision: AttentionPrecision,
     tensors: HashMap<String, Weight>,
+    int4: HashMap<String, Int4>,
     /// Tensors of the units read on the way, while their units are on the device.
     loaded: RefCell<HashMap<String, Loaded>>,
     /// The type and shape of every tensor left on the disk, which a caller may ask about while its
@@ -333,7 +337,8 @@ impl Weights {
                     + rotated.as_ref().map_or(0, PackedRows::allocated_bytes)
             }
         });
-        weights.chain(adapters).sum()
+        let packed = self.int4.values().map(Int4::allocated_bytes);
+        weights.chain(adapters).chain(packed).sum()
     }
 
     pub fn load(file: &SafeTensors, prefix: &str) -> Result<Self> {
@@ -506,6 +511,7 @@ impl Weights {
         Ok(Self {
             device,
             tensors,
+            int4: HashMap::new(),
             loaded: RefCell::default(),
             absent,
             adapters: HashMap::new(),
@@ -522,6 +528,14 @@ impl Weights {
     fn weight_rows(&self, name: &str, keep: &[Range<usize>]) -> Result<(Weight, bool)> {
         if let Some(weight) = self.tensors.get(name) {
             return Ok((weight.clone(), false));
+        }
+        if let Some(matrix) = self.int4.get(name) {
+            let weight = Weight {
+                buffer: matrix.unpack(&self.device)?,
+                shape: self.shape(name)?,
+                dtype: DType::I8,
+            };
+            return Ok((weight, false));
         }
         if let Some(loaded) = self.loaded.borrow().get(name) {
             let selected = loaded.rows.is_some();
@@ -741,14 +755,8 @@ impl Weights {
     }
 
     pub fn linear(&self, x: &Array, name: &str) -> Result<Array> {
-        let key = format!("{name}.weight");
-        let w = self.weight(&key)?;
-        if w.shape.len() < 2 || w.shape[1..].iter().product::<usize>() != x.cols {
-            return Err(Error::new(format!("{name}: linear input shape mismatch")));
-        }
-
-        if w.dtype == DType::I8
-            && self.linear_precision != LinearPrecision::Fp32
+        if self.linear_precision != LinearPrecision::Fp32
+            && self.is_int8(name)
             && matches!(
                 self.adapters.get(name),
                 Some(Adapter::Fp16 {
@@ -762,6 +770,11 @@ impl Weights {
                 None,
                 name,
             );
+        }
+        let key = format!("{name}.weight");
+        let w = self.weight(&key)?;
+        if w.shape.len() < 2 || w.shape[1..].iter().product::<usize>() != x.cols {
+            return Err(Error::new(format!("{name}: linear input shape mismatch")));
         }
 
         let bias = format!("{name}.bias");
@@ -1067,8 +1080,7 @@ impl Weights {
     /// without an adapter takes SwiGLU as it packs its input, so the gated rows are never written
     /// out; an adapter needs them, and takes the separate passes.
     pub fn linear_gated(&self, x: &Array, name: &str) -> Result<Array> {
-        let w = self.weight(&format!("{name}.weight"))?;
-        if w.dtype != DType::I8
+        if !self.is_int8(name)
             || self.adapter_reads_rows(name)
             || self.linear_precision == LinearPrecision::Fp32
         {
@@ -1081,6 +1093,7 @@ impl Weights {
                 name,
             );
         }
+        let w = self.weight(&format!("{name}.weight"))?;
         if w.shape.len() < 2 || 2 * w.shape[1..].iter().product::<usize>() != x.cols {
             return Err(Error::new(format!("{name}: linear input shape mismatch")));
         }
@@ -1267,6 +1280,7 @@ impl Weights {
     ) -> Result<()> {
         self.check_replacement(name, info)?;
         let weight = Weight::load(&self.device, file, info)?;
+        self.int4.remove(name);
         self.tensors.insert(name.to_owned(), weight);
         Ok(())
     }
@@ -1594,6 +1608,7 @@ mod tests {
         let mut w = Weights {
             device: device.clone(),
             tensors,
+            int4: HashMap::new(),
             loaded: RefCell::default(),
             absent: HashMap::new(),
             adapters: HashMap::new(),
@@ -1858,6 +1873,7 @@ mod tests {
         let mut w = Weights {
             device: device.clone(),
             tensors,
+            int4: HashMap::new(),
             loaded: RefCell::default(),
             absent: HashMap::new(),
             adapters: HashMap::new(),

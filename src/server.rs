@@ -68,6 +68,7 @@ const IMAGE_OPTIONS: &[&str] = &[
     "attention-precision",
     "attention",
     "sparse-tau",
+    "sparse-min-tokens",
     "sparse-start",
     "draft-steps",
     "latent-upscaler",

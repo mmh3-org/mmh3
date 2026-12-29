@@ -625,6 +625,57 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run alone on an idle GPU in release mode"]
+    fn profile_sol_threshold() {
+        let device = Device::new().unwrap();
+        let half = device.supports_tensor_ops();
+        let heads = 8;
+        for frames in [7, 12, 22, 32, 52] {
+            let layout = PackedLayout::text_to_video(48, frames, 24, 42, 80);
+            let tokens = layout.len();
+            let [q, k, v] = [1, 2, 3].map(|seed| {
+                Array::from_f32(&device, tokens, heads * HEAD, &inputs(tokens, heads, seed))
+                    .unwrap()
+            });
+            let input = AttentionInputs::from_arrays(&q, &k, &v, heads, half).unwrap();
+            let sol = SparsePass::sol(
+                &device,
+                tokens,
+                heads,
+                1.3,
+                SparseSinks::for_layout(&layout),
+            )
+            .unwrap();
+            let mut times = [Vec::new(), Vec::new()];
+            for i in 0..12 {
+                let index = i % 2;
+                let start = std::time::Instant::now();
+                let result = if index == 0 {
+                    input.attend()
+                } else {
+                    sol.attend(&input, None)
+                }
+                .unwrap();
+                device.synchronize().unwrap();
+                let ms = start.elapsed().as_secs_f64() * 1e3;
+                if i < 2 {
+                    assert!(result.to_f32().unwrap().iter().all(|v| v.is_finite()));
+                } else {
+                    times[index].push(ms);
+                }
+            }
+            let [dense, sparse] = times.map(|mut samples| {
+                samples.sort_by(f64::total_cmp);
+                samples[2]
+            });
+            let routed = sol.routed_fraction().unwrap().unwrap() * 100.0;
+            println!(
+                "{tokens} tokens, {heads} heads, half={half}: dense {dense:.2} ms, Sol {sparse:.2} ms ({routed:.1}% routed)"
+            );
+        }
+    }
+
+    #[test]
     fn sol_attn_matches_the_reference() {
         let device = Device::new().unwrap();
         for tail in [31, 32, 33, 44] {

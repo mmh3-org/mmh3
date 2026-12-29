@@ -9,6 +9,13 @@ priv fn fingerprint(values: [f32]) -> u64 {
     hash
 }
 
+test "fractional shifts preserve the endpoints of the uniform schedule" {
+    let grid = Schedule.uniform(4, 0.2, 1e-20)
+    assert grid.video[0] == 1.0 && grid.audio[0] == 1.0
+    assert grid.video[4] == 0.0 && grid.audio[4] == 0.0
+    assert time_shift_sigma(1.0, 1e32, 0.2) == 1.0
+}
+
 test "odd draws keep the spare across empty calls and scalar draws" {
     let rng = NormalSampler.new(std.u64.MAX)
     assert fingerprint(rng.samples(3)) == 0x1671ba1c68e2e2f5

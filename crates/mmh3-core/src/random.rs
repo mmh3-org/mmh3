@@ -53,11 +53,55 @@ impl NormalSampler {
     pub fn samples(&mut self, count: usize) -> Vec<f32> {
         (0..count).map(|_| self.sample()).collect()
     }
+
+    /// Save the stream between sampling steps, including the unused half of a Box–Muller pair.
+    pub fn checkpoint(&self) -> String {
+        let mut words = self.state.map(|v| v.to_string()).join(" ");
+        if let Some(value) = self.spare {
+            words.push(' ');
+            words.push_str(&value.to_bits().to_string());
+        }
+        words
+    }
+
+    pub fn restore(checkpoint: &str) -> Option<Self> {
+        let mut words = checkpoint.split_ascii_whitespace();
+        let mut state = [0; 4];
+        for word in &mut state {
+            *word = words.next()?.parse().ok()?;
+        }
+        let spare = match words.next() {
+            Some(word) => Some(f64::from_bits(word.parse().ok()?)),
+            None => None,
+        };
+        if state == [0; 4] || spare.is_some_and(|v| !v.is_finite()) || words.next().is_some() {
+            return None;
+        }
+        Some(Self { state, spare })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumes_between_and_inside_pairs() {
+        for count in [12, 13] {
+            let mut sampler = NormalSampler::new(123);
+            sampler.samples(count);
+            let mut restored = NormalSampler::restore(&sampler.checkpoint()).unwrap();
+            assert_eq!(sampler.samples(30), restored.samples(30));
+        }
+        for invalid in [
+            "1 2 3",
+            "0 0 0 0",
+            "1 2 3 4 5 6",
+            "1 2 3 4 9223372036854775807",
+        ] {
+            assert!(NormalSampler::restore(invalid).is_none());
+        }
+    }
 
     #[test]
     fn draws_standard_normal_samples() {
