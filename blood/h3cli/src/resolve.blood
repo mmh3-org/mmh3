@@ -82,10 +82,14 @@ pub fn resolve_models(move o: Options) -> Options needs { std.sys.Fs, std.sys.En
     let root = models_directory(o)
     o.models = root.clone() ?? ""
     o.dit = model_path_in(o, "dit", root)?
-    if !o.raw.contains("context") { o.text_encoder = model_path_in(o, "text-encoder", root)? }
+    if !o.raw.contains("context") && !(o.draft_file is .Resume(_)) { o.text_encoder = model_path_in(o, "text-encoder", root)? }
     if o.command == "image" { o.vae = model_path_in(o, "vae", root)? }
     else {
         o.video_vae = model_path_in(o, "video-vae", root)?
+        if o.draft_file is .Save(_) {
+            let vae = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(o.video_vae)) ?? fail bad("cannot access the draft video VAE")
+            if vae.kind != .File { fail bad("the draft video VAE must be a file") }
+        }
         o.audio_vae = model_path_in(o, "audio-vae", root)?
     }
     if o.attention == "veda" { o.veda_predictor = model_path_in(o, "veda-predictor", root)? }

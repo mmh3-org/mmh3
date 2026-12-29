@@ -1,16 +1,20 @@
 namespace h3
 
 pub fn add_transformer(mut g: h3graph.Graph, mut files: h3gpu.Files, o: h3cli.Options) -> h3lead.Model needs { std.sys.Fs, h3gpu.Disk } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
-    let id = files.add(o.dit)?
-    let extra = if o.patch.is_empty() { 0 } else { files.add(o.patch)? }
-    let model = h3lead.transformer(mut g, o.dit, id, o.patch, extra, 1.0)?
-    if o.attention == "veda" {
-        model.plans = predictor(mut g, mut files, o.veda_predictor, model.layers, model.heads)?
-    }
-    if !o.lora.is_empty() {
-        h3lead.add_lora(mut g, o.lora, files.add(o.lora)?, o.lora_strength)?
-    }
-    model
+    let plan = bind_model(mut g,mut files,o)?
+    let h3lead.SessionPlan { model, .. } = move plan
+    move model
+}
+
+fn bind_model(mut graph: h3graph.Graph, mut files: h3gpu.Files, o: h3cli.Options) -> h3lead.SessionPlan
+    needs { std.sys.Fs, h3gpu.Disk } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let first = files.position()
+    h3lead.bind_transformer(mut graph,o,first,{ id,move fd =>
+        match try files.adopt(move fd) {
+            .Err(e) => .Err(e)
+            .Ok(actual) => if actual == id { .Ok(()) } else { .Err(h3graph.Problem { message: "unexpected checkpoint file number" }) }
+        }
+    })?
 }
 
 pub fn run_one(d: h3gpu.Device, files: h3gpu.Files, g: h3graph.Graph, inputs: Map<str,Vec<f32>>, output: h3graph.Buffer) -> Vec<f32> needs { h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem } {
@@ -92,6 +96,10 @@ fn load_denoiser(mut weights: h3gpu.Weights, o: h3cli.Options) -> Denoiser
     let base = h3graph.Graph.new()
     let model = add_transformer(mut base, mut weights.files, o)?
     let gated = base.has("blocks.0.attn.to_gate_compress.weight")
+    denoiser(move base,move model,gated)
+}
+
+fn denoiser(move base: h3graph.Graph, move model: h3lead.Model, gated: bool) -> Denoiser {
     Denoiser { base: move base, model: move model, grid: h3sampler.Schedule { video: [], audio: [] }, text: [], tokens: 0, gated }
 }
 
@@ -217,12 +225,16 @@ test "seed batches fit the memory budget" {
 }
 
 fn Denoiser.sample(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options,
-    shape: h3layout.GenerationShape, seeds: [u64]) -> Vec<h3lead.Trajectory>
+    shape: h3layout.GenerationShape, seeds: [u64], move resume: Option<h3lead.Trajectory>) -> Vec<h3lead.Trajectory>
     needs { h3numeric.HostMath, h3server.Status, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
     let paths = Vec.with_capacity<h3lead.Trajectory>(seeds.len())
     let initial = h3lead.initial_shape(o,shape)?
-    for seed in seeds { paths.push(h3lead.Trajectory.start(seed,initial)) }
-    for i in 0..dit.grid.steps() {
+    for seed in seeds {
+        paths.push(h3lead.Trajectory.begin(seed,o,initial,dit.grid,resume.take(),{ current,move latent =>
+            try enlarge(d,mut weights,o,current,move latent)
+        })?)
+    }
+    for i in h3lead.first_step(o)..h3lead.end_step(o,dit.grid.steps()) {
         let start = std.perf.now_ns()
         let current = if i < o.draft_steps { initial } else { shape }
         let layout = dit.conditions.layout(current,dit.tokens)?
@@ -262,6 +274,6 @@ pub fn sample_latents(d: h3gpu.Device, mut o: h3cli.Options, root: str) -> (h3la
     defer h3gpu.Weights.close(move weights)
     let dit = prepare_model(d, mut weights, o, shape, prompt)?
     dit.conditions = move conditions
-    let paths = provide { h3server.Status.Silent } { dit.sample(d, mut weights, o, shape, [o.seed])? }
+    let paths = provide { h3server.Status.Silent } { dit.sample(d, mut weights, o, shape, [o.seed],.None)? }
     (shape, paths[0].samples.clone())
 }

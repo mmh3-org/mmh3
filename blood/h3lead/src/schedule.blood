@@ -39,6 +39,10 @@ pub fn schedule(o: h3cli.Options, model: Model) -> h3sampler.Schedule fails { h3
         return h3sampler.Schedule { video: move grid, audio: [] }
     }
     if model.audio_cols == 0 { fail h3graph.Problem { message: "a video checkpoint with audio is required" } }
+    video_schedule(o)?
+}
+
+fn video_schedule(o: h3cli.Options) -> h3sampler.Schedule fails { h3graph.Problem } {
     match o.schedule {
         "uniform" => h3sampler.Schedule.uniform(o.steps, o.shift_video, o.shift_audio)
         "taomate" => h3sampler.Schedule.taomate(o.shift_video, o.shift_audio)

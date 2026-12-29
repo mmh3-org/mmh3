@@ -183,8 +183,22 @@ priv fn encode(tensors: Vec<F32Tensor>, metadata: Vec<(str, str)>) -> std.bytes.
 pub fn write_f32(path: str, tensors: Vec<F32Tensor>, metadata: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let buf = encode(tensors, metadata)?
     let fd = std.sys.Fs.open(path, .Truncate)?
+    write_data(move fd,mut buf,tensors)?
+}
+
+pub fn create_f32(path: str, tensors: Vec<F32Tensor>, metadata: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let buf = encode(tensors, metadata)?
+    let file = std.sys.AtomicFile.create(path,384)?
+    let (temp,fd) = file.into_parts()
+    defer { std.sys.Fs.remove_os(temp) ?? () }
+    write_data(move fd,mut buf,tensors)?
+    // A normal atomic commit would replace a checkpoint created during generation.
+    std.sys.Fs.link_os(temp,std.path.OsPath.from_str(path))?
+}
+
+priv fn write_data(move fd: std.os.Fd, mut buf: std.bytes.Bytes, tensors: [F32Tensor]) needs { std.sys.Fs } fails { std.sys.IoError } {
     {
-        errdefer { std.sys.Fs.close(move fd)?? () }
+        errdefer std.sys.Fs.close_quiet(move fd)
         for t in tensors {
             for value in t.values {
                 if buf.len() >= 65536 {

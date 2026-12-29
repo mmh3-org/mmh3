@@ -1,0 +1,154 @@
+namespace h3lead
+
+test "draft metadata uses Rust decimal notation and round-trip precision" {
+    for (bits,wanted) in [(0x3f800000u32,"1"),(0x80000000,"-0"),(0xb3d6bf95,"-0.0000001"),
+        (0x1e3ce508,"0.00000000000000000001"),(0x49800002,"1048576.3"),(0x40802000,"4.0039063"),
+        (0x7f7fffff,"340282350000000000000000000000000000000"),(1,"0.000000000000000000000000000000000000000000001")] {
+        let actual = decimal(std.f32.from_bits(bits))
+        assert actual == wanted
+    }
+    let grid = h3sampler.Schedule.pi_h3(2,12.0,3.0) ?? fail std.Malformed { at: 0 }
+    assert sigmas(grid.video) == "0.99376667,0.8653399,0"
+    assert sigmas(grid.audio) == "0.9755244,0.61634755,0"
+}
+
+priv fn sigmas(values: [f32]) -> str {
+    let parts = Vec.with_capacity<str>(values.len())
+    for x in values { parts.push(decimal(x)) }
+    std.text.join(parts,",")
+}
+
+priv fn decimal(x: f32) -> str {
+    // Rust's f32 Display writes the shortest round-tripping value in plain decimal,
+    // rounds exact decimal midpoints away from zero and omits the integer suffix.
+    let s = ""
+    std.text.push_f32_shortest(mut s,x.abs())
+    let sign = if (x.to_bits() >> 31) == 1 { "-" } else { "" }
+    let e = std.text.find(s,"e") ?? s.len()
+    let exponent = if e == s.len() { 0i64 } else { std.num.parse_i64(s[e+1..]) ?? 0i64 }
+    let mantissa = std.text.strip_suffix(s[..e],".0") ?? s[..e].clone()
+    let point = (std.text.find(mantissa,".") ?? mantissa.len()).to_i64()+exponent
+    let digits = std.text.replace(mantissa,".","")
+    let places = digits.len().to_i64()-point
+    if places > 0 && places <= 18 { return std.text.fmt_f32_fixed(x,places.to_u64()) }
+    if point <= 0 { return "${sign}0.${std.text.repeat("0",(-point).to_u64())}$digits" }
+    if places > 0 { return "$sign${digits[..point.to_u64()]}.${digits[point.to_u64()..]}" }
+    "$sign$digits${std.text.repeat("0",(-places).to_u64())}"
+}
+
+priv fn preview_shape(o: h3cli.Options, shape: h3layout.GenerationShape) -> h3layout.GenerationShape fails { std.Malformed } {
+    if o.draft_mode == .Temporal { shape } else { shape.spatial_draft()? }
+}
+
+pub fn output_shape(o: h3cli.Options, shape: h3layout.GenerationShape) -> h3layout.GenerationShape fails { std.Malformed } {
+    if o.draft_file is .Save(_) { preview_shape(o,shape)? } else { shape }
+}
+
+pub struct DraftModel {
+    width: u64
+    digest: u64
+    adapters: Vec<h3wire.Adapter>
+    versions: Vec<(str,std.sys.Stat)>
+}
+
+pub fn DraftModel.verify(model: DraftModel) needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    for (path,version) in model.versions {
+        let current = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        if !same_version(version,current) { fail h3graph.Problem { message: "a draft model changed during generation" } }
+    }
+}
+
+priv fn draft_fields(o: h3cli.Options, shape: h3layout.GenerationShape, grid: h3sampler.Schedule, model: DraftModel) -> Vec<(str,str)> {
+    let adapters = Vec.new<str>()
+    for a in model.adapters { adapters.push("${a.digest}:${decimal(a.strength)}:${a.mode}") }
+    let mode = match o.draft_mode { .Spatial => "spatial", .Temporal => "temporal", .Both => "both" }
+    [
+        ("format","mmh3-draft-v1"),
+        ("canvas","${shape.width}x${shape.height}x${shape.frames}"),
+        ("seed","${o.seed}"),
+        ("draft_steps","${o.draft_steps}"),
+        ("draft_mode",mode),
+        ("sampler",o.sampler.clone()),
+        ("video_schedule",sigmas(grid.video)),
+        ("audio_schedule",sigmas(grid.audio)),
+        ("shifts","${decimal(o.shift_video)},${decimal(o.shift_audio)}"),
+        ("dit","${model.digest}"),
+        ("adapters",std.text.join(adapters,",")),
+        ("patch","${!o.patch.is_empty()}"),
+        ("dwd","${!o.dwd.is_empty()}")
+    ]
+}
+
+priv fn finite_draft(name: str, data: [f32]) fails { h3graph.Problem } {
+    for x in data {
+        if !x.is_finite() { fail h3graph.Problem { message: "non-finite draft $name" } }
+    }
+}
+
+priv fn read_draft_tensor(fd: std.os.Fd, h: h3file.Index, name: str, shape: Vec<u64>) -> Vec<f32>
+    needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    let t = h.lookup(name) ?? fail h3graph.Problem { message: "missing draft $name" }
+    if t.dtype != "F32" || t.shape != shape { fail h3graph.Problem { message: "invalid draft $name" } }
+    let data = values(fd,t)?
+    finite_draft(name,data)?
+    move data
+}
+
+priv fn field(h: h3file.Index, name: str) -> str fails { h3graph.Problem } {
+    for (k,v) in h.metadata {
+        if k == name { return v.clone() }
+    }
+    fail h3graph.Problem { message: "missing draft $name" }
+}
+
+pub fn read_draft(path: str, o: h3cli.Options, shape: h3layout.GenerationShape, model: DraftModel) -> (Vec<f32>,Trajectory)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let fd = std.sys.Fs.open(path,.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let version = std.sys.Fs.stat_fd(fd)?
+    if version.kind != .File { fail h3graph.Problem { message: "expected a regular draft file" } }
+    let h = h3file.read_header(fd)?
+    model.verify()?
+    let fields = draft_fields(o,shape,video_schedule(o)?,model)
+    for (key,value) in fields {
+        if field(h,key)? != value { fail h3graph.Problem { message: "draft $key does not match this generation" } }
+    }
+    let rng = h3sampler.NormalSampler.restore(field(h,"noise")?) ?? fail h3graph.Problem { message: "invalid draft noise state" }
+    let t = h.lookup("context") ?? fail h3graph.Problem { message: "missing draft context" }
+    if t.shape.len() != 2 || t.shape[0] == 0 { fail h3graph.Problem { message: "invalid draft token count" } }
+    let prompt = read_draft_tensor(fd,h,"context",[t.shape[0],model.width])?
+    let preview = preview_shape(o,shape)?
+    let video = read_draft_tensor(fd,h,"video",preview.video_latent_shape())?
+    let audio = read_draft_tensor(fd,h,"audio",preview.audio_latent_shape())?
+    let velocity = read_draft_tensor(fd,h,"audio_velocity",preview.audio_latent_shape())?
+    if !same_version(version,std.sys.Fs.stat_fd(fd)?) { fail h3graph.Problem { message: "draft changed while reading" } }
+    (move prompt,Trajectory { seed: o.seed, rng, pending_audio: move velocity,
+        samples: Samples { video: move video, audio: move audio, features: [] } })
+}
+
+pub fn Trajectory.save_preview(mut tr: Trajectory, o: h3cli.Options, shape: h3layout.GenerationShape, grid: h3sampler.Schedule, prompt: [f32], model: DraftModel)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let .Save(path) = o.draft_file else { return }
+    model.verify()?
+    let width = model.width
+    let fields = draft_fields(o,shape,grid,model)
+    fields.push(("noise",tr.rng.checkpoint()))
+    if prompt.is_empty() || prompt.len() % width != 0 { fail h3graph.Problem { message: "invalid draft context" } }
+    let preview = preview_shape(o,shape)?
+    let tensors: Vec<h3file.F32Tensor> = [
+        h3file.F32Tensor { name: "video", shape: preview.video_latent_shape(), values: std.mem.replace(mut tr.samples.video,[]) },
+        h3file.F32Tensor { name: "audio", shape: preview.audio_latent_shape(), values: std.mem.replace(mut tr.samples.audio,[]) },
+        h3file.F32Tensor { name: "audio_velocity", shape: preview.audio_latent_shape(), values: std.mem.replace(mut tr.pending_audio,[]) },
+        h3file.F32Tensor { name: "context", shape: [prompt.len()/width,width], values: prompt.to_vec() }
+    ]
+    for t in tensors { finite_draft(t.name,t.values)? }
+    h3file.create_f32(path,tensors,fields)?
+    // Case and Unicode aliases may only become visible after publication.
+    // Never unlink a published name. It may already have been replaced.
+    try { h3cli.check_draft_output(path,o.out)? } catch {
+        h3cli.Error { message } => fail h3graph.Problem { message: "published draft at $path but cannot write preview: $message" }
+    }
+    tr.samples.video = std.mem.replace(mut tensors[0].values,[])
+    tr.samples.audio = std.mem.replace(mut tensors[1].values,[])
+    h3sampler.euler_step(mut tr.samples.audio,tensors[2].values,grid.audio[o.draft_steps-1],0.0)
+}

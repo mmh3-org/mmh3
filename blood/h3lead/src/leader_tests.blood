@@ -44,7 +44,15 @@ priv fn test_dit(path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Ma
     h3file.write_f32(path,tensors,[])?
 }
 
-priv layer TestWorker(digest: u64, capabilities: u32, decline: bool, backend: u8, expected: u8): h3net.Model {
+@derive(Copy)
+priv struct FixtureStep {
+    steps: u32 = 1
+    step: u32 = 0
+    tokens: u32 = 19
+    video: u64 = 192
+}
+
+priv layer TestWorker(digest: u64, capabilities: u32, decline: bool, backend: u8, expected: u8, slot: FixtureStep): h3net.Model {
     fn select(device: u32, consistent: bool) -> h3wire.Welcome {
         assert device == 0 && consistent
         h3wire.Welcome {
@@ -90,9 +98,9 @@ priv layer TestWorker(digest: u64, capabilities: u32, decline: bool, backend: u8
 
     fn open(request: h3wire.OpenSession, context: [u8]) -> Vec<h3wire.PeerLink> {
         assert request.precision == expected
-        assert request.rank == 0 && request.ranks == 1 && request.steps == 1
+        assert request.rank == 0 && request.ranks == 1 && request.steps == slot.steps
         assert request.checkpoint.role == "dit.h3" && request.checkpoint.digest == digest
-        assert request.processes == [10] && request.shard[0].tokens == [0,19]
+        assert request.processes == [10] && request.shard[0].tokens == [0,slot.tokens]
         assert context.len() == 5120*4+1 && context[3] == 63 && context[5120*4] == 1
         []
     }
@@ -104,9 +112,9 @@ priv layer TestWorker(digest: u64, capabilities: u32, decline: bool, backend: u8
     fn join(table: h3wire.SessionTable) { assert table.regions.is_empty() }
 
     fn step(request: h3wire.StepShard, latents: [u8]) -> h3net.Output<h3wire.VelocityPart> {
-        assert request.step == 0 && latents.len() == 4*(192+512)
+        assert request.step == slot.step && latents.len() == 4*(slot.video+512)
         h3net.Output {
-            value: h3wire.VelocityPart { first_row: 0, last_row: 19, video_values: 192, audio_values: 512 },
+            value: h3wire.VelocityPart { first_row: 0, last_row: slot.tokens, video_values: slot.video, audio_values: 512 },
             payload: Vec.filled<u8>(latents.len(),0),
         }
     }
@@ -120,7 +128,7 @@ priv fn run_fixture(o: h3cli.Options)
     let shape = dimensions(o)?
     let plan = session_plan(o)?
     let .Some(context) = remote_prompt(.Alternatives,o,[7])? else { fail h3graph.Problem { message: "missing fixture encoder" } }
-    let samples = sample_remote(o,plan,shape,context)?
+    let samples = sample_remote(o,plan,shape,context,.None)?
     let .Some(frames) = remote_video(.Alternatives,o,shape,samples.video)? else { fail h3graph.Problem { message: "missing fixture video" } }
     assert frames.body[frames.position..].len() == 7680 && frames.body[frames.position] == 128
     let .Some(audio) = remote_audio(.Alternatives,o,shape.audio_frames,samples.audio)? else { fail h3graph.Problem { message: "missing fixture audio" } }
@@ -174,12 +182,63 @@ priv fn check_leader(with_spares: bool, precision: u8)
                 h3wire.ATTENTION_INT8_FP8 => h3wire.CAPABILITY_INT8_FP8
                 _ => 0u32
             }
-            provide { TestWorker(digest,caps|flags,decline,backend,precision) } {
+            provide { TestWorker(digest,caps|flags,decline,backend,precision,FixtureStep {}) } {
                 let served: Option<()> = try h3net.serve_one(listener,"",2097152)
                 assert served.is_some()
             }
         }
         assert std.tasks.Task.join_ok(move client)
+    }
+}
+
+test "the leader stops after the draft session and resumes at a full-size worker without a text encoder" {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), SocketRoute, h3numeric.HostMath, h3server.Status.Silent } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dit = temp.join("dit.safetensors")?
+        let path = temp.join("draft.safetensors")?
+        test_dit(dit)?
+        let digest = identify(dit)?.0
+        let listener = h3net.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close(move listener)?
+        let port = std.sys.Net.local_port(listener)?
+        let base: Vec<str> = ["--worker","127.0.0.1:$port","--worker-units","steps,video,audio","--consistent","--dit",dit,
+            "--out","result.mp4","--steps","2","--draft-steps","1","--width","64","--height","64","--frames","5"]
+        let args = base.clone()
+        let saved = temp.join("prompt.safetensors")?
+        h3file.write_f32(saved,[h3file.F32Tensor { name: "context", shape: [1,5120], values: Vec.filled<f32>(5120,1.0) }],[])?
+        args.append_move(["--context",saved,"--save-draft",path.clone(),"--ffmpeg"])
+        let bad = args[0..args.len()-1].to_vec()
+        bad.append_move(["--latent-upscaler",temp.join("missing")?,"--ffmpeg"])
+        let parsed = h3cli.parse("generate",bad)?
+        assert (try resolve_remote(move parsed)).is_err()
+        let save = resolve_remote(h3cli.parse("generate",args)?)?
+        let full = dimensions(save)?
+        let plan = session_plan(save)?
+        let prompt = remote_context(save,".")?
+        scope {
+            let client = fork { let r: Option<Samples> = try sample_remote(save,plan,full,prompt,.None); move r }
+            provide { TestWorker(digest,14,false,h3wire.BACKEND_METAL,h3wire.ATTENTION_DEFAULT,FixtureStep { steps: 2 }) } {
+                let served: Option<()> = try h3net.serve_one(listener,"",2097152)
+                assert served.is_some()
+            }
+            let .Some(preview) = std.tasks.Task.join_ok(move client) else { fail std.Malformed { at: 0 } }
+            assert preview.video.len() == 192 && preview.audio.len() == 512 && output_shape(save,full)?.width == 32
+        }
+        base.append_move(["--resume-draft",path.clone(),"--ffmpeg"])
+        let resume = resolve_remote(h3cli.parse("generate",base)?)?
+        let (context,tr) = read_draft(path,resume,full,plan.sources)?
+        assert context == prompt
+        scope {
+            let client = fork { let r: Option<Samples> = try sample_remote(resume,plan,full,context,.Some(tr.clone())); move r }
+            let slot = FixtureStep { steps: 2, step: 1, tokens: 25, video: 768 }
+            provide { TestWorker(digest,14,false,h3wire.BACKEND_METAL,h3wire.ATTENTION_DEFAULT,slot) } {
+                let served: Option<()> = try h3net.serve_one(listener,"",2097152)
+                assert served.is_some()
+            }
+            let .Some(output) = std.tasks.Task.join_ok(move client) else { fail std.Malformed { at: 1 } }
+            assert output.video.len() == 768 && output.audio.len() == 512 && output_shape(resume,full)?.width == 64
+        }
     }
 }
 
@@ -257,13 +316,13 @@ test "an incompatible second CUDA rank prevents a session on the first" {
         let capable = steps | h3wire.CAPABILITY_EXPLICIT_BF16 | h3wire.CAPABILITY_INT8_FP8
         scope {
             let first = fork {
-                provide { TestWorker(0,capable,false,h3wire.BACKEND_CUDA,255) } {
+                provide { TestWorker(0,capable,false,h3wire.BACKEND_CUDA,255,FixtureStep {}) } {
                     let served: Option<()> = try h3net.serve_one(current,"",2097152)
                     served.is_some()
                 }
             }
             let second = fork {
-                provide { TestWorker(0,steps,false,h3wire.BACKEND_CUDA,255) } {
+                provide { TestWorker(0,steps,false,h3wire.BACKEND_CUDA,255,FixtureStep {}) } {
                     let served: Option<()> = try h3net.serve_one(legacy,"",2097152)
                     served.is_some()
                 }
@@ -278,7 +337,7 @@ test "an incompatible second CUDA rank prevents a session on the first" {
             ] {
                 o.attention_precision = name.clone()
                 let refused = try {
-                    let _ = sample_on(mut peers,o,plan,shape,prompt,Conditions {},{ current,move latent =>
+                    let _ = sample_on(mut peers,o,plan,shape,prompt,Conditions {},.None,{ current,move latent =>
                         try resize_draft(current,move latent)
                     })?
                     false
@@ -330,7 +389,7 @@ test "the last live diffusion worker can decode audio without reconnecting to th
                 data is .Some(.Some(samples)) && samples.len() == 12800
             }
             for decline in [true,false] {
-                provide { h3rdma.Native, TestWorker(0,12,decline,h3wire.BACKEND_METAL,h3wire.ATTENTION_DEFAULT) } {
+                provide { h3rdma.Native, TestWorker(0,12,decline,h3wire.BACKEND_METAL,h3wire.ATTENTION_DEFAULT,FixtureStep {}) } {
                     let served: Option<()> = try h3net.serve_one(listener,"",2097152)
                     assert served.is_some()
                 }
@@ -341,7 +400,7 @@ test "the last live diffusion worker can decode audio without reconnecting to th
 }
 
 test "an exhausted video decoder and a rejected handshake are errors in either application" {
-    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), TestWorker(0,15,true,h3wire.BACKEND_METAL,h3wire.ATTENTION_DEFAULT) } {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), TestWorker(0,15,true,h3wire.BACKEND_METAL,h3wire.ATTENTION_DEFAULT,FixtureStep {}) } {
         let listener = h3net.listen(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close(move listener)?
         let address = "127.0.0.1:${std.sys.Net.local_port(listener)?}"

@@ -380,3 +380,57 @@ test "CUDA INT8 and FP8 attention accept automatic and explicit local video atte
     assert (try graph_precision(o,"metal",true)).is_err()
     assert (try graph_precision(o,"cuda",false)).is_err()
 }
+
+test "draft files require a single video and supply the prompt only on resume" {
+    let save = parse("generate",["--out","v.mp4","--context","c","--draft-steps","1","--save-draft","d"])?
+    assert save.draft_file is .Save(path) && path == "d"
+    let resume = parse("generate",["--out","v.mp4","--resume-draft","d","--draft-steps","1"])?
+    assert resume.draft_file is .Resume(path) && path == "d"
+    assert invalid("generate",["--draft-steps","1","--resume-draft","d"])
+    assert rejected("generate",["--out","v.mp4","--context","c","--resume-draft","d","--draft-steps","1"])
+    assert rejected("generate",["--out","v.mp4","--resume-draft","d","--save-draft","e","--draft-steps","1"])
+    assert rejected("generate",["--out","v.mp4","--resume-draft","d"])
+    assert rejected("generate",["--out","v-{seed}.mp4","--seeds","1,2","--resume-draft","d","--draft-steps","1"])
+    assert rejected("generate",["--out","v-{seed}.mp4","--seeds","1,2","--prompt","a","--save-draft","d","--draft-steps","1"])
+    assert invalid("generate",["--save-draft","d"])
+    assert invalid("generate",["--save-draft","","--draft-steps","1"])
+    assert invalid("image",["--save-draft","d","--draft-steps","1"])
+    assert invalid("image",["--resume-draft","d","--draft-steps","1"])
+}
+
+test "saving a preview checks its decoder before sampling" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("draft")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let o = parse("generate",["--models",dir.clone(),"--out","$dir/out.mp4","--context","c","--draft-steps","1",
+            "--save-draft","$dir/checkpoint","--video-vae","$dir/decoder"])?
+        assert (try resolve_models(o.clone())).is_err()
+        std.sys.write_text("$dir/decoder","fixture")?
+        let resolved = resolve_models(move o)?
+        assert resolved.video_vae == "$dir/decoder"
+    }
+}
+
+test "the draft and video must have distinct destinations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("draft")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let o = parse("generate",["--out","$dir/v.mp4","--prompt","p","--draft-steps","1","--save-draft","$dir/d"])?
+        check_destinations(o)?
+        let same = parse("generate",["--out","$dir/v.mp4","--prompt","p","--draft-steps","1","--save-draft","$dir/./v.mp4"])?
+        assert unsafe_destinations(same)
+        let resume = parse("generate",["--out","$dir/v.mp4","--draft-steps","1","--resume-draft","$dir/d"])?
+        assert unsafe_destinations(resume)
+        std.sys.write_text("$dir/d","preserve")?
+        assert unsafe_destinations(o)
+        check_destinations(resume)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/d"),std.path.OsPath.from_str("$dir/v.mp4"))?
+        assert unsafe_destinations(resume)
+        std.sys.Fs.remove("$dir/v.mp4")?
+        std.sys.Fs.symlink("d","$dir/v.mp4")?
+        assert unsafe_destinations(resume)
+        assert std.sys.Fs.read_text("$dir/d")? == "preserve"
+    }
+}

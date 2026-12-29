@@ -71,6 +71,37 @@ With automatic sizing, a large temporary can reuse up to twice its logical size
 if the working set has space for the extra capacity after all retained and
 incoming weights.
 
+## Save a preview and finish it later
+
+The [draft workflow](../docs/draft-steps.md#preview-and-resume) lets you inspect a
+preview before committing to the remaining steps. Both CLIs use the same
+`mmh3-draft-v1` file. For example, with the video VAE and the two-step DWD patch
+installed, you can save in Blood and finish with either Blood or Rust.
+
+```sh
+set -- --models models --width 640 --height 384 --frames 73 --seed 17 \
+  --schedule pih3 --steps 2 --dwd minimax_h3_pih3_2step_dwd.safetensors \
+  --attention sol --sparse-start 0 --sparse-min-tokens 0 --draft-steps 1 --draft-mode both
+blood/build/mmh3-blood generate "$@" --prompt 'A red boat drifts down a river.' \
+  --save-draft boat.safetensors --out preview.mp4
+blood/build/mmh3-blood generate "$@" --resume-draft boat.safetensors --out final.mp4
+```
+
+The preview shows all 73 frames at 320 × 192 and may contain artefacts.
+Resuming skips the text encoder and the first step. It enlarges the clean
+prediction and finishes at 640 × 384. Keep the same precision, attention
+settings and models to reproduce an uninterrupted run **with the same draft**.
+Draft steps can change the result compared with running every step at full size.
+
+Keep the checkpoint private. It contains the prompt embeddings, clean video
+prediction, noisy audio, audio velocity and random state. Saving requires a new
+path and publishes the file before decoding the preview. If decoding fails
+or the two paths turn out to name the same file after publication, the CLI
+stops and keeps the checkpoint. Resume with a different output path.
+The CLI checks the seed,
+dimensions, schedule, sampler, draft settings and sampled model identifiers.
+It reads model paths from your command. File options are unavailable over HTTP.
+
 ## CUDA attention
 
 Use `--attention-precision bf16` to run the denoiser and its token
@@ -146,6 +177,9 @@ weights. Keep those files available to the leader and the workers running the st
 The leader tokenises the prompt using the repository under `MMH3_ROOT` (the current
 directory by default). A worker runs the text encoder. A saved `--context` replaces
 both operations. The leader updates the latents and can resize a draft on the CPU.
+For a spatial draft, the leader can save a preview before enlargement or resume
+from a checkpoint without a text worker. Use the default bilinear enlargement
+when resuming on the CPU. Temporal drafts require local diffusion steps.
 Workers return the decoded frames and stereo samples. The leader needs FFmpeg on
 `PATH` to write the video. Put `--ffmpeg` last, followed by any encoder options.
 

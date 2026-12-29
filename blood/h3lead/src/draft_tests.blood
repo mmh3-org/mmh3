@@ -1,0 +1,240 @@
+namespace h3lead
+
+test "a saved boundary resumes like an uninterrupted redraw on all video grids" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        test_dit("$dir/dit")?
+        let o = h3cli.Options { command: "generate", out: "$dir/out", dit: "$dir/dit", steps: 4,
+            schedule: "pih3", draft_steps: 2, width: 64, height: 64, frames: 22, seed: 17 }
+        let prompt = Vec.filled<f32>(2*CONTEXT_WIDTH,-0.5)
+        prompt[0] = 1.0
+        let full = dimensions(o)?
+        let grid = video_schedule(o)?
+        for rule in ["euler","renoise"] {
+            for (key,mode) in [("spatial",h3cli.DraftMode.Spatial),("temporal",.Temporal),("both",.Both)] {
+                o.draft_mode = mode
+                o.sampler = rule.clone()
+                o.draft_file = .None
+                let path = "$dir/$key-$rule.st"
+                let initial = initial_shape(o,full)?
+                let a = Trajectory.start(o.seed,initial)
+                let v = Vec.filled<f32>(a.samples.video.len(),0.25)
+                let u = Vec.filled<f32>(a.samples.audio.len(),-0.5)
+                let cfg = setting(o,grid,0,1,false)?
+                a.apply_velocity(o,initial,cfg,grid,0,v,u,{ s,move x => try resize_draft(s,move x) })?
+                let b = a.clone()
+                let original = b.samples.audio.clone()
+                let state = b.rng.checkpoint()
+                let last = setting(o,grid,1,1,false)?
+                a.apply_velocity(o,initial,last,grid,1,v,u,{ s,move x => try resize_draft(s,move x) })?
+                o.draft_file = .Save(path.clone())
+                assert first_step(o) == 0 && end_step(o,4) == 2
+                b.apply_velocity(o,initial,last,grid,1,v,u,{ _,move _ => .Err(h3graph.Problem { message: "must not enlarge a preview" }) })?
+                assert b.samples.audio == original && b.rng.checkpoint() == state
+                let model = session_plan(o)?.sources
+                if key == "both" && rule == "euler" {
+                    let late = o.clone()
+                    let copy = b.clone()
+                    let target = "$dir/late.st"
+                    late.draft_file = .Save(target.clone())
+                    late.out = "$dir/movie.mp4"
+                    h3cli.check_destinations(late)?
+                    std.sys.Fs.symlink("late.st",late.out)?
+                    let err = try {
+                        copy.save_preview(late,full,grid,prompt,model)?
+                        ""
+                    } catch {
+                        h3graph.Problem { message } => message
+                        _ => ?
+                    }
+                    assert err == "published draft at $target but cannot write preview: the draft and output share a file"
+                    let (saved,held) = read_draft(target,o,full,model)?
+                    assert saved == prompt && held.rng.checkpoint() == state
+                }
+                b.save_preview(o,full,grid,prompt,model)?
+                assert b.samples.audio != original && b.rng.checkpoint() == state
+                assert output_shape(o,full)?.latent_frames == full.latent_frames
+                assert output_shape(o,full)?.width == (if key == "temporal" { 64 } else { 32 })
+                o.draft_file = .Resume(path.clone())
+                assert first_step(o) == 2 && end_step(o,4) == 4
+                let (ctx,draft) = read_draft(path,o,full,model)?
+                assert ctx == prompt && draft.samples.audio == original && draft.pending_audio == u
+                assert draft.samples.video == b.samples.video && draft.rng.checkpoint() == state
+                let c = Trajectory.begin(o.seed,o,initial,grid,.Some(move draft),{ s,move x => try resize_draft(s,move x) })?
+                assert a.samples.video == c.samples.video && a.samples.audio == c.samples.audio
+                assert a.rng.checkpoint() == c.rng.checkpoint() && c.pending_audio.is_empty()
+                o.seed += 1
+                assert draft_error(path,o,full)? == "draft seed does not match this generation"
+                o.seed -= 1
+                o.shift_video += 1.0
+                assert draft_error(path,o,full)? == "draft video_schedule does not match this generation"
+                o.shift_video -= 1.0
+            }
+        }
+    }
+}
+
+test "the retained descriptors follow the plan when a symlink switches and switches back" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let file = "$dir/dit"
+        test_dit("$dir/original")?
+        std.sys.write_text("$dir/other","replacement")?
+        std.sys.Fs.symlink("original",file)?
+        let o = h3cli.Options { command: "generate", dit: file.clone(), out: "test.mp4" }
+        let graph = h3graph.Graph.new()
+        let kept = Vec.new_linear<std.os.Fd>()
+        defer kept.drain_with({ move fd => std.sys.Fs.close_quiet(move fd) })
+        let plan = bind_transformer(mut graph,o,0,{ id,move fd =>
+            assert id == kept.len()
+            kept.push_linear(move fd)
+            .Ok(())
+        })?
+        assert kept.len() == 1
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.symlink("other",file)?
+        let input = h3file.F32Tensor { name: "context", shape: [2,2560], values: Vec.filled<f32>(5120,1.0) }
+        h3file.write_f32("$dir/context",[move input],[])?
+        let rejected: Option<Vec<f32>> = try plan.sources.context("$dir/context")
+        assert rejected.is_none()
+        let header = h3file.read_header(kept[0])?
+        let source = std.sys.Fs.stat_fd(kept[0])?
+        assert same_version(source,plan.sources.versions[0].1)
+        assert fingerprint(kept[0],header,source)? == plan.sources.digest
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.symlink("original",file)?
+        plan.sources.verify()?
+    }
+}
+
+test "a replaced model or adapter invalidates the captured draft sources" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let path = "$dir/draft"
+        let o = h3cli.Options { command: "generate", out: "$dir/preview.mp4", dit: "$dir/dit",
+            patch: "$dir/patch", lora: "$dir/lora", steps: 2, schedule: "uniform", width: 64, height: 64,
+            frames: 5, draft_steps: 1, draft_file: .Save(path.clone()) }
+        test_dit(o.dit)?
+        for (file,key) in [(o.patch.clone(),"blocks.0.norm1.weight"),(o.lora.clone(),"blocks.0.attn.q_norm.weight")] {
+            let tensor = h3file.F32Tensor { name: "diffusion_model.$key", shape: [8], values: Vec.filled<f32>(8,2.0) }
+            h3file.write_f32(file,[move tensor],[])?
+        }
+        let shape = dimensions(o)?
+        let grid = video_schedule(o)?
+        for file in [o.dit.clone(),o.patch.clone(),o.lora.clone()] {
+            let model = session_plan(o)?.sources
+            model.verify()?
+            let old = "$dir/original"
+            std.sys.Fs.rename(file,old)?
+            std.sys.write_text(file,"replaced")?
+            let tr = Trajectory.start(o.seed,initial_shape(o,shape)?)
+            let err = try {
+                tr.save_preview(o,shape,grid,[],model)?
+                ""
+            } catch {
+                h3graph.Problem { message } => message
+                _ => ?
+            }
+            assert err == "a draft model changed during generation"
+            assert !std.sys.Fs.exists(path)?
+            std.sys.Fs.rename(old,file)?
+        }
+    }
+}
+
+priv fn draft_error(path: str, o: h3cli.Options, full: h3layout.GenerationShape) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    try {
+        let _ = read_draft(path,o,full,session_plan(o)?.sources)?
+        ""
+    } catch {
+        h3graph.Problem { message } => message
+        _ => ?
+    }
+}
+
+test "a damaged draft cannot supply a random stream, change the tensor grid or inject non-finite values" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let path = "$dir/in.st"
+        let o = h3cli.Options { command: "generate", out: "$dir/out", dit: "$dir/dit", steps: 2,
+            draft_steps: 1, schedule: "uniform", width: 64, height: 64, frames: 5, seed: 17, draft_file: .Resume(path.clone()) }
+        test_dit(o.dit)?
+        let shape = dimensions(o)?
+        let model = session_plan(o)?.sources
+        let width = model.width
+        let fields = draft_fields(o,shape,video_schedule(o)?,model)
+        let tensors: Vec<h3file.F32Tensor> = [
+            h3file.F32Tensor { name: "context", shape: [1,width], values: Vec.filled<f32>(width,0.0) },
+            h3file.F32Tensor { name: "video", shape: [24,2,2,2], values: Vec.filled<f32>(192,0.0) },
+            h3file.F32Tensor { name: "audio", shape: [32,2,8], values: Vec.filled<f32>(512,0.0) }
+        ]
+        fields.push(("noise","0 0 0 0"))
+        h3file.write_f32(path,tensors,fields)?
+        assert draft_error(path,o,shape)? == "invalid draft noise state"
+        fields[fields.len()-1] = ("noise","1 2 3 4 9218868437227405311")
+        h3file.write_f32(path,tensors,fields)?
+        assert draft_error(path,o,shape)? == "invalid draft noise state"
+        fields[fields.len()-1] = ("noise","1 2 3 4")
+        h3file.write_f32(path,tensors,fields)?
+        assert draft_error(path,o,shape)? == "missing draft audio_velocity"
+        tensors.push(h3file.F32Tensor { name: "audio_velocity", shape: [32,2,8], values: Vec.filled<f32>(512,0.0) })
+        for j in 0..tensors.len() {
+            let n = tensors[j].values.len()
+            let dims = std.mem.replace(mut tensors[j].shape,[n,1])
+            let name = tensors[j].name.clone()
+            h3file.write_f32(path,tensors,fields)?
+            assert draft_error(path,o,shape)? == "invalid draft $name"
+            tensors[j].shape = move dims
+            tensors[j].values[0] = std.f32.from_bits(0x7f800000)
+            h3file.write_f32(path,tensors,fields)?
+            assert draft_error(path,o,shape)? == "non-finite draft $name"
+            tensors[j].values[0] = 0.0
+        }
+        h3file.write_f32(path,tensors,fields)?
+        assert draft_error(path,o,shape)?.is_empty()
+    }
+}
+
+test "resident file offsets and Veda replacements follow the order of the bound sources" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let o = h3cli.Options { command: "generate", out: "", dit: "$dir/dit", patch: "$dir/patch",
+            attention: "veda", veda_predictor: "$dir/predictor", lora: "$dir/lora", lora_strength: 1.0 }
+        test_dit(o.dit)?
+        let patch = h3file.F32Tensor { name: "diffusion_model.blocks.0.norm1.weight", shape: [8], values: Vec.filled<f32>(8,2.0) }
+        h3file.write_f32(o.patch,[move patch],[])?
+        let fields: Vec<(str,str)> = [("format","miowtion-veda-predictor-v1"),("dtype","float8_e4m3fn"),
+            ("head_dim","128"),("num_layers","1"),("num_heads","1"),("keep_ratio","0.1"),
+            ("plans","{\"a\":{\"grid\":[8,16,32],\"shapes\":[\"8x4x4\"],\"head_shape\":[[0]]}}")]
+        let q = h3file.F32Tensor { name: "layers.0.proj_q.__scale", shape: [1], values: [1.0] }
+        let k = h3file.F32Tensor { name: "layers.0.proj_k.__scale", shape: [1], values: [2.0] }
+        h3file.write_f32(o.veda_predictor,[move q,move k],fields)?
+        let lora = h3file.F32Tensor { name: "diffusion_model.veda.layers.0.proj_q.__scale", shape: [1], values: [3.0] }
+        h3file.write_f32(o.lora,[move lora],[])?
+        let graph = h3graph.Graph.new()
+        let kept = Vec.new_linear<std.os.Fd>()
+        defer kept.drain_with({ move fd => std.sys.Fs.close_quiet(move fd) })
+        let plan = bind_transformer(mut graph,o,7,{ id,move fd =>
+            assert id == 7+kept.len()
+            kept.push_linear(move fd)
+            .Ok(())
+        })?
+        assert kept.len() == 4 && plan.sources.versions.len() == 4 && plan.sources.adapters.len() == 2
+        for i in 0..kept.len() { assert same_version(std.sys.Fs.stat_fd(kept[i])?,plan.sources.versions[i].1) }
+        assert graph.spec("condition_proj.weight")?.file == 7
+        assert graph.spec("blocks.0.norm1.weight")?.file == 8
+        assert graph.spec("veda.layers.0.proj_k.__scale")?.file == 9
+        assert graph.spec("veda.layers.0.proj_q.__scale")?.file == 10
+    }
+}

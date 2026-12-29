@@ -1,33 +1,70 @@
 namespace h3lead
 
-struct SessionPlan { model: Model, gated: bool, digest: u64, adapters: Vec<h3wire.Adapter> }
+pub struct SessionPlan { model: Model, gated: bool, sources: DraftModel }
+
+pub fn bind_transformer(mut graph: h3graph.Graph, o: h3cli.Options, first: u64,
+    keep: (u64,move std.os.Fd) -> Result<(),h3graph.Problem> from { keep }) -> SessionPlan
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    if first > std.u64.MAX-4 { fail h3graph.Problem { message: "too many checkpoint files" } }
+    let base = Source.open(o.dit)?
+    let (tables,digest) = {
+        errdefer Source.close(move base)
+        (base_tables(mut graph,base.fd,base.header,first)?,base.fingerprint()?)
+    }
+    let versions: Vec<(str,std.sys.Stat)> = [(o.dit.clone(),base.version)]
+    keep(first,base.into_fd())?
+    let adapters = Vec.new<h3wire.Adapter>()
+    if !o.patch.is_empty() {
+        let patch = Source.open(o.patch)?
+        {
+            errdefer Source.close(move patch)
+            tables.overlay(mut graph,patch.fd,patch.header,first+1,1.0)?
+            versions.push((o.patch.clone(),patch.version))
+            adapters.push(h3wire.Adapter { digest: patch.fingerprint()?, strength: 1.0, mode: h3wire.ADAPTER })
+        }
+        keep(first+1,patch.into_fd())?
+    }
+    let model = Tables.infer(move tables,graph)?
+    if o.attention == "veda" {
+        let id = first+versions.len()
+        let fd = std.sys.Fs.open(o.veda_predictor,.Read)?
+        {
+            errdefer std.sys.Fs.close_quiet(move fd)
+            versions.push((o.veda_predictor.clone(),std.sys.Fs.stat_fd(fd)?))
+            let h = h3file.read_header(fd)?
+            model.plans = h3veda.bundle(h.metadata,model.layers,model.heads)?
+            for t in h.tensors { register(mut graph,"veda.${t.name}",t,id)? }
+        }
+        keep(id,move fd)?
+    }
+    if !o.lora.is_empty() {
+        let lora = Source.open(o.lora)?
+        {
+            errdefer Source.close(move lora)
+            adapter_from(mut graph,lora.header,first+versions.len(),lora.fd,o.lora_strength)?
+            versions.push((o.lora.clone(),lora.version))
+            let mode = if o.lora_mode == "merge" { h3wire.MERGE } else { h3wire.ADAPTER }
+            adapters.push(h3wire.Adapter { digest: lora.fingerprint()?, strength: o.lora_strength, mode })
+        }
+        keep(first+versions.len()-1,lora.into_fd())?
+    }
+    let gated = graph.has("blocks.0.attn.to_gate_compress.weight")
+    let sources = DraftModel { width: model.text_cols, digest, adapters: move adapters, versions: move versions }
+    SessionPlan { model: move model, gated, sources: move sources }
+}
 
 fn session_plan(o: h3cli.Options) -> SessionPlan needs { std.sys.Fs }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     let graph = h3graph.Graph.new()
-    let base = Source.open(o.dit)?
-    defer Source.close(move base)
-    let tables = base_tables(mut graph,base.fd,base.header,0)?
-    let digest = base.fingerprint()?
-    let adapters = Vec.new<h3wire.Adapter>()
-    if !o.patch.is_empty() {
-        let patch = Source.open(o.patch)?
-        defer Source.close(move patch)
-        tables.overlay(mut graph,patch.fd,patch.header,1,1.0)?
-        adapters.push(h3wire.Adapter { digest: patch.fingerprint()?, strength: 1.0, mode: h3wire.ADAPTER })
-    }
-    let model = Tables.infer(move tables,graph)?
-    if !o.lora.is_empty() {
-        let lora = Source.open(o.lora)?
-        defer Source.close(move lora)
-        adapter_from(mut graph,lora.header,2,lora.fd,o.lora_strength)?
-        adapters.push(h3wire.Adapter { digest: lora.fingerprint()?, strength: o.lora_strength, mode: h3wire.ADAPTER })
-    }
-    let gated = graph.has("blocks.0.attn.to_gate_compress.weight")
+    let plan = bind_transformer(mut graph,o,0,{ _,move fd => std.sys.Fs.close_quiet(move fd); .Ok(()) })?
+    require_video(plan.model)?
+    move plan
+}
+
+priv fn require_video(model: Model) fails { h3graph.Problem } {
     if model.video_cols != 96 || model.audio_cols != 32 || model.text_cols != CONTEXT_WIDTH {
         fail h3graph.Problem { message: "incompatible transformer for distributed video" }
     }
-    SessionPlan { model: move model, gated, digest, adapters: move adapters }
 }
 
 priv fn require_cuda_rank(precision: u8, backend: u8, capabilities: u32) fails { h3graph.Problem } {
@@ -79,12 +116,12 @@ fn plan_session(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32]
     for p in peers { speeds.push(usable_speed(p.welcome.speed)) }
     let shard = step_shard(speeds,layout.len(),plan.model.heads,layout.segment(.Text).end)?
     let request = h3wire.OpenSession {
-        checkpoint: h3wire.Checkpoint { role: "dit.h3",digest: plan.digest }, ranks,rank: 0,
+        checkpoint: h3wire.Checkpoint { role: "dit.h3",digest: plan.sources.digest }, ranks,rank: 0,
         video_shape: [24,shape.latent_frames.to_u32(),(shape.height/16).to_u32(),(shape.width/16).to_u32()],
         audio_shape: [32,2,shape.audio_frames.to_u32()],
         context_shape: [(prompt.len()/CONTEXT_WIDTH).to_u32(),CONTEXT_WIDTH.to_u32()],
         shift_video: o.shift_video, shift_audio: o.shift_audio, steps: steps.to_u32(), sparse,
-        precision, conditions: move named, adapters: plan.adapters.clone(), shard: move shard.spans,
+        precision, conditions: move named, adapters: plan.sources.adapters.clone(), shard: move shard.spans,
         run: std.perf.now_ns(), processes: move processes
     }
     (move request, move payload)
@@ -122,7 +159,7 @@ fn combined_step(mut peers: [h3net.Worker], request: h3wire.OpenSession, layout:
     h3shard.assemble_velocity(layout,24,32,sparse,parts)?
 }
 
-pub fn shared_sample(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32], conditions: Conditions,
+pub fn shared_sample(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32], conditions: Conditions, mut resume: Option<Trajectory>, draft: Option<SessionPlan>,
     resize: (h3layout.GenerationShape,move Vec<f32>) -> Result<Vec<f32>,h3graph.Problem> from { resize })
     -> Option<Samples> needs { h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
@@ -134,14 +171,19 @@ pub fn shared_sample(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: 
         if o.remote_cuda_steps() { fail h3graph.Problem { message: "no reachable worker is eligible for CUDA diffusion steps" } }
         return .None
     }
+    if draft is .Some(plan) {
+        require_video(plan.model)?
+        plan.sources.verify()?
+        return .Some(sample_on(mut peers,o,plan,shape,prompt,conditions,resume.take(),resize)?)
+    }
     let plan = session_plan(o)?
-    .Some(sample_on(mut peers,o,plan,shape,prompt,conditions,resize)?)
+    .Some(sample_on(mut peers,o,plan,shape,prompt,conditions,resume.take(),resize)?)
 }
 
 fn sample_on(mut peers: [h3net.Worker], o: h3cli.Options, plan: SessionPlan, shape: h3layout.GenerationShape,
-    prompt: [f32], conditions: Conditions,
+    prompt: [f32], conditions: Conditions, move resume: Option<Trajectory>,
     resize: (h3layout.GenerationShape,move Vec<f32>) -> Result<Vec<f32>,h3graph.Problem> from { resize })
-    -> Samples needs { h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Stdio }
+    -> Samples needs { h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
     if peers.is_empty() { fail h3graph.Problem { message: "no diffusion worker" } }
     if prompt.len() == 0 || prompt.len() % CONTEXT_WIDTH != 0 {
@@ -150,12 +192,12 @@ fn sample_on(mut peers: [h3net.Worker], o: h3cli.Options, plan: SessionPlan, sha
     let grid = schedule(o,plan.model)?
     let initial = initial_shape(o,shape)?
     if initial.timeline.is_some() { fail h3graph.Problem { message: "worker sessions carry no temporal draft positions" } }
-    let tr = Trajectory.start(o.seed,initial)
     if grid.steps() <= o.draft_steps { fail h3graph.Problem { message: "leave at least one step at full resolution" } }
+    let tr = Trajectory.begin(o.seed,o,initial,grid,move resume,resize)?
     try {
         // A session fixes the shape. The sampler and the connections span both resolutions.
-        let start_at = 0u64
-        while start_at < grid.steps() {
+        let start_at = first_step(o)
+        while start_at < end_step(o,grid.steps()) {
             let draft = start_at < o.draft_steps
             let current = if draft { initial } else { shape }
             let stop_at = if draft { o.draft_steps } else { grid.steps() }
@@ -177,5 +219,6 @@ fn sample_on(mut peers: [h3net.Worker], o: h3cli.Options, plan: SessionPlan, sha
         h3net.Remote { message } => fail h3graph.Problem { message }
         _ => ?
     }
+    tr.save_preview(o,shape,grid,prompt,plan.sources)?
     move tr.samples
 }

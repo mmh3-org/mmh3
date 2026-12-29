@@ -4,6 +4,7 @@ pub struct Trajectory {
     seed: u64
     rng: h3sampler.NormalSampler
     samples: Samples
+    pending_audio: Vec<f32> = []
 }
 
 pub fn Trajectory.start(seed: u64, shape: h3layout.GenerationShape) -> Trajectory {
@@ -13,40 +14,70 @@ pub fn Trajectory.start(seed: u64, shape: h3layout.GenerationShape) -> Trajector
     Trajectory { seed, rng, samples: Samples { video: move video, audio: move audio, features: [] } }
 }
 
+pub fn first_step(o: h3cli.Options) -> u64 { if o.draft_file is .Resume(_) { o.draft_steps } else { 0 } }
+pub fn end_step(o: h3cli.Options, steps: u64) -> u64 { if o.draft_file is .Save(_) { o.draft_steps } else { steps } }
+
+priv fn sampler(o: h3cli.Options) -> h3sampler.Sampler {
+    if o.sampler == "renoise" { .Renoise } else { .Euler }
+}
+
+pub fn Trajectory.begin(seed: u64, o: h3cli.Options, initial: h3layout.GenerationShape, grid: h3sampler.Schedule,
+    move resume: Option<Trajectory>,
+    resize: (h3layout.GenerationShape,move Vec<f32>) -> Result<Vec<f32>,h3graph.Problem> from { resize }) -> Trajectory
+    fails { h3graph.Problem } {
+    if !(o.draft_file is .Resume(_)) { return Trajectory.start(seed,initial) }
+    let .Some(tr) = move resume else { fail h3graph.Problem { message: "missing draft state" } }
+    if o.draft_steps == 0 || o.draft_steps >= grid.steps() || tr.seed != seed || tr.pending_audio.len() != tr.samples.audio.len() {
+        fail h3graph.Problem { message: "invalid draft boundary" }
+    }
+    let velocity = std.mem.replace(mut tr.pending_audio,[])
+    tr.restart(o,initial,grid,velocity,resize)?
+    move tr
+}
+
 pub fn Trajectory.apply_velocity(mut tr: Trajectory, o: h3cli.Options, shape: h3layout.GenerationShape,
     cfg: Step, grid: h3sampler.Schedule, i: u64, video: [f32], audio: [f32],
     resize: (h3layout.GenerationShape,move Vec<f32>) -> Result<Vec<f32>,h3graph.Problem> from { resize })
     fails { h3graph.Problem } {
-    let rule: h3sampler.Sampler = if o.sampler == "renoise" { .Renoise } else { .Euler }
     if (!cfg.dwd && video.len() != tr.samples.video.len()) || audio.len() != tr.samples.audio.len() {
         fail h3graph.Problem { message: "velocity does not match the sampling grid" }
     }
-    if !cfg.dwd {
-        if i + 1 == o.draft_steps {
-            tr.samples.video = redraw(shape,o.draft_mode != .Temporal,cfg,tr.samples.video,video,mut tr.rng,resize)?
-        } else {
-            h3sampler.advance(rule,i,grid.video,mut tr.samples.video,video,mut tr.rng)
+    if !cfg.dwd && i + 1 == o.draft_steps {
+        for j in 0..video.len() { tr.samples.video[j] -= cfg.sigma * video[j] }
+        if shape.timeline is .Some(t) {
+            let plane = (shape.height/16)*(shape.width/16)
+            tr.samples.video = t.expand(tr.samples.video,plane) ?? fail h3graph.Problem { message: "invalid temporal draft latent" }
         }
+        if o.draft_file is .Save(_) {
+            // The preview ends at zero noise. Resuming needs the original audio before that step.
+            tr.pending_audio = audio.to_vec()
+            return
+        }
+        tr.restart(o,shape,grid,audio,resize)?
+        return
     }
+    let rule = sampler(o)
+    if !cfg.dwd { h3sampler.advance(rule,i,grid.video,mut tr.samples.video,video,mut tr.rng) }
     if shape.audio_frames > 0 { h3sampler.advance(rule,i,grid.audio,mut tr.samples.audio,audio,mut tr.rng) }
 }
 
-fn redraw(shape: h3layout.GenerationShape, spatial: bool, cfg: Step, latent: [f32], velocity: [f32],
-    mut rng: h3sampler.NormalSampler, resize: (h3layout.GenerationShape,move Vec<f32>) -> Result<Vec<f32>,h3graph.Problem> from { resize }) -> Vec<f32>
+priv fn Trajectory.restart(mut tr: Trajectory, o: h3cli.Options, shape: h3layout.GenerationShape, grid: h3sampler.Schedule,
+    audio: [f32], resize: (h3layout.GenerationShape,move Vec<f32>) -> Result<Vec<f32>,h3graph.Problem> from { resize })
     fails { h3graph.Problem } {
-    if latent.len() != velocity.len() { fail h3graph.Problem { message: "invalid draft velocity" } }
-    let clean = Vec.with_capacity<f32>(latent.len())
-    for i in 0..latent.len() { clean.push(latent[i] - cfg.sigma * velocity[i]) }
-    let expanded = shape
-    if shape.timeline is .Some(t) {
-        let plane = (shape.height/16)*(shape.width/16)
-        clean = t.expand(clean,plane) ?? fail h3graph.Problem { message: "invalid temporal draft latent" }
-        expanded = h3layout.GenerationShape { latent_frames: t.full_frames, timeline: .None, ..shape }
+    if o.draft_mode != .Temporal {
+        let expanded = shape
+        if shape.timeline is .Some(t) {
+            expanded = h3layout.GenerationShape { latent_frames: t.full_frames, timeline: .None, ..shape }
+        }
+        let clean = std.mem.replace(mut tr.samples.video,[])
+        tr.samples.video = resize(expanded,move clean)?
     }
-    let pixels = if spatial { resize(expanded,move clean)? } else { move clean }
-    let fresh = rng.samples(pixels.len())
-    for i in 0..pixels.len() { pixels[i] = (1.0 - cfg.next) * pixels[i] + cfg.next * fresh[i] }
-    pixels
+    let next = grid.video[o.draft_steps]
+    let fresh = tr.rng.samples(tr.samples.video.len())
+    for j in 0..fresh.len() { tr.samples.video[j] = (1.0-next)*tr.samples.video[j] + next*fresh[j] }
+    if shape.audio_frames > 0 {
+        h3sampler.advance(sampler(o),o.draft_steps-1,grid.audio,mut tr.samples.audio,audio,mut tr.rng)
+    }
 }
 
 test "temporal redraw restores the full grid before resizing and drawing video and audio noise" {

@@ -89,3 +89,9 @@ test "a video can take an uploaded context as its only prompt source" {
         }
     }
 }
+
+test "multipart requests cannot open or publish draft checkpoints" {
+    for flag in ["save-draft","resume-draft"] {
+        assert !allowed(flag,false) && !allowed(flag,true)
+    }
+}

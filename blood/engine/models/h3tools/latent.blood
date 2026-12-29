@@ -4,7 +4,7 @@ fn options(args: [str]) -> h3cli.Options fails { h3cli.Error } {
     let input = Vec.new<str>()
     for arg in args {
         match arg {
-            "--ffmpeg" | "--dwd" | "--seeds" | "--batch-size" | "--save-latent" | "--save-context" =>
+            "--ffmpeg" | "--dwd" | "--seeds" | "--batch-size" | "--save-latent" | "--save-context" | "--save-draft" | "--resume-draft" =>
                 fail h3cli.Error { message: "$arg is unavailable for latent output" }
             _ => input.push(arg.clone())
         }
