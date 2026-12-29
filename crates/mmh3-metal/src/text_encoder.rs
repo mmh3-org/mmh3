@@ -17,6 +17,7 @@ use mmh3_core::{
     vision::VisionPrompt,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
@@ -262,16 +263,16 @@ impl MetalTextEncoder {
         let w = &self.weights;
         let (file, offset, dtype) = &self.embedding;
         let row_bytes = self.hidden * dtype.size_in_bytes();
-        let mut rows = vec![0; ids.len() * row_bytes];
-        for (&id, row) in ids.iter().zip(rows.chunks_exact_mut(row_bytes)) {
+        let (unique, order) = embedding_rows(ids);
+        let mut rows = vec![0; unique.len() * row_bytes];
+        for (&id, row) in unique.iter().zip(rows.chunks_exact_mut(row_bytes)) {
             file.read_exact_at(row, offset + (id as usize * row_bytes) as u64)?;
         }
         let table = Weight {
             buffer: w.device.alloc(rows.len(), Some(&rows))?,
-            shape: vec![ids.len(), self.hidden],
+            shape: vec![unique.len(), self.hidden],
             dtype: *dtype,
         };
-        let order: Vec<u32> = (0..ids.len() as u32).collect();
         w.embedding_of(&table, &order)
     }
 
@@ -486,9 +487,40 @@ impl MetalTextEncoder {
     }
 }
 
+// Picture placeholders can repeat one token thousands of times. Read each row once and
+// let the existing embedding gather restore the positions, including the placeholders.
+fn embedding_rows(ids: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let mut indices = HashMap::new();
+    let mut unique = Vec::new();
+    let mut order = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let row = indices.entry(id).or_insert_with(|| {
+            let index = unique.len() as u32;
+            unique.push(id);
+            index
+        });
+        order.push(*row);
+    }
+    (unique, order)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedding_gather_restores_every_token_in_prompt_order() {
+        for (ids, rows) in [
+            (vec![9, 8, 2], vec![9, 8, 2]),
+            (vec![7, 0, 7, 7, 2, 0], vec![7, 0, 2]),
+            (vec![42; 4096], vec![42]),
+        ] {
+            let (unique, order) = embedding_rows(&ids);
+            assert_eq!(unique, rows);
+            let gathered: Vec<_> = order.into_iter().map(|i| unique[i as usize]).collect();
+            assert_eq!(gathered, ids);
+        }
+    }
 
     #[test]
     fn interleaves_the_axes_of_the_rotary_positions() {
