@@ -1,0 +1,3 @@
+Package {
+    entry: "h3server.standalone.main"
+ name: "h3server" }

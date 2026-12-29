@@ -1,0 +1,328 @@
+namespace h3cli
+
+priv fn rejected(command: str, args: [str]) -> bool {
+    try {
+        let _ = parse(command, args)?
+        false
+    } catch { Error { .. } => true }
+}
+
+priv fn invalid(command: str, extra: [str]) -> bool {
+    let args: Vec<str> = ["--prompt", "boat", "--out", if command == "image" { "a.png" } else { "a.mp4" }]
+    for a in extra { args.push(a.clone()) }
+    rejected(command, args)
+}
+
+test "benchmark image batch and single" {
+    let o = parse("image", ["--width","2048","--height","2048","--prompt","A small bright red wooden boat is tied to a weathered oak jetty on a quiet river by a stone bridge. The bow bears the neatly painted word ALBA in white. The soft early morning sun lights the ropes and the rippling reflections of the arches. A realistic colour photograph, detailed wood grain, calm composition.","--models","models","--seeds","1,2","--batch-size","2","--out","results/{seed}.png"])?
+    assert o.width == 2048 && o.height == 2048 && o.canvas_width == 2048
+    assert o.batch_size == 2 && o.seeds == [1u64,2u64] && o.steps == 0
+    assert output_path(o, 2) == "results/2.png"
+    let s = parse("image", ["--width","2048","--height","2048","--prompt","boat","--models","models","--seed","1","--out","results/1.png"])?
+    assert s.seed == 1 && s.seeds.is_empty() && s.attention == "dense"
+    assert output_path(s, 2) == "results/1.png"
+}
+
+test "benchmark pi-H3 DWD batch forwards rawvideo and PCM" {
+    let o = parse("generate", ["--width","640","--height","384","--frames","73","--steps","2","--schedule","pih3","--attention","sol","--sparse-start","0","--dwd","minimax_h3_pih3_2step_dwd.safetensors","--prompt","A small bright red wooden boat drifts down a calm river under a stone bridge. The camera slowly tracks the boat from the bank. Sunlight glitters on the ripples. Only splashing water and birds chirping are audible.","--models","models","--seeds","1,2","--batch-size","1","--out","results/{seed}.nut","--ffmpeg","-loglevel","error","-c:v","rawvideo","-threads","1","-c:a","pcm_f32le"])?
+    assert o.width == 640 && o.height == 384 && o.frames == 73 && o.steps == 2
+    assert o.attention == "sol" && o.sparse_start == 0.0 && o.batch_size == 1
+    assert o.use_ffmpeg && o.ffmpeg == ["-loglevel","error","-c:v","rawvideo","-threads","1","-c:a","pcm_f32le"]
+    assert output_path(o, 1) == "results/1.nut"
+    let single = parse("generate", ["--width","640","--height","384","--frames","73","--steps","2","--schedule","pih3","--attention","sol","--sparse-start","0","--dwd","minimax_h3_pih3_2step_dwd.safetensors","--prompt","boat","--models","models","--seed","2","--out","2.mp4"])?
+    assert !single.use_ffmpeg && single.seed == 2
+}
+
+test "defaults, rounding, scalar repeats and explicit empty tail" {
+    let v = parse("generate", ["--context","x","--out","a.WeBm"])?
+    assert v.width == 1344 && v.height == 768 && v.frames == 124 && v.steps == 20
+    assert v.shift_video == 12.0 && v.shift_audio == 3.0 && v.sampler == "euler"
+    assert attention_method(v,true) == "vsa" && attention_method(v,false) == "dense"
+    let o = parse("generate", ["--prompt","","--out","x","--frames","bad","--frames","6","--schedule","taomate","--ffmpeg"])?
+    assert o.frames == 22 && o.steps == 3 && o.use_ffmpeg && o.ffmpeg.is_empty()
+    let i = parse("image", ["--prompt","a","--out","x.PNG","--width","80","--height","112","--min-generation-area","1_024","--steps","2","--draft-steps","1","--renoise-sigma","0.4","--shift","1e1","--seed","+18_446_744_073_709_551_615"])?
+    assert i.canvas_width == 64 && i.canvas_height == 128 && i.seed == std.u64.MAX
+    assert i.shift == 10.0 && i.renoise_sigma == 0.4f32
+    let f = parse("generate", ["--prompt","a","--out","x","--ffmpeg","--seed","2","--ffmpeg"])?
+    assert f.seed == 0 && f.ffmpeg == ["--seed","2","--ffmpeg"]
+}
+
+test "ordered machines and multiple media" {
+    let o = parse("generate", ["--prompt","p","--worker","a","--consistent","--worker-units"," steps, audio ","--local-worker","--devices","1, 0,1","--worker-units","prompt","--worker","b","--reference","a","--reference-audio","s","--reference","b","--reference-video","v","--out","x.mp4"])?
+    assert o.references == ["a","b"] && o.reference_audio == ["s"] && o.reference_video == ["v"]
+    assert o.consistent && o.workers.len() == 3 && o.workers[0].units == 12
+    assert o.workers[1].local && o.workers[1].units == 1 && o.workers[2].units == 15
+    assert o.devices == [1u64,0u64,1u64] && dit_file(o) == REFERENCE_DIT_FILE
+    let k = parse("generate", ["--prompt","p","--last-frame","pic","--out","v.mp4"])?
+    assert k.width == 0 && k.height == 0 && dit_file(k) == DIT_FILE
+    assert keyframe_canvas(1920,1080)? == (1344u64,768u64)
+}
+
+test "usage and numeric errors" {
+    assert rejected("worker", [])
+    assert rejected("image", ["--out","x.png"])
+    assert rejected("generate", ["--prompt","x"])
+    assert invalid("image", ["--frames","1"])
+    assert invalid("image", ["--ffmpeg"])
+    assert invalid("image", ["--width","--height","32"])
+    assert invalid("image", ["--width","31"])
+    assert invalid("image", ["--min-generation-area","16777217"])
+    assert invalid("image", ["--out",".png"])
+    assert invalid("image", ["--shift","1"])
+    assert invalid("image", ["--draft-steps","2","--steps","2"])
+    assert invalid("image", ["--draft-steps","2","--steps","2","--renoise-sigma","0.99"])
+    assert invalid("image", ["--save-context","x","--reference","a"])
+    assert invalid("generate", ["--width","33"])
+    assert invalid("generate", ["--frames","18446744073709551615"])
+    assert invalid("generate", ["--seed","18446744073709551616"])
+    assert invalid("generate", ["--shift-audio","1e39"])
+    assert invalid("generate", ["--shift-audio","0"])
+    assert invalid("generate", ["--shift-video","-1"])
+    assert invalid("generate", ["--sparse-start","-0.1"])
+    assert invalid("generate", ["--sparse-start","1.1"])
+    assert invalid("generate", ["--attention","vsa","--vsa-sparsity","1"])
+    assert invalid("generate", ["--attention","veda","--veda-reference-sparsity","-0.1"])
+    assert invalid("generate", ["--schedule","taomate","--steps","3"])
+    assert invalid("generate", ["--schedule","pih3","--steps","3"])
+    assert invalid("generate", ["--draft-steps","1","--width","96"])
+    assert invalid("generate", ["--out","v.nut"])
+    for c in ["generate","image"] {
+        assert invalid(c, ["bad"])
+        assert invalid(c, ["--unknown","x"])
+        assert invalid(c, ["--prompt-file","file"])
+        assert invalid(c, ["--context","file"])
+        assert invalid(c, ["--latent-upscaler","file"])
+        assert invalid(c, ["--steps","0"])
+        assert invalid(c, ["--attention-precision","int4"])
+        assert invalid(c, ["--lora-strength","NaN"])
+        assert invalid(c, ["--vram-budget","-1"])
+        assert invalid(c, ["--sparse-tau","inf"])
+    }
+}
+
+test "worker, DWD and media conflicts" {
+    assert invalid("generate", ["--worker-units","steps"])
+    assert invalid("generate", ["--worker","w","--worker-units","steps","--worker-units","audio"])
+    assert invalid("generate", ["--worker","w","--worker-units","bad"])
+    assert invalid("generate", ["--local-worker","--local-worker"])
+    assert invalid("generate", ["--devices","0","--worker","w"])
+    assert invalid("generate", ["--dwd","d"])
+    assert invalid("generate", ["--schedule","pih3","--dwd","d","--patch","p"])
+    assert invalid("generate", ["--schedule","pih3","--dwd","d","--worker","w"])
+    assert invalid("generate", ["--schedule","pih3","--dwd","d","--reference-audio","x"])
+    assert invalid("generate", ["--first-frame","x","--reference-video","y"])
+    assert invalid("generate", ["--last-frame","x","--draft-steps","1"])
+    assert invalid("generate", ["--reference-audio","1","--reference-audio","2","--reference-audio","3","--reference-audio","4"])
+}
+
+test "seed template safety" {
+    assert seed_path("{seed}/a{seed}-{seed}.png", 7) == "{seed}/a7-7.png"
+    assert invalid("image", ["--batch-size","1"])
+    assert invalid("image", ["--seeds","1,2","--out","{seed}/x.png"])
+    assert invalid("image", ["--seeds","1,2","--out","{seed}.png","--save-context","2.png"])
+    assert invalid("image", ["--seeds","1,2","--out","{seed}.png","--save-latent","x"])
+    assert invalid("generate", ["--seeds","1,2","--out","{seed}.mp4","--local-worker"])
+    assert invalid("generate", ["--seeds","1,2","--out","{seed}.mp4","--batch-size","0"])
+    assert invalid("generate", ["--seeds","1,2","--out","{seed}.mp4","--seed","1"])
+    for list in ["","1,","1, 2","1,01","+5,6","-1","1_2","18446744073709551616"] {
+        assert invalid("image", ["--out","{seed}.png","--seeds",list.clone()])
+    }
+}
+
+test "model precedence, paths and UTF-8 input" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m/vae")?
+        std.sys.Fs.make_dir_all("/m/loras")?
+        std.sys.Fs.make_dir_all("/m/patches")?
+        std.sys.write_text("/m/loras/p","")?
+        std.sys.write_text("/prompt"," 雪\n")?
+        std.sys.write_text("/token"," fixture\n")?
+        let o = parse("generate", ["--prompt-file","/prompt","--token","/token","--patch","p","--reference","/prompt","--out","x.mp4"])?
+        assert read_prompt(o)? == " 雪\n" && read_token(o)? == "fixture"
+        check_media(o)?
+        let root: Option<str> = .Some("/m")
+        assert model_path_in(o,"patch",root)? == "/m/loras/p"
+        assert model_path_in(o,"video-vae",root)? == "/m/$VIDEO_VAE_FILE"
+        std.sys.write_text("/m/patches/p","")?
+        std.sys.write_text("/m/$VIDEO_VAE_INT8_FILE","")?
+        assert model_path_in(o,"patch",root)? == "/m/patches/p"
+        assert model_path_in(o,"video-vae",root)? == "/m/$VIDEO_VAE_INT8_FILE"
+        assert model_path_in(o,"dit",root)? == "/m/$REFERENCE_DIT_FILE"
+        let explicit = parse("generate", ["--context","x","--out","v.mp4","--video-vae","custom"])?
+        assert model_path_in(explicit,"video-vae",root)? == "custom"
+    }
+}
+
+test "backend defaults, local devices and model selection without opening checkpoints" {
+    provide { std.sys.Host } {
+        let i = parse("image", ["--models","m","--context","c","--out","x.png"])?
+        assert local_precision(i,"metal",true)?.attention == "fp16"
+        assert local_precision(i,"metal",false)?.linear == "mps-fp16"
+        assert local_precision(i,"cuda",false)?.attention == "bf16"
+        let resolved = resolve_models(move i)?
+        assert resolved.dit == "m/$IMAGE_DIT_FILE" && resolved.vae == "m/$IMAGE_VAE_FILE"
+        assert resolved.text_encoder == ""
+        let v = parse("generate", ["--devices","1,0","--prompt","p","--attention-precision","bf16","--out","v.mp4"])?
+        assert device_ids(v,2)? == [1u64,0u64]
+        assert (try device_ids(v,1)).is_err()
+        assert (try local_precision(v,"metal",false)).is_err()
+    }
+}
+
+test "context collisions and default batch size" {
+    assert invalid("image", ["--seeds","1,2","--out","x/{seed}.png","--save-context","x//./2.png"])
+    let i = parse("image", ["--context","x","--seeds","0,18446744073709551615","--out","{seed}.png"])?
+    assert i.batch_size == 2 && output_path(i,i.seeds[1]) == "18446744073709551615.png"
+}
+
+test "Named adapters honour their own search directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m/patches")?
+        std.sys.Fs.make_dir_all("/m/loras")?
+        std.sys.Fs.make_dir_all("/m/latent_upscale_models")?
+        std.sys.write_text("/m/patches/d","")?
+        std.sys.write_text("/m/loras/l","")?
+        std.sys.write_text("/m/latent_upscale_models/u","")?
+        let v = parse("generate", ["--models","/m","--prompt","p","--schedule","pih3","--dwd","d","--lora","l","--draft-steps","1","--latent-upscaler","u","--out","v.mp4"])?
+        let root: Option<str> = .Some("/m")
+        assert model_path_in(v,"dwd",root)? == "/m/patches/d"
+        assert model_path_in(v,"lora",root)? == "/m/loras/l"
+        assert model_path_in(v,"latent-upscaler",root)? == "/m/latent_upscale_models/u"
+    }
+}
+
+test "the prompt and denoiser use the selected attention precision" {
+    let opts = parse("image", ["--prompt","boat","--out","a.png"])?
+    assert opts.half_attention()
+    for mode in ["fp32","fp16","int8-fp16"] {
+        let o = parse("generate", ["--prompt","boat","--out","v.mp4","--attention-precision",mode.clone()])?
+        assert o.half_attention() == (mode != "fp32")
+    }
+}
+
+test "local CUDA BF16 accepts dense, Sol and VSA with or without automatic selection" {
+    let image = parse("image", ["--prompt","boat","--out","a.png","--attention-precision","bf16"])?
+    assert graph_precision(image,"cuda",true)?.attention == "bf16"
+    assert (try graph_precision(image,"metal",true)).is_err()
+    assert (try graph_precision(image,"cuda",false)).is_err()
+    let video = parse("generate", ["--prompt","boat","--out","a.mp4","--attention","dense","--attention-precision","bf16"])?
+    assert graph_precision(video,"cuda",true)?.attention == "bf16"
+    for method in ["sol","vsa","veda"] {
+        let sparse = video.clone()
+        sparse.attention = method.clone()
+        if method == "veda" { assert (try graph_precision(sparse,"cuda",true)).is_err() }
+        else { assert graph_precision(sparse,"cuda",true)?.attention == "bf16" }
+        assert (try graph_precision(sparse,"metal",true)).is_err()
+    }
+    let auto = parse("generate", ["--prompt","boat","--out","a.mp4","--attention-precision","bf16"])?
+    assert graph_precision(auto,"cuda",true)?.attention == "bf16"
+    assert attention_method(auto,true) == "vsa" && attention_method(auto,false) == "dense"
+    let worker = parse("generate", ["--prompt","boat","--out","a.mp4","--attention","dense","--attention-precision","bf16","--worker","w"])?
+    assert (try graph_precision(worker,"cuda",true)).is_err()
+}
+
+test "the graph keeps FP16 as the default and restricts FP8 to local CUDA" {
+    let opts = parse("image", ["--prompt","boat","--out","a.png"])?
+    for name in ["metal","cuda"] {
+        assert graph_precision(opts,name,true)?.attention == "fp16"
+        assert (try graph_precision(opts,name,false)).is_err()
+        let alt = parse("image", ["--prompt","boat","--out","a.png","--attention-precision","int8-fp8"])?
+        if name == "cuda" {
+            assert graph_precision(alt,name,true)?.attention == "int8-fp8"
+        } else {
+            assert (try graph_precision(alt,name,true)).is_err()
+        }
+    }
+}
+
+test "seed batches require one local text-only device" {
+    for flag in ["--worker","--reference","--reference-video","--reference-audio","--first-frame","--last-frame"] {
+        assert invalid("generate", ["--seeds","1,2","--out","{seed}.mp4",flag.clone(),"x"])
+    }
+    for cards in ["0,0","0,1"] {
+        assert invalid("generate", ["--seeds","1,2","--out","{seed}.mp4","--devices",cards.clone()])
+    }
+    let o = parse("generate", ["--prompt","p","--seeds","1,2","--out","{seed}.mp4","--devices","0"])?
+    assert o.devices == [0u64]
+}
+
+priv fn unsafe_destinations(o: Options) -> bool needs { std.sys.Fs } {
+    try {
+        check_destinations(o)?
+        false
+    } catch { Error { .. } => true }
+}
+
+test "seed outputs cannot share an inode" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("seeds")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let o = parse("image", ["--prompt","p","--seeds","1,2","--out","$dir/{seed}.png"])?
+        std.sys.write_text("$dir/1.png","")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/1.png"),std.path.OsPath.from_str("$dir/2.png"))?
+        assert unsafe_destinations(o)
+        std.sys.Fs.remove("$dir/2.png")?
+        std.sys.Fs.symlink("1.png","$dir/2.png")?
+        assert unsafe_destinations(o)
+        std.sys.Fs.remove("$dir/2.png")?
+        std.sys.write_text("$dir/2.png","")?
+        check_destinations(o)?
+    }
+}
+
+priv fn context_batch(dir: str, context: str) -> Options fails { Error } {
+    parse("image", ["--prompt","p","--seeds","1,2","--out","$dir/{seed}.png","--save-context",context.clone()])?
+}
+
+test "new destinations follow directory links before resolving parent components" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("parents")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/sub/deep")?
+        std.sys.Fs.symlink("sub/deep","$dir/link")?
+        assert unsafe_destinations(context_batch(dir,"$dir/sub/../2.png")?)
+        assert unsafe_destinations(context_batch("$dir/sub","$dir/link/../2.png")?)
+        assert unsafe_destinations(context_batch("$dir/link","$dir/sub/deep/2.png")?)
+        assert unsafe_destinations(context_batch(dir,"$dir/missing/context")?)
+        check_destinations(context_batch(dir,"$dir/link/../2.png")?)?
+    }
+}
+
+test "context links and filesystem name rules are checked again after creation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("context")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let o = context_batch(dir,"$dir/context")?
+        check_destinations(o)?
+        std.sys.Fs.symlink("2.png","$dir/context")?
+        assert unsafe_destinations(o)
+        std.sys.write_text("$dir/2.png","")?
+        assert unsafe_destinations(o)
+        std.sys.Fs.remove("$dir/context")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/2.png"),std.path.OsPath.from_str("$dir/context"))?
+        assert unsafe_destinations(o)
+        let upper = context_batch(dir,"$dir/1.PNG")?
+        check_destinations(upper)?
+        std.sys.write_text("$dir/1.PNG","")?
+        assert unsafe_destinations(upper) == std.sys.Fs.exists("$dir/1.png")?
+    }
+}
+
+test "CUDA INT8 and FP8 attention accept automatic and explicit local video attention" {
+    let o = parse("generate", ["--prompt","boat","--out","a.mp4","--attention-precision","int8-fp8"])?
+    assert graph_precision(o,"cuda",true)?.attention == "int8-fp8"
+    for method in ["dense","sol","vsa"] {
+        o.attention = method.clone()
+        assert graph_precision(o,"cuda",true)?.attention == "int8-fp8"
+    }
+    o.attention = "veda"
+    assert (try graph_precision(o,"cuda",true)).is_err()
+    o.attention = "vsa"
+    assert (try graph_precision(o,"metal",true)).is_err()
+    assert (try graph_precision(o,"cuda",false)).is_err()
+    let worker = parse("generate", ["--prompt","boat","--out","a.mp4","--attention","dense","--attention-precision","int8-fp8","--worker","w"])?
+    assert (try graph_precision(worker,"cuda",true)).is_err()
+}

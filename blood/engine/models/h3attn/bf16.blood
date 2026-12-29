@@ -1,0 +1,65 @@
+namespace h3attn
+
+/// CUDA normalises Q and K in place in the fused BF16 rows. The refiner has no rotary angles.
+pub fn dense_bf16(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3graph.Buffer, k: h3graph.Buffer,
+    epsilon: f32, angles: Option<h3graph.Buffer>, windows: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    dense_cuda(mut g,qkv,heads,q,k,epsilon,angles,windows,false)?
+}
+
+fn cuda_pairs(qkv: h3graph.Buffer, heads: u64, q: h3graph.Buffer, k: h3graph.Buffer,
+    epsilon: f32, angles: Option<h3graph.Buffer>, windows: u64)
+    -> u64 fails { h3graph.Problem } {
+    let rows = qkv.rows
+    if rows == 0 || heads == 0 || heads > 65535 || windows == 0 || windows > 65535 || rows % windows != 0 ||
+        qkv.cols != 3*heads*128 || rows > 4294967295/qkv.cols || qkv.bytes != 4*qkv.len() ||
+        q.rows > 128 || q.cols > 128 || k.rows > 128 || k.cols > 128 || q.len() != 128 || k.len() != 128 ||
+        q.bytes != 512 || k.bytes != 512 || !epsilon.is_finite() || epsilon <= 0.0 {
+        fail h3graph.Problem { message: "invalid CUDA attention layout" }
+    }
+    let pairs: u64 = 0
+    if angles is .Some(a) {
+        if a.rows != rows || a.cols == 0 || a.cols > 64 || a.bytes != 4*a.len() {
+            fail h3graph.Problem { message: "invalid CUDA rotary embeddings" }
+        }
+        pairs = a.cols
+    }
+    pairs
+}
+
+fn quantised_workspace(mut g: h3graph.Graph, tokens: u64, heads: u64, blocks: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let bytes = (2*tokens+blocks*64)*heads*128 + 4*heads*(3*blocks+1)
+    g.bind(1,bytes/4,bytes,.Empty)?
+}
+
+fn prepare_bf16(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3graph.Buffer, k: h3graph.Buffer,
+    epsilon: f32, angles: Option<h3graph.Buffer>, windows: u64)
+    -> (h3graph.Buffer,h3graph.Buffer) fails { h3graph.Problem } {
+    let pairs = cuda_pairs(qkv,heads,q,k,epsilon,angles,windows)?
+    let rows = qkv.rows
+    let packed = g.to_bf16(qkv)?
+    let query = g.to_bf16(q)?
+    let key = g.to_bf16(k)?
+    let args: Vec<h3graph.Buffer> = [packed,query,key]
+    if angles is .Some(a) { args.push(a) }
+    g.run("mpp_qk_norm_rope_bf16",args,[rows.to_u32(),heads.to_u32(),pairs.to_u32(),epsilon.to_bits()],
+        (rows*heads+3)/4,true)?
+    let out = g.bind(rows,heads*128,rows*heads*256,.Empty)?
+    (packed,out)
+}
+
+pub fn dense_cuda(mut g: h3graph.Graph, qkv: h3graph.Buffer, heads: u64, q: h3graph.Buffer, k: h3graph.Buffer,
+    epsilon: f32, angles: Option<h3graph.Buffer>, windows: u64, quantised: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let (packed,out) = prepare_bf16(mut g,qkv,heads,q,k,epsilon,angles,windows)?
+    let rows = qkv.rows
+    let layout = [rows.to_u32(),heads.to_u32(),windows.to_u32()]
+    let tokens = rows / windows
+    if quantised {
+        // Each seed uses its own scales. Windows run in order on one stream and reuse the same workspace.
+        let blocks = (tokens+63)/64
+        let scratch = quantised_workspace(mut g,tokens,heads,blocks)?
+        g.run("mpp_attention_int8_fp8_128",[packed,out,scratch],layout,windows*heads*blocks,true)?
+    } else {
+        g.run("mpp_attention_bf16_128",[packed,out],layout,windows*heads*((tokens+127)/128),true)?
+    }
+    g.from_bf16(out)?
+}

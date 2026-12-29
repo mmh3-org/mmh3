@@ -1,0 +1,84 @@
+namespace h3veda
+
+@derive(Copy, Eq, Show)
+pub struct Grid { t: u64, h: u64, w: u64 }
+@derive(Copy)
+pub struct Span { start: u64, grid: Grid }
+pub struct Plan { grid: Grid, shapes: Vec<Grid>, head_shape: Vec<u64> }
+
+priv fn valid(a: Grid) -> bool {
+    a.t > 0 && a.h > 0 && a.w > 0 && a.t <= 4194176 / a.h / a.w
+}
+priv fn transpose(a: Grid, flip: bool) -> Grid {
+    if flip { Grid { t: a.t, h: a.w, w: a.h } } else { a }
+}
+priv fn tiles(a: Grid, s: Grid) -> u64 {
+    ((a.t + s.t - 1) / s.t) * ((a.h + s.h - 1) / s.h) * ((a.w + s.w - 1) / s.w)
+}
+priv fn least(a: Grid) -> Grid {
+    let best = Grid { t: 1, h: 1, w: 128 }
+    let score: u64 = 9999999999
+    let t: u64 = 1
+    while t <= 128 {
+        let h: u64 = 1
+        while t * h <= 128 {
+            let w = 128 / t / h
+            let s = Grid { t, h, w }
+            let spread = std.num.max(t, std.num.max(h, w)) / std.num.min(t, std.num.min(h, w))
+            let cost = tiles(a, s) * 129 + spread
+            if t > a.t || h > a.h || w > a.w { cost += 1000000000 }
+            if cost < score {
+                best = s
+                score = cost
+            }
+            h *= 2
+        }
+        t *= 2
+    }
+    best
+}
+
+priv fn aspect(a: Grid) -> f64 { (a.w.to_f64() / a.h.to_f64()).ln() }
+
+priv fn choose(plans: [Plan], target: Grid, count: u64) -> (u64, bool) fails { h3graph.Problem } {
+    if plans.len() == 0 || !valid(target) { fail h3graph.Problem { message: "missing Veda plans or invalid target" } }
+    let chosen = (0u64, false)
+    let distance: f64 = 1000000.0
+    let frames: u64 = 0
+    let padding: u64 = 0
+    for i in 0..plans.len() * 2 {
+        let flip = i >= plans.len()
+        let index = i % plans.len()
+        let plan = plans[index]
+        let a = transpose(plan.grid, flip)
+        if !valid(a) || plan.head_shape.len() != count { fail h3graph.Problem { message: "invalid Veda plan" } }
+        for id in plan.head_shape {
+            if id >= plan.shapes.len() { fail h3graph.Problem { message: "unknown Veda shape" } }
+        }
+        let cost: u64 = 0
+        for s in plan.shapes {
+            if !valid(s) || s.t * s.h * s.w != 128 { fail h3graph.Problem { message: "invalid Veda tile" } }
+            cost += tiles(target, transpose(s, flip))
+        }
+        let d = ((aspect(a) - aspect(target)).abs() * 1000.0).round()
+        let f = std.num.max(a.t, target.t) - std.num.min(a.t, target.t)
+        if d < distance || (d == distance && (f < frames || (f == frames && cost < padding))) {
+            chosen = (index, flip)
+            distance = d
+            frames = f
+            padding = cost
+        }
+    }
+    chosen
+}
+
+priv fn allowed(sparsity: f64, tokens: u64, columns: u64, row: u64) -> u32 {
+    if columns == 0 || sparsity == 0.0 { return columns.to_u32() }
+    let ideal = ((tokens + 127) / 128).to_f64()
+    let budget = (1.0 - sparsity) * ideal * ideal / columns.to_f64()
+    if budget <= 1.0 { return 1 }
+    let low = budget.floor()
+    let fraction = ((budget - low) * 1000000000000.0).round() / 1000000000000.0
+    let extra = ((row + 1).to_f64() * fraction).floor() > (row.to_f64() * fraction).floor()
+    low.to_u32() + if extra { 1 } else { 0 }
+}

@@ -1,0 +1,101 @@
+namespace h3dwd
+
+fn project(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, mode: h3linear.Precision, gated: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    if (mode == .Int8 || mode == .Fp16) && g.kind("${name}.weight")? == "F16" {
+        let out = h3linear.linear_fp16(mut g, x, name)?
+        if gated { return h3linear.gate(mut g, out)? }
+        return out
+    }
+    h3linear.project(mut g, x, name, mode, gated)?
+}
+
+fn norm(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let w = g.vector("${name}.weight")?
+    let bias = "${name}.bias"
+    let centre = g.has(bias)
+    let y = g.norm(x, w, 0.00001, centre)?
+    if centre {
+        let b = g.vector(bias)?
+        return g.add(y, b)?
+    }
+    y
+}
+
+fn residual(mut g: h3graph.Graph, x: h3graph.Buffer, delta: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let scale = g.vector(name)?
+    let out = g.empty(x.rows, x.cols)?
+    g.run("add_scaled", [x, delta, scale, out], [x.len().to_u32(), x.cols.to_u32()], x.len(), false)?
+    out
+}
+
+fn pixels(mut g: h3graph.Graph, grid: Grid, x: h3graph.Buffer, mode: h3linear.Precision) -> h3graph.Buffer fails { h3graph.Problem } {
+    let height = grid.height * 16
+    let width = grid.width * 16
+    let frames = grid.frames()
+    let out = g.empty(3, frames * height * width)?
+    let position: u64 = 0
+    for block in 0..grid.blocks() {
+        let start = block * 5
+        let tail = end(start, 0, 5, grid.time) - start - 1
+        for offset in 0..2 {
+            let count = if offset == 0 { 1 } else { tail }
+            if count == 0 { continue }
+            let patch: u64 = if offset == 0 { 1 } else { 4 }
+            let name = if offset == 0 { "first_frame_proj_out" } else { "proj_out" }
+            let rows = g.slice(x, (start + offset) * grid.plane(), count * grid.plane(), 0, 2048)?
+            let projected = project(mut g, rows, name, mode, false)?
+            let values = projected.len()
+            g.run("dwd_pixels", [projected, out], [values.to_u32(), frames.to_u32(), position.to_u32(),
+                patch.to_u32(), height.to_u32(), width.to_u32(), 16], values, false)?
+            position += count * patch
+        }
+    }
+    out
+}
+
+/// Input rows are modulated DiT features in (time, y, x) order with 5376 columns.
+/// Returns planar RGB [3, frames * (32 * height) * (32 * width)] in channel, frame, y, x order.
+pub fn decode(mut g: h3graph.Graph, features: h3graph.Buffer, time: u64, height: u64, width: u64, mode: h3linear.Precision, half: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    decode_using(mut g, features, time, height, width, Precision { linear: mode, half_attention: half })?
+}
+
+@derive(Copy)
+pub struct Precision {
+    linear: h3linear.Precision
+    half_attention: bool
+    fused_qkv: bool = false
+}
+
+/// Enable fused QKV only with the Metal library that provides the interleaved 64-wide kernel.
+pub fn decode_using(mut g: h3graph.Graph, features: h3graph.Buffer, time: u64, height: u64, width: u64, precision: Precision) -> h3graph.Buffer fails { h3graph.Problem } {
+    let mode = precision.linear
+    if time == 0 || height == 0 || width == 0 || features.cols != 5376 || features.bytes != features.len() * 4 ||
+        features.rows % time != 0 || features.rows / time % height != 0 || features.rows / time / height != width {
+        fail h3graph.Problem { message: "invalid DWD feature grid" }
+    }
+    validate(g)?
+    let grid = Grid { time, height: height * 2, width: width * 2 }
+    let expanded = project(mut g, features, "feature_expand", mode, false)?
+    let registers = g.vector("register_tokens")?
+    let hidden = g.empty(grid.rows(), 2048)?
+    g.run("dwd_expand_rows", [expanded, registers, hidden], [grid.height.to_u32(), grid.width.to_u32(),
+        grid.video().to_u32(), grid.rows().to_u32(), 2048, 5, 4], hidden.len(), false)?
+    let plans = [plan(mut g, grid, 0, 0)?, plan(mut g, grid, 2, 8)?]
+    let ones = Vec.with_capacity<f32>(64)
+    for _ in 0..64 { ones.push(1.0) }
+    let unit = g.floats(1, 64, move ones)?
+    for i in 0..8 {
+        let block = "blocks.$i"
+        let x = norm(mut g, hidden, "${block}.norm1")?
+        let attended = attend(mut g, plans[i % 2], x, "${block}.attn.to_qkv", unit, precision)?
+        let delta = project(mut g, attended, "${block}.attn.to_out", mode, false)?
+        hidden = residual(mut g, hidden, delta, "${block}.scale1")?
+        let y = norm(mut g, hidden, "${block}.norm2")?
+        let gated = project(mut g, y, "${block}.ff.w1", mode, true)?
+        let ff = project(mut g, gated, "${block}.ff.w2", mode, false)?
+        hidden = residual(mut g, hidden, ff, "${block}.scale2")?
+    }
+    let video = g.slice(hidden, 0, grid.video(), 0, 2048)?
+    let normalised = norm(mut g, video, "norm_out")?
+    pixels(mut g, grid, normalised, mode)?
+}

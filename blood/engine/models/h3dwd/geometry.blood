@@ -1,0 +1,94 @@
+namespace h3dwd
+
+@derive(Copy)
+struct Grid { time: u64, height: u64, width: u64 }
+
+fn Grid.plane(grid: Grid) -> u64 { grid.height * grid.width }
+fn Grid.video(grid: Grid) -> u64 { grid.time * grid.plane() }
+fn Grid.blocks(grid: Grid) -> u64 { (grid.time + 4) / 5 }
+fn Grid.rows(grid: Grid) -> u64 { grid.video() + grid.blocks() * 5 }
+fn Grid.frames(grid: Grid) -> u64 { grid.time * 4 - grid.blocks() * 3 }
+
+fn coordinate(index: u64, shift: u64, size: u64) -> f32 {
+    (((index + shift) % size).to_f32() + 0.5) * 2.0 / size.to_f32() - 1.0
+}
+
+fn angles(grid: Grid, st: u64, s: u64) -> Vec<f32> {
+    let freq = Vec.with_capacity<f32>(8)
+    let base: f32 = 100.0
+    for i in 0..8 { freq.push(6.283185307179586 / base.pow(i.to_f32() / 8.0)) }
+    let result = Vec.with_capacity<f32>(grid.rows() * 24)
+    for t in 0..grid.time {
+        for y in 0..grid.height {
+            for x in 0..grid.width {
+                for p in [coordinate(t, st, 5), coordinate(y, s, 16), coordinate(x, s, 16)] {
+                    for f in freq { result.push(f * p) }
+                }
+            }
+        }
+    }
+    while result.len() < grid.rows() * 24 { result.push(0.0) }
+    result
+}
+
+struct Group { nq: u64, nk: u64, queries: Vec<u32>, keys: Vec<u32> }
+
+fn group(mut groups: Vec<Group>, nq: u64, nk: u64) -> u64 {
+    for i in 0..groups.len() {
+        if groups[i].nq == nq && groups[i].nk == nk { return i }
+    }
+    groups.push(Group { nq, nk, queries: [], keys: [] })
+    groups.len() - 1
+}
+
+fn end(start: u64, shift: u64, size: u64, limit: u64) -> u64 {
+    let next = start + size - (start + shift) % size
+    if next < limit { next } else { limit }
+}
+
+fn windows(grid: Grid, st: u64, s: u64) -> Vec<Group> {
+    let groups: Vec<Group> = []
+    let t: u64 = 0
+    while t < grid.time {
+        let te = end(t, st, 5, grid.time)
+        let first = grid.video() + t / 5 * 5
+        let last = grid.video() + (te + 4) / 5 * 5
+        let y: u64 = 0
+        while y < grid.height {
+            let ye = end(y, s, 16, grid.height)
+            let x: u64 = 0
+            while x < grid.width {
+                let xe = end(x, s, 16, grid.width)
+                let nq = (te - t) * (ye - y) * (xe - x)
+                let i = group(mut groups, nq, nq + last - first)
+                for frame in t..te {
+                    for row in y..ye {
+                        let base = frame * grid.plane() + row * grid.width
+                        for col in x..xe {
+                            let index = (base + col).to_u32()
+                            groups[i].queries.push(index)
+                            groups[i].keys.push(index)
+                        }
+                    }
+                }
+                for index in first..last { groups[i].keys.push(index.to_u32()) }
+                x = xe
+            }
+            y = ye
+        }
+        t = te
+    }
+    for block in 0..grid.blocks() {
+        let start = block * 5 * grid.plane()
+        let stop = end(block * 5, 0, 5, grid.time) * grid.plane()
+        let i = group(mut groups, 5, stop - start + 5)
+        for row in start..stop { groups[i].keys.push(row.to_u32()) }
+        let global = grid.video() + block * 5
+        for row in global..(global + 5) {
+            groups[i].queries.push(row.to_u32())
+            groups[i].keys.push(row.to_u32())
+        }
+    }
+    groups.sort_by(|a, b| if a.nq == b.nq { std.Ord.cmp(a.nk, b.nk) } else { std.Ord.cmp(a.nq, b.nq) })
+    groups
+}

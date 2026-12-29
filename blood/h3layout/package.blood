@@ -1,0 +1,1 @@
+Package { name: "h3layout", deps: [Dep { name: "h3sampler", source: .Path { path: "../h3sampler" } }] }

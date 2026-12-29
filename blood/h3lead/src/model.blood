@@ -1,0 +1,52 @@
+namespace h3lead
+
+pub struct Model {
+    heads: u64
+    head_dim: u64
+    width: u64
+    layers: u64
+    refiners: u64
+    rank: u64
+    grid: u64
+    video_cols: u64
+    audio_cols: u64
+    text_cols: u64
+    table: Vec<f32>
+    freq: Vec<f32>
+    sigmas: Vec<f32>
+    plans: Vec<h3veda.Plan> = []
+}
+
+pub fn matrix_shape(g: h3graph.Graph, name: str) -> (u64, u64) fails { h3graph.Problem } {
+    let shape = g.shape(name)?
+    if shape.len() != 2 || shape[0] == 0 || shape[1] == 0 || shape[0] > 4294967295 / shape[1] {
+        fail h3graph.Problem { message: "invalid matrix shape for $name" }
+    }
+    (shape[0], shape[1])
+}
+
+pub fn Model.infer(g: h3graph.Graph, move table: Vec<f32>, move freq: Vec<f32>, move sigmas: Vec<f32>) -> Model fails { h3graph.Problem } {
+    let (width, video_cols) = matrix_shape(g, "video_patch_proj.weight")?
+    let (qkv, channels) = matrix_shape(g, "blocks.0.attn.qkv_proj.weight")?
+    let head = g.shape("blocks.0.attn.q_norm.weight")?
+    let (grid, rank) = matrix_shape(g, "adaln_t_table")?
+    let (out, text_cols) = matrix_shape(g, "condition_proj.weight")?
+    let audio_cols: u64 = 0
+    if g.has("audio_patch_proj.weight") { audio_cols = matrix_shape(g, "audio_patch_proj.weight")?.1 }
+    if table.len() != rank * grid || grid < 2 || out != width || channels != width || head.len() != 1 ||
+        head[0] == 0 || head[0] > 256 || qkv % (3 * head[0]) != 0 || video_cols % 4 != 0 ||
+        freq.len() == 0 || freq.len() * 6 > head[0] {
+        fail h3graph.Problem { message: "incompatible H3 transformer dimensions" }
+    }
+    let layers: u64 = 0
+    while g.has("blocks.$layers.norm1.weight") { layers += 1 }
+    let refiners: u64 = 0
+    while g.has("token_refiner.blocks.$refiners.norm1.weight") { refiners += 1 }
+    if layers == 0 { fail h3graph.Problem { message: "no transformer blocks" } }
+    let (rows, inner) = matrix_shape(g, "final_layer.video_out.weight")?
+    if rows % video_cols != 0 || width != inner || (rows > video_cols && rows / video_cols != sigmas.len()) {
+        fail h3graph.Problem { message: "video output head count does not match sigmas" }
+    }
+    Model { width, heads: qkv / (3 * head[0]), head_dim: head[0], layers, refiners, rank, grid, video_cols,
+        audio_cols, text_cols, table: move table, freq: move freq, sigmas: move sigmas }
+}

@@ -1,0 +1,152 @@
+namespace h3cpu
+
+@derive(Show)
+pub struct Problem { message: str }
+
+@derive(Copy)
+pub struct DitConfig {
+    hidden: u64, heads: u64, head_dim: u64, ffn: u64, layers: u64, refiner_layers: u64,
+    text_dim: u64, video_channels: u64, audio_channels: u64, norm_eps: f32
+}
+
+pub struct DitWeights { tensors: Vec<h3file.F32Tensor> }
+
+fn DitWeights.index(w: DitWeights, name: str) -> u64 fails { Problem } {
+    for i in 0..w.tensors.len() {
+        let t = w.tensors[i]
+        if t.name == name {
+            let n: u64 = 1
+            for d in t.shape {
+                if d == 0 || n > t.values.len() / d { fail Problem { message: "invalid storage for $name" } }
+                n *= d
+            }
+            if n != t.values.len() { fail Problem { message: "invalid storage for $name" } }
+            return i
+        }
+    }
+    fail Problem { message: "missing weight $name" }
+}
+
+fn DitWeights.vector(w: DitWeights, name: str, width: u64) -> u64 fails { Problem } {
+    let i = w.index(name)?
+    let shape = w.tensors[i].shape
+    if shape.len() != 1 || shape[0] != width { fail Problem { message: "invalid vector $name" } }
+    i
+}
+
+fn dot(a: [f32], i: u64, b: [f32], j: u64, width: u64) -> f64 {
+    let sum: f64 = 0.0
+    for k in 0..width { sum += a[i+k].to_f64() * b[j+k].to_f64() }
+    sum
+}
+
+fn DitWeights.linear(w: DitWeights, x: [f32], name: str, width: u64, outputs: u64, bias: bool) -> Vec<f32> fails { Problem } {
+    let i = w.index("$name.weight")?
+    let t = w.tensors[i]
+    if t.shape.len() != 2 || t.shape[0] != outputs || t.shape[1] != width || x.len() % width != 0 {
+        fail Problem { message: "invalid projection $name" }
+    }
+    let b = if bias { w.vector("$name.bias", outputs)? } else { 0 }
+    let out = Vec.with_capacity<f32>(x.len() / width * outputs)
+    for row in 0..(x.len() / width) {
+        for j in 0..outputs {
+            let value = dot(x, row * width, t.values, j * width, width).to_f32()
+            out.push(if bias { value + w.tensors[b].values[j] } else { value })
+        }
+    }
+    out
+}
+
+fn DitWeights.norm(w: DitWeights, mut x: Vec<f32>, name: str, width: u64, epsilon: f32) fails { Problem } {
+    let scale = w.vector("$name.weight", width)?
+    for row in 0..(x.len() / width) {
+        let i = row * width
+        let inv = 1.0 / (dot(x, i, x, i, width) / width.to_f64() + epsilon.to_f64()).sqrt()
+        for j in 0..width {
+            x[i+j] = (x[i+j].to_f64() * inv).to_f32() * w.tensors[scale].values[j]
+        }
+    }
+}
+
+fn rotate(mut x: Vec<f32>, c: DitConfig, angles: [f32]) {
+    if angles.len() == 0 { return }
+    let tokens = x.len() / c.heads / c.head_dim
+    let half = angles.len() / tokens
+    for token in 0..tokens {
+        for pair in 0..half {
+            let angle = angles[token * half + pair]
+            let s = angle.sin()
+            let co = angle.cos()
+            for head in 0..c.heads {
+                let i = (token * c.heads + head) * c.head_dim + pair
+                let a = x[i]
+                let b = x[i+half]
+                x[i] = a * co - b * s
+                x[i+half] = a * s + b * co
+            }
+        }
+    }
+}
+
+fn attention(q: [f32], k: [f32], v: [f32], heads: u64, dim: u64) -> Vec<f32> {
+    let inner = heads * dim
+    let n = q.len() / inner
+    let scores = Vec.filled<f64>(n, 0.0)
+    let scale = 1.0 / dim.to_f64().sqrt()
+    let out = Vec.with_capacity<f32>(q.len())
+    for t in 0..n {
+        for h in 0..heads {
+            let start = h * dim
+            let peak: f64 = 0.0
+            for j in 0..n {
+                scores[j] = dot(q, t * inner + start, k, j * inner + start, dim) * scale
+                if j == 0 || scores[j] > peak { peak = scores[j] }
+            }
+            let total: f64 = 0.0
+            for j in 0..n {
+                scores[j] = (scores[j] - peak).exp()
+                total += scores[j]
+            }
+            for d in 0..dim {
+                let sum: f64 = 0.0
+                for j in 0..n { sum += scores[j] * v[j * inner + start + d].to_f64() }
+                out.push((sum / total).to_f32())
+            }
+        }
+    }
+    out
+}
+
+fn DitWeights.attend(w: DitWeights, c: DitConfig, x: [f32], prefix: str, angles: [f32]) -> Vec<f32> fails { Problem } {
+    let inner = c.heads * c.head_dim
+    let qkv = w.linear(x, "$prefix.attn.qkv_proj", c.hidden, 3 * inner, false)?
+    let q = Vec.with_capacity<f32>(qkv.len() / 3)
+    let k = Vec.with_capacity<f32>(qkv.len() / 3)
+    let v = Vec.with_capacity<f32>(qkv.len() / 3)
+    for row in 0..(x.len() / c.hidden) {
+        for d in 0..inner {
+            let i = row * 3 * inner + d
+            q.push(qkv[i])
+            k.push(qkv[i+inner])
+            v.push(qkv[i+2*inner])
+        }
+    }
+    w.norm(mut q, "$prefix.attn.q_norm", c.head_dim, c.norm_eps)?
+    w.norm(mut k, "$prefix.attn.k_norm", c.head_dim, c.norm_eps)?
+    rotate(mut q, c, angles)
+    rotate(mut k, c, angles)
+    w.linear(attention(q, k, v, c.heads, c.head_dim), "$prefix.attn.out_proj", inner, c.hidden, false)?
+}
+
+fn DitWeights.mlp(w: DitWeights, c: DitConfig, x: [f32], prefix: str) -> Vec<f32> fails { Problem } {
+    let z = w.linear(x, "$prefix.mlp.fc1", c.hidden, 2 * c.ffn, false)?
+    let y = Vec.with_capacity<f32>(z.len() / 2)
+    for row in 0..(x.len() / c.hidden) {
+        for d in 0..c.ffn {
+            let i = row * 2 * c.ffn + d
+            let gate = z[i]
+            y.push(gate / (1.0 + (-gate).exp()) * z[i+c.ffn])
+        }
+    }
+    w.linear(y, "$prefix.mlp.fc2", c.ffn, c.hidden, false)?
+}

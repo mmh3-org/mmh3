@@ -1,0 +1,100 @@
+namespace h3server
+
+@derive(std.Show)
+pub struct Error { code: u64, message: str }
+
+fn bad(message: str) -> Error { Error { code: 400, message: message.clone() } }
+
+struct Config {
+    address: std.sys.SocketAddr
+    jobs: str
+    models: str
+    format: str
+    video: Vec<str>
+    image: Vec<str>
+    encoder: Vec<str>
+    auth: str
+    idle: u64
+}
+
+// Rust's option_number parses the same way: underscores are ignored and one plus sign is accepted.
+pub fn idle_seconds(value: str) -> u64 fails { Error } {
+    let digits = value.replace("_", "")
+    if digits.starts_with("+") { digits = digits[1..].clone() }
+    if digits.is_empty() { fail bad("--idle-unload must be a number") }
+    for b in std.bytes.of_str(digits) {
+        if b < 48 || b > 57 { fail bad("--idle-unload must be a number") }
+    }
+    std.num.parse_u64(digits) ?? fail bad("--idle-unload must be a number")
+}
+
+fn config(args: [str]) -> Config needs { std.sys.Env } fails { Error } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"
+    let c = Config {
+        address: std.sys.SocketAddr.localhost(8833), jobs: "$cache/mmh3/jobs",
+        models: std.sys.Env.var("MMH3_MODELS") ?? "", format: "mp4",
+        video: ["generate"], image: ["image"], encoder: [],
+        auth: std.sys.Env.var("MMH3_SERVER_TOKEN") ?? "", idle: 0
+    }
+    let i = 0u64
+    while i < args.len() {
+        let k = args[i]
+        i += 1
+        if k == "--ffmpeg" {
+            for a in args[i-1..] { c.encoder.push(a.clone()) }
+            break
+        }
+        if k == "--consistent" || k == "--local-worker" {
+            c.video.push(k.clone())
+            if k == "--consistent" { c.image.push(k.clone()) }
+            continue
+        }
+        if i == args.len() { fail bad("missing value for $k") }
+        let v = args[i]
+        i += 1
+        if k == "--listen" {
+            let addr = std.sys.SocketAddr.parse(v) ?? fail bad("invalid address")
+            if addr != std.sys.SocketAddr.localhost(addr.port()) || addr.port() == 0 { fail bad("use 127.0.0.1:PORT") }
+            c.address = addr
+        } else if k == "--jobs" { c.jobs = v.clone() }
+        else if k == "--format" { c.format = v.clone() }
+        else if k == "--image-dit" || k == "--image-vae" {
+            c.image.push(k.replace("image-", ""))
+            c.image.push(v.clone())
+        } else if k == "--idle-unload" {
+            c.idle = idle_seconds(v)?
+        } else {
+            if !among(k, ["--models","--dit","--text-encoder","--video-vae","--audio-vae","--devices","--vram-budget","--worker","--worker-units","--token"]) { fail bad("unknown server option $k") }
+            if k == "--models" { c.models = v.clone() }
+            if among(k, ["--models","--text-encoder","--vram-budget","--devices"]) {
+                c.image.push(k.clone())
+                c.image.push(v.clone())
+            }
+            c.video.push(k.clone())
+            c.video.push(v.clone())
+        }
+    }
+    if c.format != "mp4" && (c.format != "webm" || c.encoder.len() == 1) { fail bad("invalid video format or encoder") }
+    if c.jobs.is_empty() || c.jobs.starts_with("-") { fail bad("invalid jobs directory") }
+    c
+}
+
+@derive(std.Json)
+struct Description {
+    error: Option<str> = .None, id: str, queued: i64,
+    seconds: Option<f64> = .None, state: str,
+    step: Option<u64> = .None, steps: Option<u64> = .None
+}
+struct Job { info: Description, output: str, image: bool, args: Vec<str> }
+struct Work { id: str, output: str, args: Vec<str> }
+
+fn claim(mut jobs: Vec<Job>) -> Option<Work> {
+    for i in 0..jobs.len() {
+        if jobs[i].info.state == "queued" {
+            jobs[i].info.state = "running"
+            return .Some(Work { id: jobs[i].info.id.clone(), output: jobs[i].output.clone(), args: std.mem.take(mut jobs[i].args) })
+        }
+    }
+    .None
+}

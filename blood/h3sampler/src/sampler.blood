@@ -1,0 +1,103 @@
+namespace h3sampler
+
+pub struct Schedule { video: Vec<f32>, audio: Vec<f32> }
+
+pub fn Schedule.steps(grid: Schedule) -> u64 { grid.video.len() - 1 }
+
+pub fn time_shift_sigma(sigma: f32, from_shift: f32, to_shift: f32) -> f32 {
+    let base = sigma / (from_shift + sigma * (1.0 - from_shift))
+    to_shift * base / (1.0 + (to_shift - 1.0) * base)
+}
+
+priv fn shifted(base: [f32], video_shift: f32, audio_shift: f32) -> Schedule {
+    let video = Vec.with_capacity<f32>(base.len())
+    let audio = Vec.with_capacity<f32>(base.len())
+    for sigma in base {
+        video.push(time_shift_sigma(sigma, 1.0, video_shift))
+        audio.push(time_shift_sigma(sigma, 1.0, audio_shift))
+    }
+    Schedule { video, audio }
+}
+
+pub fn Schedule.retained(points: u64, indices: [u64], video_shift: f32, audio_shift: f32) -> Schedule {
+    assert points >= 2 && indices.len() >= 2
+    assert indices[0] == 0 && indices[indices.len() - 1] == points - 1
+    let base = Vec.with_capacity<f32>(indices.len())
+    for i in 0..indices.len() {
+        assert i == 0 || indices[i - 1] < indices[i]
+        base.push(1.0 - indices[i].to_f32() / (points - 1).to_f32())
+    }
+    shifted(base, video_shift, audio_shift)
+}
+
+pub fn Schedule.uniform(steps: u64, video_shift: f32, audio_shift: f32) -> Schedule {
+    let indices = Vec.with_capacity<u64>(steps + 1)
+    for i in 0..=steps { indices.push(i) }
+    Schedule.retained(steps + 1, indices, video_shift, audio_shift)
+}
+
+pub fn Schedule.taomate(video_shift: f32, audio_shift: f32) -> Schedule {
+    Schedule.retained(50, [0, 16, 33, 49], video_shift, audio_shift)
+}
+
+pub fn Schedule.pi_h3(steps: u64, video_shift: f32, audio_shift: f32) -> Option<Schedule> {
+    let maximum: f32 = match steps {
+        2 => 0.93,
+        4 => 0.96,
+        _ => return .None,
+    }
+    let stride = maximum / (steps.to_f32() - 1.0 + 0.6)
+    let base = Vec.with_capacity<f32>(steps + 1)
+    for i in 0..steps { base.push(maximum - i.to_f32() * stride) }
+    base.push(0.0)
+    .Some(shifted(base, video_shift, audio_shift))
+}
+
+pub fn step_schedule(step_sigmas: [f32]) -> Vec<f32> {
+    let grid = Vec.with_capacity<f32>(step_sigmas.len() + 1)
+    // The released image sampler rounds through the FP32 timestep.
+    for sigma in step_sigmas { grid.push(1.0 - (1.0 - sigma)) }
+    grid.push(0.0)
+    grid
+}
+
+pub fn renoised_schedule(sigmas: [f32], draft_steps: u64, renoise: f32) -> Option<Vec<f32>> {
+    if draft_steps == 0 || draft_steps >= sigmas.len() { return .None }
+    if !(renoise > 0.0 && renoise < sigmas[draft_steps - 1]) { return .None }
+    let grid = Vec.with_capacity<f32>(sigmas.len() + 1)
+    for i in 0..draft_steps { grid.push(sigmas[i]) }
+    grid.push(renoise)
+    for i in draft_steps..sigmas.len() {
+        if sigmas[i] < renoise { grid.push(sigmas[i]) }
+    }
+    return .Some(grid)
+}
+
+@derive(Copy)
+pub enum Sampler { Euler, Renoise }
+
+pub fn euler_step(mut latent: [f32], velocity: [f32], sigma: f32, next: f32) {
+    let delta = next - sigma
+    for i in 0..std.num.min(latent.len(), velocity.len()) {
+        latent[i] = latent[i] + delta * velocity[i]
+    }
+}
+
+pub fn renoise_step(mut latent: [f32], velocity: [f32], noise: [f32], sigma: f32, next: f32) {
+    let count = std.num.min(latent.len(), std.num.min(velocity.len(), noise.len()))
+    for i in 0..count {
+        let clean = latent[i] - sigma * velocity[i]
+        latent[i] = (1.0 - next) * clean + next * noise[i]
+    }
+}
+
+pub fn advance(rule: Sampler, step: u64, sigmas: [f32], mut latent: [f32], velocity: [f32], mut rng: NormalSampler) {
+    let sigma = sigmas[step]
+    let next = sigmas[step + 1]
+    if rule is .Renoise && step + 2 < sigmas.len() {
+        let fresh = rng.samples(latent.len())
+        renoise_step(mut latent, velocity, fresh, sigma, next)
+    } else {
+        euler_step(mut latent, velocity, sigma, next)
+    }
+}

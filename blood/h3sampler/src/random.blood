@@ -1,0 +1,62 @@
+namespace h3sampler
+
+@derive(Copy)
+pub struct NormalSampler {
+    priv a: u64
+    priv b: u64
+    priv c: u64
+    priv d: u64
+    priv spare: Option<f64>
+}
+
+@overflow(wrap)
+priv fn splitmix64(mut state: u64) -> u64 {
+    state = state + 0x9e3779b97f4a7c15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+pub fn NormalSampler.new(seed: u64) -> NormalSampler {
+    let state = seed
+    let a = splitmix64(mut state)
+    let b = splitmix64(mut state)
+    let c = splitmix64(mut state)
+    let d = splitmix64(mut state)
+    NormalSampler { a, b, c, d, spare: .None }
+}
+
+@overflow(wrap)
+priv fn NormalSampler.next_u64(mut rng: NormalSampler) -> u64 {
+    let result = (rng.b * 5).rotate_left(7) * 9
+    let shifted = rng.b << 17
+    rng.c = rng.c ^ rng.a
+    rng.d = rng.d ^ rng.b
+    rng.b = rng.b ^ rng.c
+    rng.a = rng.a ^ rng.d
+    rng.c = rng.c ^ shifted
+    rng.d = rng.d.rotate_left(45)
+    result
+}
+
+priv fn NormalSampler.uniform(mut rng: NormalSampler) -> f64 {
+    ((rng.next_u64() >> 11) + 1).to_f64() / 9007199254740992.0
+}
+
+pub fn NormalSampler.sample(mut rng: NormalSampler) -> f32 {
+    if rng.spare is .Some(value) {
+        rng.spare = .None
+        return value.to_f32()
+    }
+    let radius = (-2.0 * rng.uniform().ln()).sqrt()
+    let (sine, cosine) = (std.f64.TAU * rng.uniform()).sin_cos()
+    rng.spare = .Some(radius * sine)
+    (radius * cosine).to_f32()
+}
+
+pub fn NormalSampler.samples(mut rng: NormalSampler, count: u64) -> Vec<f32> {
+    let values = Vec.with_capacity<f32>(count)
+    for _ in 0..count { values.push(rng.sample()) }
+    values
+}

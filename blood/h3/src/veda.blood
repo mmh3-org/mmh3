@@ -1,0 +1,59 @@
+namespace h3
+
+fn predictor(mut g: h3graph.Graph, mut files: h3gpu.Files, path: str, layers: u64, heads: u64) -> Vec<h3veda.Plan>
+    needs { std.sys.Fs, h3gpu.Disk } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let h = h3file.open(path)?
+    let plans = h3veda.bundle(h.metadata, layers, heads)?
+    let id = files.add(path)?
+    for t in h.tensors { h3lead.register(mut g, "veda.${t.name}", t, id)? }
+    plans
+}
+
+fn span(layout: h3layout.PackedLayout, segment: h3layout.Segment) -> Option<h3veda.Span> {
+    if segment.is_empty() || segment.end > layout.len() { return .None }
+    let p = layout.positions.view_of()
+    let base = segment.start * 3
+    let n = segment.len()
+    let w: u64 = 1
+    while w < n && p[base+w*3] == p[base] && p[base+w*3+1] == p[base+1] { w += 1 }
+    let area = w
+    while area < n && p[base+area*3] == p[base] { area += w }
+    if area > n || n % area != 0 { return .None }
+    for i in 0..n {
+        let j = base + i*3
+        if p[j] != p[base+(i/area)*area*3] || p[j+1] != p[base+((i%area)/w)*w*3+1] ||
+            p[j+2] != p[base+(i%w)*3+2] { return .None }
+        if i % w > 0 && p[j+2] <= p[j-1] { return .None }
+        if i % area >= w && p[j+1] <= p[j+1-w*3] { return .None }
+        if i >= area && p[j] <= p[j-area*3] { return .None }
+    }
+    .Some(h3veda.Span { start: segment.start, grid: h3veda.Grid { t: n / area, h: area / w, w } })
+}
+
+fn veda_pass(mut g: h3graph.Graph, layout: h3layout.PackedLayout, model: h3lead.Model,
+    sparsity: f64, reference_sparsity: f64) -> h3veda.Pass fails { h3graph.Problem } {
+    let refs = Vec.new<h3veda.Span>()
+    if reference_sparsity > 0.0 {
+        for segment in layout.segments {
+            match segment.kind {
+                .KeyframeVideo(_) | .ReferenceVideo(_) => {
+                    if span(layout, segment) is .Some(grid) { refs.push(grid) }
+                }
+                _ => ()
+            }
+        }
+    }
+    let grid = h3veda.Grid { t: layout.latent_frames, h: layout.latent_height / 2, w: layout.latent_width / 2 }
+    let target = h3veda.Span { start: layout.segment(.Video).start, grid }
+    h3veda.setup(mut g, "veda.", model.layers, model.heads, model.plans, layout.len(), target, refs,
+        sparsity, reference_sparsity)?
+}
+
+test "Veda tiles rectangular references only" {
+    let layout = h3layout.PackedLayout.new(5, 7, 4, 6, 20, [], [.Picture { latent_height: 4, latent_width: 8 }])
+    let ref = layout.segment(.ReferenceVideo(0))
+    let .Some(shape) = span(layout, ref) else { assert false; return }
+    assert shape.start == ref.start && shape.grid == h3veda.Grid { t: 1, h: 2, w: 4 }
+    layout.positions[ref.start*3+5] = layout.positions[ref.start*3+2]
+    assert !span(layout, ref).is_some()
+}

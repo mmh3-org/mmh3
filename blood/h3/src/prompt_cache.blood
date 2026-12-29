@@ -1,0 +1,61 @@
+namespace h3
+
+fn prompt_limit(value: str) -> u64 {
+    let n = std.num.parse_u64(value) ?? return 1
+    if n >= 1 && n <= 8 && value == "$n" { n } else { 1 }
+}
+
+fn configured_prompts() -> u64 needs { std.sys.Env } {
+    prompt_limit(std.sys.Env.var("MMH3_PROMPT_CACHE_ENTRIES") ?? "")
+}
+
+struct PromptCache<T> { limit: u64 = 1, entries: Vec<T> = [] }
+
+priv fn PromptCache.promote<T>(mut c: PromptCache<T>, i: u64) {
+    let j = i
+    while j > 0 {
+        c.entries.swap(j,j-1)
+        j -= 1
+    }
+}
+
+fn PromptCache.hit<T>(mut c: PromptCache<T>, matches: T -> bool) -> bool {
+    for i in 0..c.entries.len() {
+        if matches(c.entries[i]) {
+            c.promote(i)
+            return true
+        }
+    }
+    false
+}
+
+// Call after a miss. A hit has already moved the matching entry to the front.
+fn PromptCache.keep<T>(mut c: PromptCache<T>, move value: T, tokens: T -> u64) {
+    let total = tokens(value)
+    c.entries.push(move value)
+    c.promote(c.entries.len()-1)
+    let count: u64 = 1
+    while count < c.limit && count < c.entries.len() {
+        total += tokens(c.entries[count])
+        if total > 4096 { break }
+        count += 1
+    }
+    while c.entries.len() > count { let _ = c.entries.pop() ?? break }
+}
+
+test "only an explicit limit from one to eight can retain more prompts" {
+    for value in ["","0","9","01"," 2","+4","34","-1","true"] { assert prompt_limit(value) == 1 }
+    for n in 1..9 { assert prompt_limit("$n") == n }
+}
+
+test "recent prompts share the token budget and keep the current prompt" {
+    let cache = PromptCache<u64> { limit: 8 }
+    for n in [1u64,2u64,4093u64] { cache.keep(n,{ x => x }) }
+    assert cache.entries == [4093u64,2u64,1u64]
+    cache.keep(3u64,{ x => x })
+    assert cache.entries == [3u64,4093u64]
+    cache.keep(4097u64,{ x => x })
+    assert cache.entries == [4097u64]
+    cache.keep(1u64,{ x => x })
+    assert cache.entries == [1u64]
+}

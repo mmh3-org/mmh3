@@ -1,0 +1,305 @@
+namespace h3net
+
+enum Operation {
+    Select { device: u32, consistent: bool }
+    Prepare(h3wire.Checkpoint)
+    Text(h3wire.EncodeText)
+    Audio { request: h3wire.DecodeAudio, latent: Vec<u8> }
+    Video { request: h3wire.DecodeVideo, latent: Vec<u8>, whole: bool }
+    Open { request: h3wire.OpenSession, context: Vec<u8> }
+    Connect(Vec<h3wire.PeerLink>)
+    Join(h3wire.SessionTable)
+    Step { request: h3wire.StepShard, latents: Vec<u8> }
+    Close
+}
+
+enum Answer {
+    Welcome(h3wire.Welcome)
+    Done
+    Text(Output<h3wire.TextStates>)
+    Audio(Output<h3wire.Samples>)
+    Canvas(Vec<u8>)
+    Frames(Output<h3wire.Frames>)
+    Links(Vec<h3wire.PeerLink>)
+    Ready(h3wire.SessionReady)
+    Velocity(Output<h3wire.VelocityPart>)
+    Error(Remote)
+}
+
+linear struct Call { slot: u64, op: Operation, reply: std.sync.Sink<Answer> }
+
+fn abandon(move call: Call) {
+    let Call { reply, .. } = move call
+    std.sync.Sink.release(move reply)
+}
+
+fn stopped() -> Remote { Remote { message: "worker stopped" } }
+
+fn invoke(queue: std.sync.Channel<Call>, slot: u64, move op: Operation) -> Answer fails { Remote } {
+    let answer = std.sync.Channel.new<Answer>(1)
+    defer std.sync.Channel.release(move answer)
+    let call = Call { slot, op: move op, reply: answer.sink() }
+    match queue.send(move call) {
+        .Ok(_) => (),
+        .Err(e) => {
+            match move e { .Closed { item } => abandon(move item), .Full { item } => abandon(move item) }
+            fail stopped()
+        }
+    }
+    let result = answer.recv() ?? fail stopped()
+    if result is .Error(e) { fail e.clone() }
+    move result
+}
+
+layer Proxy(queue: std.sync.Channel<Call>, slot: u64): Model {
+    fn select(device: u32, consistent: bool) -> h3wire.Welcome fails { Remote } {
+        let .Welcome(w) = invoke(queue, slot, .Select { device, consistent })? else { fail stopped() }
+        move w
+    }
+    fn prepare(checkpoint: h3wire.Checkpoint) {
+        let _ = invoke(queue, slot, .Prepare(checkpoint.clone())) ?? return
+    }
+    fn encode_text(request: h3wire.EncodeText) -> Output<h3wire.TextStates> fails { Remote } {
+        let .Text(t) = invoke(queue, slot, .Text(request.clone()))? else { fail stopped() }
+        move t
+    }
+    fn decode_audio(request: h3wire.DecodeAudio, latent: [u8]) -> Output<h3wire.Samples> fails { Remote } {
+        let .Audio(a) = invoke(queue, slot, .Audio { request: request.clone(), latent: latent.to_vec() })? else { fail stopped() }
+        move a
+    }
+    fn decode_video(request: h3wire.DecodeVideo, latent: [u8]) -> Vec<u8> fails { Remote } {
+        let .Canvas(c) = invoke(queue, slot, .Video { request: request.clone(), latent: latent.to_vec(), whole: false })? else { fail stopped() }
+        move c
+    }
+    fn decode_whole(request: h3wire.DecodeVideo, latent: [u8]) -> Output<h3wire.Frames> fails { Remote } {
+        let .Frames(f) = invoke(queue, slot, .Video { request: request.clone(), latent: latent.to_vec(), whole: true })? else { fail stopped() }
+        move f
+    }
+    fn open(request: h3wire.OpenSession, context: [u8]) -> Vec<h3wire.PeerLink> fails { Remote } {
+        let .Links(links) = invoke(queue, slot, .Open { request: request.clone(), context: context.to_vec() })? else { fail stopped() }
+        move links
+    }
+    fn connect(peers: [h3wire.PeerLink]) -> h3wire.SessionReady fails { Remote } {
+        let .Ready(offer) = invoke(queue, slot, .Connect(peers.to_vec()))? else { fail stopped() }
+        move offer
+    }
+    fn join(table: h3wire.SessionTable) fails { Remote } {
+        let _ = invoke(queue, slot, .Join(table.clone()))?
+    }
+    fn step(request: h3wire.StepShard, latents: [u8]) -> Output<h3wire.VelocityPart> fails { Remote } {
+        let .Velocity(v) = invoke(queue, slot, .Step { request, latents: latents.to_vec() })? else { fail stopped() }
+        move v
+    }
+    fn close() { let _ = invoke(queue, slot, .Close) ?? return }
+}
+
+fn execute(slot: u64, op: Operation, mut owner: u64) -> Answer needs { Model } fails { Remote } {
+    match op {
+        .Select { device, consistent } => .Welcome(Model.select(device, consistent)?),
+        .Prepare(c) => { Model.prepare(c); .Done },
+        .Text(t) => .Text(Model.encode_text(t)?),
+        .Audio { request, latent } => .Audio(Model.decode_audio(request, latent)?),
+        .Video { request, latent, whole } => {
+            if whole { .Frames(Model.decode_whole(request, latent)?) } else { .Canvas(Model.decode_video(request, latent)?) }
+        },
+        .Open { request, context } => {
+            if owner != 0 { fail Remote { message: "shard session already active" } }
+            let links = Model.open(request, context)?
+            owner = slot
+            .Links(move links)
+        },
+        .Connect(peers) => {
+            check_owner(owner, slot)?
+            .Ready(Model.connect(peers)?)
+        },
+        .Join(table) => {
+            check_owner(owner, slot)?
+            Model.join(table)?
+            .Done
+        },
+        .Step { request, latents } => {
+            check_owner(owner, slot)?
+            .Velocity(Model.step(request, latents)?)
+        },
+        .Close => {
+            check_owner(owner, slot)?
+            Model.close()
+            owner = 0
+            .Done
+        }
+    }
+}
+
+fn check_owner(owner: u64, slot: u64) fails { Remote } {
+    if owner != slot { fail Remote { message: "no active shard session" } }
+}
+
+fn handle(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>, free: std.sync.Channel<u64>)
+    needs { h3rdma.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    while true {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let .Ok(slot) = free.try_recv() else { continue }
+        defer { let _ = free.try_send(slot) }
+        provide { Proxy(queue, slot) } { serve(fd, token, limit) ?? continue }
+    }
+}
+
+pub const CONNECTIONS: u64 = 6
+
+fn handlers(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>) needs { h3rdma.Native, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    defer std.sync.Channel.close(queue)
+    let free = std.sync.Channel.new<u64>(CONNECTIONS)
+    defer std.sync.Channel.release(move free)
+    for i in 0..CONNECTIONS {
+        let sent = free.try_send(i+1)
+        assert sent.is_ok()
+    }
+    // One extra accept loop must decline connections when every slot is taken.
+    // Otherwise two leaders can each wait indefinitely for the rest of their ranks.
+    race {
+        handle(listener,token,limit,queue,free)?,
+        accept_group(listener,token,limit,queue,free)?
+    }
+}
+
+// This group has one accept loop per connection slot.
+fn accept_group(listener: std.os.Fd, token: str, limit: u64, queue: std.sync.Channel<Call>, free: std.sync.Channel<u64>)
+    needs { h3rdma.Native, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    race {
+        handle(listener,token,limit,queue,free)?,
+        handle(listener,token,limit,queue,free)?,
+        handle(listener,token,limit,queue,free)?,
+        handle(listener,token,limit,queue,free)?,
+        handle(listener,token,limit,queue,free)?,
+        handle(listener,token,limit,queue,free)?
+    }
+}
+
+pub service Residency {
+    fn now() -> u64
+    fn unload()
+}
+
+priv layer Transient: Residency {
+    fn now() -> u64 { 0 }
+    fn unload() {}
+}
+
+fn serve_calls(queue: std.sync.Channel<Call>, cancel: std.tasks.CancelToken, idle_ns: u64) needs { Model, Residency, std.tasks.Tasks } {
+    let owner = 0u64
+    let last: Option<u64> = .None
+    while !cancel.is_cancelled() {
+        let call = if owner == 0 && last.is_some() {
+            let elapsed = Residency.now() - (last ?? 0)
+            if elapsed >= idle_ns {
+                Residency.unload()
+                last = .None
+                continue
+            }
+            match move queue.recv_timeout(idle_ns - elapsed) {
+                .Ok(next) => move next,
+                .Err(.Timeout) => continue,
+                .Err(.Closed) => break
+            }
+        } else {
+            queue.recv() ?? break
+        }
+        if cancel.is_cancelled() {
+            abandon(move call)
+            break
+        }
+        let Call { slot, op, reply } = move call
+        defer std.sync.Sink.release(move reply)
+        let result = try { execute(slot, op, mut owner)? } catch { Remote { message } => Answer.Error(Remote { message }) }
+        if idle_ns > 0 && !(op is .Prepare(_)) && !(result is .Welcome(_)) && !(result is .Error(_)) {
+            last = .Some(Residency.now())
+        }
+        let _ = reply.send(move result)
+    }
+    stop_calls(queue)
+    if owner != 0 { Model.close() }
+}
+
+// A deferred shard close waits even under cancellation. Release its reply before joining.
+fn stop_calls(queue: std.sync.Channel<Call>) {
+    std.sync.Channel.close(queue)
+    while queue.try_recv() is .Ok(call) { abandon(move call) }
+}
+
+pub fn serve_many(listener: std.os.Fd, token: str, limit: u64) needs { h3rdma.Native, std.sys.Net, std.sys.Poll, std.tasks.Tasks, Model } fails { std.sys.IoError, std.Malformed } {
+    provide { Transient } { serve_resident(listener,token,limit,0)? }
+}
+
+/// Unloads on the dispatch thread once per idle period. Zero disables expiry.
+pub fn serve_resident(listener: std.os.Fd, token: str, limit: u64, idle_ns: u64)
+    needs { h3rdma.Native, std.sys.Net, std.sys.Poll, std.tasks.Tasks, Model, Residency } fails { std.sys.IoError, std.Malformed } {
+    check(limit > 0 && limit <= BODY_LIMIT)?
+    let queue = std.sync.Channel.new<Call>(CONNECTIONS)
+    defer std.sync.Channel.close_drain(move queue) { move call => abandon(move call) }
+    scope {
+        let sockets = fork { handlers(listener, token, limit, queue)? }
+        let cancel = std.tasks.scope_token()
+        serve_calls(queue, cancel, idle_ns)
+        std.tasks.Task.join(move sockets)?
+    }
+}
+
+pub linear struct Dispatchers { priv queues: Vec<std.sync.Channel<Call>> }
+
+pub fn Dispatchers.new(count: u64) -> Dispatchers {
+    let queues = Vec.new_linear<std.sync.Channel<Call>>()
+    for _ in 0..count { queues.push_linear(std.sync.Channel.new<Call>(CONNECTIONS)) }
+    Dispatchers { queues: move queues }
+}
+
+pub fn Dispatchers.release(move d: Dispatchers) {
+    let Dispatchers { queues } = move d
+    queues.drain_with({ move queue => std.sync.Channel.close_drain(move queue) { move call => abandon(move call) } })
+}
+
+@derive(Copy)
+pub struct Dispatcher { priv queue: view std.sync.Channel<Call> }
+
+pub fn Dispatchers.at(d: Dispatchers, index: u64) -> Dispatcher from { d } {
+    Dispatcher { queue: d.queues[index] }
+}
+
+pub fn Dispatcher.run(d: Dispatcher, idle: u64, cancel: std.tasks.CancelToken) needs { Model, Residency, std.tasks.Tasks } {
+    serve_calls(d.queue,cancel,idle)
+}
+
+// Each handler serialises one connection and starts the next with a fresh Select.
+// A queue can hold one outstanding call from every handler, even during a peer exchange.
+fn route_calls(d: Dispatchers, incoming: std.sync.Channel<Call>) {
+    defer stop_calls(incoming)
+    let selected = Vec.filled<u64>(CONNECTIONS,0)
+    loop {
+        let call = incoming.recv() ?? break
+        let i = call.slot - 1
+        if call.op is .Select { device, .. } {
+            if device.to_u64() >= d.queues.len_linear() {
+                let _ = call.reply.send(.Error(Remote { message: "no such device slot" }))
+                abandon(move call)
+                continue
+            }
+            selected[i] = device.to_u64()
+        }
+        if d.queues[selected[i]].send(move call) is .Err(e) {
+            match move e { .Closed { item } => abandon(move item), .Full { item } => abandon(move item) }
+        }
+    }
+}
+
+pub fn Dispatchers.listen(d: Dispatchers, listener: std.os.Fd, token: str, limit: u64)
+    needs { h3rdma.Native, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    defer { for i in 0..d.queues.len_linear() { std.sync.Channel.close(d.queues[i]) } }
+    check(limit > 0 && limit <= BODY_LIMIT)?
+    let incoming = std.sync.Channel.new<Call>(CONNECTIONS)
+    defer std.sync.Channel.close_drain(move incoming) { move call => abandon(move call) }
+    scope {
+        let sockets = fork { handlers(listener,token,limit,incoming)? }
+        route_calls(d,incoming)
+        std.tasks.Task.join(move sockets)?
+    }
+}

@@ -154,7 +154,8 @@ This setting applies to weights read straight into place. Aligned reads through 
 buffer still run in sequence.
 
 By default, Rust asks macOS to bypass the page cache. Set `MMH3_USE_PAGE_CACHE=1` to
-use it.
+use it. The [Blood host](../blood/README.md) defaults to one reader and uses the page
+cache unless `MMH3_NOCACHE=1` is set.
 
 ## Multiple seeds
 

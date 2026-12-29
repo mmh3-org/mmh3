@@ -1,0 +1,12 @@
+[package]
+name = "mmh3-blood-metal"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+mmh3-metal = { path = "../../crates/mmh3-metal" }
+mmh3-core = { path = "../../crates/mmh3-core" }
+rayon = "1.11"

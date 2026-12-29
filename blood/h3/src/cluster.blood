@@ -1,0 +1,145 @@
+namespace h3
+
+priv layer WorkerResidency(state: std.sync.Shared<std.sync.Mutex<StepState>>): h3net.Residency
+    needs { std.sys.Clock, h3gpu.Gpu, h3gpu.Disk } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn unload() { std.sync.Shared.with_mutex(state, { mut held => held.unload() }) }
+}
+
+fn worker_cli(root: str, args: [str])
+    needs { h3rdma.Native, std.sys.Poll, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+    fails { h3cli.Error, h3graph.Problem, h3net.Remote, std.sys.IoError, std.Malformed } {
+    let m = Map.new<str,str>()
+    let i: u64 = 0
+    while i < args.len() {
+        let key = args[i]
+        if i+1 >= args.len() || m.contains(key) { fail h3graph.Problem { message: "each worker option needs one value" } }
+        match key {
+            "--models" | "--listen" | "--probe" | "--token" | "--vram-budget" | "--idle-unload" | "--transport" | "--devices" =>
+                { m.insert(key.clone(),args[i+1].clone()) }
+            _ => fail h3graph.Problem { message: "unknown worker option $key" }
+        }
+        i += 2
+    }
+    let token = if m.lookup("--token") is .Some(path) {
+        let raw = std.sys.Fs.read_text(path) ?? fail h3graph.Problem { message: "cannot read token file" }
+        if raw.trim().is_empty() { fail h3graph.Problem { message: "empty token file" } }
+        raw.trim().clone()
+    } else { "" }
+    let transport = m.get("--transport") ?? "auto"
+    if transport != "auto" && transport != "socket" { fail h3graph.Problem { message: "expected auto or socket transport" } }
+    std.sys.Process.ignore_sigpipe()
+    if m.lookup("--probe") is .Some(peer) { h3lead.probe_worker(peer,token,transport == "auto")?; return }
+    let ids = worker_cards(m.lookup("--devices"),h3gpu.Gpu.count())?
+    let models = m.get("--models") ?? (std.sys.Env.var("MMH3_MODELS") ?? "")
+    if models.is_empty() { fail h3graph.Problem { message: "expected --models or MMH3_MODELS" } }
+    let listen = m.get("--listen") ?? "127.0.0.1:7833"
+    let address = h3lead.endpoint(listen)?
+    let budget = std.num.parse_f32(m.get("--vram-budget") ?? "0") ?? fail h3graph.Problem { message: "invalid memory budget" }
+    let idle = h3server.idle_seconds(m.get("--idle-unload") ?? "0") ?? fail h3graph.Problem { message: "invalid idle interval" }
+    let pid = std.sys.Random.bytes(8) ?? fail h3graph.Problem { message: "unable to identify worker" }
+    let process = std.bytes.load_u64_le(pid,0)
+    // Initialise every card before listening, then transfer each linear context to one task.
+    let slots = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Option<WorkerSlot>>>>()
+    defer slots.drain_with({ move slot =>
+        std.sync.Shared.release_mutex_with(move slot,{ move held =>
+            if move held is .Some(s) { WorkerSlot.close(move s) }
+        })
+    })
+    let any_fast = false
+    let diffusion = std.sys.Fs.exists(std.path.join(models,"diffusion_models")) ?? false
+    for index in ids {
+        let card = device_on(root,index.to_u32())?
+        errdefer h3gpu.Device.close(move card)
+        card.worker_limit(budget,ids)?
+        any_fast = any_fast || card.fast
+        let steps = card.fast && diffusion
+        let speed = if steps { worker_speed(card)? } else { Option<h3wire.Speed>.None }
+        if speed is .Some(s) {
+            std.sys.Stdio.eprintln("card $index throughput ${s.gemm_tops} TOPS at the block product, ${s.attention_tops} TOPS at attention and ${s.bandwidth_gbytes} GB/s copying")
+        }
+        let prompt = PromptCache<WorkerPrompt> { limit: configured_prompts() }
+        let state = std.sync.Shared.new_mutex<StepState>(StepState { prompt: move prompt, media: MediaCache.new(card,true), auto_transport: transport == "auto" })
+        slots.push_linear(std.sync.Shared.new_mutex<Option<WorkerSlot>>(.Some(WorkerSlot { card: move card, steps, speed, state: move state })))
+    }
+    let offers = catalogue(models,any_fast)?
+    let listener = h3net.listen(address)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("worker listening on ${address.ip().text()}:${std.sys.Net.local_port(listener)?}")
+    let idle_ns = h3server.idle_timeout_ns(idle) ?? 0
+    if slots.len_linear() == 1 {
+        let .Some(slot) = std.sync.Shared.with_mutex(slots[0],{ mut s => s.take() }) else { return }
+        defer WorkerSlot.close(move slot)
+        provide { Inference(0,1,slot.card,models,offers,slot.steps,slot.speed,process,token,address,slot.state), WorkerResidency(slot.state) } {
+            h3net.serve_resident(listener,token,h3net.BODY_LIMIT,idle_ns)?
+        }
+    } else {
+        let queues = h3net.Dispatchers.new(ids.len())
+        defer h3net.Dispatchers.release(move queues)
+        run_slots(slots,0,queues,listener,models,offers,process,token,address,idle_ns)?
+    }
+}
+
+fn worker_cards(input: Option<str>, count: u32) -> Vec<u64> fails { h3cli.Error } {
+    let requested = if input is .Some(text) { h3cli.parse_devices(text)? } else { Vec.new<u64>() }
+    let ids = h3cli.selected_cards(requested,count.to_u64())?
+    if ids.is_empty() { fail h3cli.Error { message: "no local device available" } }
+    if ids.len() > h3net.CONNECTIONS { fail h3cli.Error { message: "worker supports at most ${h3net.CONNECTIONS} concurrent connections" } }
+    ids
+}
+
+linear struct WorkerSlot {
+    card: h3gpu.Device
+    steps: bool
+    speed: Option<h3wire.Speed>
+    state: std.sync.Shared<std.sync.Mutex<StepState>>
+}
+
+fn WorkerSlot.close(move slot: WorkerSlot) needs { h3rdma.Native, h3gpu.Gpu, h3gpu.Disk, std.sys.Net } {
+    let WorkerSlot { card, state, .. } = move slot
+    release_sessions(move state)
+    h3gpu.Device.close(move card)
+}
+
+fn run_slots(slots: [std.sync.Shared<std.sync.Mutex<Option<WorkerSlot>>>], i: u64, queues: h3net.Dispatchers, listener: std.os.Fd, models: str, offers: [Offer],
+    process: u64, token: str, address: std.sys.SocketAddr, idle: u64)
+    needs { h3rdma.Native, std.sys.Poll, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+    fails { std.sys.IoError, std.Malformed } {
+    if i == slots.len() { queues.listen(listener,token,h3net.BODY_LIMIT)?; return }
+    scope {
+        let cancel = std.tasks.scope_token()
+        let queue = queues.at(i)
+        let task = fork {
+            // The pooled reader borrows the main task's lanes and cannot cross a fork.
+            provide { h3gpu.Serial } { run_slot(slots[i],i,slots.len(),queue,models,offers,process,token,address,idle,cancel) }
+        }
+        defer std.tasks.Task.join_ok(move task)
+        run_slots(slots,i+1,queues,listener,models,offers,process,token,address,idle)?
+    }
+}
+
+fn run_slot(shared: std.sync.Shared<std.sync.Mutex<Option<WorkerSlot>>>, i: u64, count: u64, queue: h3net.Dispatcher, models: str, offers: [Offer],
+    process: u64, token: str, address: std.sys.SocketAddr, idle: u64, cancel: std.tasks.CancelToken)
+    needs { h3rdma.Native, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader, h3numeric.HostMath } {
+    let .Some(slot) = std.sync.Shared.with_mutex(shared,{ mut s => s.take() }) else { return }
+    defer WorkerSlot.close(move slot)
+    let available = slot_offers(offers,slot.card.fast)
+    provide { Inference(i.to_u32(),count.to_u32(),slot.card,models,available,slot.steps,slot.speed,process,token,address,slot.state), WorkerResidency(slot.state) } {
+        queue.run(idle,cancel)
+    }
+}
+
+test "device topology preserves worker order and limits local generation to one card" {
+    assert worker_cards(.None,3)? == [0u64,1,2]
+    assert worker_cards(.Some("2, 0,2"),3)? == [2u64,0,2]
+    assert (try worker_cards(.Some("0,3"),3)).is_err()
+    assert (try worker_cards(.Some("1,"),2)).is_err()
+    assert (try worker_cards(.Some(""),2)).is_err()
+    assert (try worker_cards(.None,0)).is_err()
+    assert (try worker_cards(.None,7)).is_err()
+    let o = h3cli.parse("image",["--prompt","x","--out","x.png","--devices","1"])?
+    assert local_card(o,2)? == 1
+    assert (try local_card(o,1)).is_err()
+    o.devices.push(0)
+    assert (try local_card(o,2)).is_err()
+}

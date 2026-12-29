@@ -1,0 +1,148 @@
+namespace h3cpu
+
+fn half_value(v: u32) -> f32 {
+    let sign = (v & 32768) << 16
+    let exp = (v >> 10) & 31
+    let fraction = v & 1023
+    if exp == 0 {
+        let magnitude: f32 = fraction.to_f32() / 16777216.0
+        return std.f32.from_bits(sign | magnitude.to_bits())
+    }
+    let e = if exp == 31 { 255 } else { exp + 112 }
+    std.f32.from_bits(sign | (e << 23) | (fraction << 13))
+}
+
+fn fixture_values(fd: std.os.Fd, t: h3file.Tensor) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let buf = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, t.offset, t.length, mut buf)? != t.length { fail Problem { message: "short read" } }
+    let data = buf.view_of()
+    let v = Vec.new<f32>()
+    match t.dtype {
+        "F32" => { for i in 0..(t.length / 4) { v.push(std.f32.from_bits(std.bytes.load_u32_le(data, i * 4))) } }
+        "BF16" => { for i in 0..(t.length / 2) { v.push(std.f32.from_bits(std.bytes.load_u16_le(data, i * 2).to_u32() << 16)) } }
+        "F16" => { for i in 0..(t.length / 2) { v.push(half_value(std.bytes.load_u16_le(data, i * 2).to_u32())) } }
+        _ => fail Problem { message: "unexpected fixture type" }
+    }
+    v
+}
+
+fn tensor(fd: std.os.Fd, index: h3file.Index, name: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let .Some(t) = index.lookup(name) else { fail Problem { message: "missing $name" } }
+    fixture_values(fd, t)?
+}
+
+fn close(x: [f32], y: [f32]) {
+    let n = x.len()
+    assert n == y.len()
+    let scale: f32 = 0.0
+    let worst: f32 = 0.0
+    for i in 0..n {
+        scale = scale.max(y[i].abs())
+        worst = worst.max((x[i] - y[i]).abs())
+    }
+    let cosine = dot(x, 0, y, 0, n) / (dot(x, 0, x, 0, n) * dot(y, 0, y, 0, n)).sqrt()
+    assert cosine > 0.999999 && worst <= scale * 0.0001
+}
+
+fn tiny() -> DitConfig {
+    DitConfig { hidden: 192, heads: 2, head_dim: 128, ffn: 256, layers: 2, refiner_layers: 1,
+        text_dim: 64, video_channels: 24, audio_channels: 32, norm_eps: 0.00001 }
+}
+
+test "ComfyUI tiny FP32 states and velocities with and without references" {
+    provide { std.sys.SystemFs } {
+        let path = "../tests/fixtures/dit_tiny.safetensors"
+        let index = h3file.open(path)?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let w = DitWeights { tensors: [] }
+        for t in index.tensors {
+            if t.name.starts_with("weight.") {
+                w.tensors.push(h3file.F32Tensor { name: t.name[7..].clone(), shape: t.shape.clone(), values: fixture_values(fd, t)? })
+            }
+        }
+        let inputs = DitInputs {
+            layout: h3layout.PackedLayout.text_to_video(7, 7, 4, 6, 9),
+            context: tensor(fd, index, "input.context")?, audio: tensor(fd, index, "input.audio")?,
+            video: tensor(fd, index, "input.video")?, conditions: [],
+            sigma: tensor(fd, index, "input.timestep")?[0] / 1000.0, shift_video: 12.0, shift_audio: 3.0
+        }
+        let trace = forward(w, tiny(), inputs)?
+        close(trace.text_states, tensor(fd, index, "intermediate.text_states")?)
+        assert trace.block_outputs.len() == 2
+        for i in 0..2 { close(trace.block_outputs[i], tensor(fd, index, "intermediate.block.$i")?) }
+        close(trace.video, tensor(fd, index, "output.video")?)
+        close(trace.audio, tensor(fd, index, "output.audio")?)
+
+        inputs.layout = h3layout.PackedLayout.new(7, 7, 4, 6, 9, [], [
+            .Picture { latent_height: 2, latent_width: 8 },
+            .Video { latent_frames: 2, latent_height: 4, latent_width: 6, audio_frames: 4 },
+            .Audio { audio_frames: 5 }
+        ])
+        inputs.conditions = [
+            Condition { kind: .ReferenceVideo(0), video_width: 8, values: tensor(fd, index, "input.reference.picture")? },
+            Condition { kind: .ReferenceAudio(1), video_width: 0, values: tensor(fd, index, "input.reference.soundtrack")? },
+            Condition { kind: .ReferenceVideo(1), video_width: 6, values: tensor(fd, index, "input.reference.clip")? },
+            Condition { kind: .ReferenceAudio(2), video_width: 0, values: tensor(fd, index, "input.reference.sound")? }
+        ]
+        let conditioned = forward(w, tiny(), inputs)?
+        close(conditioned.video, tensor(fd, index, "output.reference.video")?)
+        close(conditioned.audio, tensor(fd, index, "output.reference.audio")?)
+    }
+}
+
+test "reject missing weights, malformed storage and incompatible projection dimensions" {
+    let w = DitWeights { tensors: [] }
+    for i in 0..3 {
+        let rejected = try {
+            let _ = w.linear([1.0], "x", 1, 1, false)?
+            false
+        } catch { Problem { .. } => true }
+        assert rejected
+        if i == 0 { w.tensors.push(h3file.F32Tensor { name: "x.weight", shape: [2, 1], values: [1.0] }) }
+        if i == 1 { w.tensors[0].values.push(2.0) }
+    }
+}
+
+test "stable softmax isolates heads and avoids overflow" {
+    let x: Vec<f32> = [100.0, 0.0, -100.0, 0.0]
+    let y = attention(x, x, [2.0, 4.0, 6.0, 8.0], 2, 1)
+    assert y == [2.0, 6.0, 6.0, 6.0]
+}
+
+test "reject invalid schedules, context shapes and missing conditions before projections" {
+    let inputs = DitInputs {
+        layout: h3layout.PackedLayout.text_to_video(0, 1, 2, 2, 1),
+        context: [], audio: [], video: [], conditions: [], sigma: 0.5, shift_video: 12.0, shift_audio: 0.0
+    }
+    for i in 0..3 {
+        let rejected = try {
+            validate(tiny(), inputs)?
+            false
+        } catch { Problem { .. } => true }
+        assert rejected
+        if i == 0 {
+            inputs.shift_audio = 3.0
+            inputs.context.push(1.0)
+        }
+        if i == 1 {
+            inputs.context.clear()
+            inputs.layout = h3layout.PackedLayout.new(0, 1, 2, 2, 1, [], [.Audio { audio_frames: 1 }])
+        }
+    }
+}
+
+test "reject incomplete patches and latent lengths that disagree with the layout" {
+    let malformed = try {
+        let _ = reorder([1.0, 2.0, 3.0, 4.0], 1, 4, false)?
+        false
+    } catch { Problem { .. } => true }
+    assert malformed
+    let w = DitWeights { tensors: [] }
+    let layout = h3layout.PackedLayout.text_to_video(0, 1, 2, 2, 1)
+    let short = try {
+        let _ = w.embed(tiny(), layout.segment(.Audio), [1.0], 0)?
+        false
+    } catch { Problem { message } => message == "latent does not match segment" }
+    assert short
+}

@@ -1,0 +1,45 @@
+namespace h3dwd
+
+fn require(g: h3graph.Graph, key: str, shape: [u64], dtype: str) fails { h3graph.Problem } {
+    let t = g.spec(key)?
+    if t.dtype != dtype || t.shape.len() != shape.len() {
+        fail h3graph.Problem { message: "incompatible DWD tensor $key" }
+    }
+    for i in 0..shape.len() {
+        if t.shape[i] != shape[i] { fail h3graph.Problem { message: "invalid DWD shape for $key" } }
+    }
+}
+
+fn layer(g: h3graph.Graph, name: str, outputs: u64, inputs: u64, quantisable: bool) fails { h3graph.Problem } {
+    let key = "${name}.weight"
+    let quantised = quantisable && g.kind(key)? == "I8"
+    require(g, key, [outputs, inputs], if quantised { "I8" } else { "F16" })?
+    require(g, "${name}.bias", [outputs], "F16")?
+    if quantised {
+        require(g, "${name}.weight_scale", [outputs, 1], "F32")?
+        let layout = g.spec("${name}.comfy_quant")?
+        if layout.dtype != "U8" || layout.bytes == 0 {
+            fail h3graph.Problem { message: "invalid ConvRot metadata for $name" }
+        }
+    }
+}
+
+/// Checks stripped tensor names, shapes and dtypes. The loader must validate ConvRot JSON.
+pub fn validate(g: h3graph.Graph) fails { h3graph.Problem } {
+    require(g, "register_tokens", [1, 4, 2048], "F16")?
+    require(g, "norm_out.weight", [2048], "F16")?
+    require(g, "norm_out.bias", [2048], "F16")?
+    layer(g, "feature_expand", 8192, 5376, false)?
+    layer(g, "first_frame_proj_out", 768, 2048, false)?
+    layer(g, "proj_out", 3072, 2048, false)?
+    for i in 0..8 {
+        let block = "blocks.$i"
+        for suffix in ["norm1.weight", "norm2.weight", "scale1", "scale2"] {
+            require(g, "${block}.$suffix", [2048], "F16")?
+        }
+        layer(g, "${block}.attn.to_qkv", 6144, 2048, true)?
+        layer(g, "${block}.attn.to_out", 2048, 2048, true)?
+        layer(g, "${block}.ff.w1", 16384, 2048, true)?
+        layer(g, "${block}.ff.w2", 2048, 8192, true)?
+    }
+}

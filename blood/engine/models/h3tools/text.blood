@@ -1,0 +1,133 @@
+namespace h3tools
+
+fn Golden.tags(f: Golden) -> Vec<h3layout.Modality> needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    let tags = Vec.new<h3layout.Modality>()
+    for id in f.integers("token_tags")? {
+        tags.push(match id { 0 => .Video, 2 => .Audio, _ => .Text })
+    }
+    tags
+}
+
+fn picture(t: Tensor) -> h3media.Picture fails { h3graph.Problem } {
+    let s = t.shape
+    if s.len() != 3 || s[2] != 3 || s[0]%32 != 0 || s[1]%32 != 0 { fail problem("expected RGB picture with axes divisible by 32") }
+    let pixels = Vec.with_capacity<f32>(t.data.len())
+    for c in 0..3 {
+        for i in 0..(s[0]*s[1]) { pixels.push(t.data[3*i+c]) }
+    }
+    h3media.Picture { width: s[1], height: s[0], pixels: move pixels }
+}
+
+fn validate_ids(ids: [u32], expected: [u64]) fails { h3graph.Problem } {
+    if ids.is_empty() || ids.len() != expected.len() { fail problem("token counts differ from the golden data") }
+    for i in 0..ids.len() {
+        let id = if expected[i] == std.u64.MAX { h3picture.IMAGE_PAD.to_u64() } else { expected[i] }
+        if ids[i].to_u64() != id { fail problem("token $i differs, expected $id, got ${ids[i]}") }
+    }
+}
+
+fn text_encoder(root: str, mut r: Request)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk }
+    fails { h3cli.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let f = golden(r.dir)?
+    let source = f.metadata("prompt")?
+    let ids = f.integers("token_ids")?
+    let refs = Vec.new<h3picture.PromptReference>()
+    let patches = Vec.new<Vec<f32>>()
+    let grids = Vec.new<h3picture.VisionGrid>()
+    while f.index.lookup("picture.${refs.len()}.pixels").is_some() {
+        let image = picture(f.tensor("picture.${refs.len()}.pixels",false)?)?
+        let (grid,data) = h3picture.patchify_picture(image)
+        refs.push(.Picture(grid))
+        grids.push(grid)
+        patches.push(move data)
+    }
+    let tokenizer = h3tokens.Tokenizer.new(std.sys.Fs.read_text("$root/crates/mmh3-core/src/tokenizer/merges.txt")?)?
+    let p = h3picture.vision_prompt(tokenizer,source,refs)
+    validate_ids(p.ids,ids)?
+    line("${ids.len()} tokens match")?
+    if !refs.is_empty() {
+        if f.tags()? != p.modalities || p.picture_starts.len() != refs.len() { fail problem("token tags differ from the golden data") }
+        line("${refs.len()} pictures, token tags match")?
+    }
+    r.resolve("text-encoder")?
+    let d = h3.device(root)?
+    defer h3gpu.Device.close(move d)
+    h3.configure(mut d,r.options)?
+    let files = h3gpu.Files.new()
+    defer h3gpu.Files.close(move files)
+    let g = h3graph.Graph.new()
+    let id = files.add(r.weights)?
+    let header = h3lead.checkpoint(r.weights)?
+    h3lead.index(mut g,header,id,"model.")?
+    let features = Vec.new<h3qwen.Picture>()
+    let names = Vec.new<str>()
+    let outputs = Vec.new<h3graph.Buffer>()
+    if !refs.is_empty() {
+        for t in header.tensors {
+            if t.name.starts_with("visual.") {
+                g.tensors.insert(t.name.clone(),h3graph.Tensor { shape: t.shape.clone(), dtype: t.dtype.clone(), file: id, offset: t.offset, bytes: t.length })
+            }
+        }
+        let table = h3lead.load_values(r.weights,"visual.pos_embed.weight")?
+        if table.len() != 2304*1152 { fail problem("invalid visual position table") }
+        for i in 0..grids.len() {
+            let grid = grids[i]
+            let x = g.floats(grid.patches(),1536,patches[i].clone())?
+            let y = g.floats(grid.patches(),1152,h3picture.position_embeddings(table,grid))?
+            let v = h3qwen.vision(mut g,x,y,grid.width,p.picture_starts[i],true)?
+            outputs.push(v.merged)
+            names.push("picture.$i.merged")
+            for j in 0..v.deepstack.len() {
+                outputs.push(v.deepstack[j])
+                names.push("picture.$i.deepstack.$j")
+            }
+            features.push(move v)
+        }
+    }
+    let pos = Vec.new<h3qwen.Position>()
+    for item in p.positions { pos.push(h3qwen.Position { time: item.time, height: item.height, width: item.width }) }
+    let capture = Vec.new<u64>()
+    for t in f.index.tensors {
+        if t.name.starts_with("layer.") { capture.push(std.num.parse_u64(t.name[6..]) ?? fail problem("invalid layer number")) }
+    }
+    let enc = h3qwen.encode_prompt(mut g,p.ids,pos,features,capture,true)?
+    for j in capture {
+        names.push("layer.$j")
+        outputs.push(enc.layers.get(j) ?? fail problem("missing output for layer $j"))
+    }
+    names.push("context")
+    outputs.push(enc.context)
+    let result = d.execute(files,g,Map.new(),outputs)?
+    for i in 0..names.len() {
+        let actual = Tensor { shape: [outputs[i].rows,outputs[i].cols], data: result[i].clone() }
+        let ref = f.tensor(names[i],false)?
+        compare(names[i],actual,ref,"")?
+        if names[i] == "context" {
+            let n = enc.context.cols
+            let begin: u64 = 0
+            for j in 0..=grids.len() {
+                let end = if j == grids.len() { ids.len() } else { p.picture_starts[j] }
+                if begin < end {
+                    let span = Metrics {}
+                    span.add(actual.data[begin*n..end*n],ref.data[begin*n..end*n])?
+                    span.report("text $j","")?
+                }
+                if j < grids.len() {
+                    begin = end + grids[j].tokens()
+                    let span = Metrics {}
+                    span.add(actual.data[end*n..begin*n],ref.data[end*n..begin*n])?
+                    span.report("picture $j","")?
+                }
+            }
+            let first = Metrics {}
+            first.add(actual.data[..n],ref.data[..n])?
+            first.report("token 0","")?
+            if ids.len() > 1 {
+                let rest = Metrics {}
+                rest.add(actual.data[n..],ref.data[n..])?
+                rest.report("others","")?
+            }
+        }
+    }
+}

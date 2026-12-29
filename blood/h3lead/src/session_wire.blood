@@ -1,0 +1,206 @@
+namespace h3lead
+
+priv fn session_problem(message: str) -> h3graph.Problem { h3graph.Problem { message: message.clone() } }
+
+priv fn wire_extent(n: u64) -> u32 fails { h3graph.Problem } {
+    if n > 4294967295 { fail session_problem("session dimension exceeds 32 bits") }
+    n.to_u32()
+}
+
+priv fn wire_values(shape: [u32]) -> u64 fails { h3graph.Problem } {
+    h3wire.elements(shape) ?? fail session_problem("session shape overflows")
+}
+
+priv fn check_video(shape: [u32]) fails { h3graph.Problem } {
+    if shape[0].to_u64() != h3layout.VIDEO_LATENT_CHANNELS || shape[1] == 0 || shape[2] == 0 || shape[3] == 0 {
+        fail session_problem("invalid session video shape")
+    }
+    if shape[2] % 2 != 0 || shape[3] % 2 != 0 { fail session_problem("incomplete session video patches") }
+}
+
+priv fn check_audio(shape: [u32]) fails { h3graph.Problem } {
+    if shape[0].to_u64() != h3layout.AUDIO_LATENT_CHANNELS || shape[1].to_u64() != h3layout.AUDIO_CHANNELS || shape[2] == 0 {
+        fail session_problem("invalid session audio shape")
+    }
+}
+
+pub fn session_shape(video: [u32], audio: [u32]) -> h3layout.GenerationShape fails { h3graph.Problem } {
+    check_video(video)?
+    let limit = (h3net.BODY_LIMIT - h3wire.STEP_SHARD_BYTES) / 4
+    let samples = wire_values(video)?
+    let sound = wire_values(audio)?
+    if samples > limit || sound > limit - samples { fail session_problem("session latents exceed the message limit") }
+    let t = video[1].to_u64()
+    let h = video[2].to_u64() * 16
+    let w = video[3].to_u64() * 16
+    if t != 1 && t % 5 != 2 { fail session_problem("invalid session frame count") }
+    let shape = if t == 1 {
+        h3layout.GenerationShape.image(w, h) ?? fail session_problem("invalid session canvas")
+    } else {
+        h3layout.GenerationShape.new(w, h, (t-2)/5*17+5) ?? fail session_problem("invalid session canvas")
+    }
+    let expected = shape.audio_latent_shape()
+    for i in 0..3 {
+        if audio[i].to_u64() != expected[i] { fail session_problem("session audio does not match its video") }
+    }
+    shape
+}
+
+priv fn check_rows(c: Conditions, i: u64, shape: [u32]) fails { h3graph.Problem } {
+    if i >= c.rows.len() { fail session_problem("condition count mismatch") }
+    if c.rows[i].len() != wire_values(shape)? { fail session_problem("condition $i shape mismatch") }
+}
+
+priv fn put_video(mut b: std.bytes.Bytes, c: Conditions, i: u64, frames: u64, h: u64, w: u64) -> [u32; 4] fails { h3graph.Problem } {
+    let channels = h3layout.VIDEO_LATENT_CHANNELS
+    let shape: [u32; 4] = [channels.to_u32(), wire_extent(frames)?, wire_extent(h)?, wire_extent(w)?]
+    check_video(shape)?
+    check_rows(c, i, shape)?
+    for channel in 0..channels {
+        for y in 0..(frames*h) {
+            for x in 0..w {
+                let patch = y/2*(w/2) + x/2
+                b.push_u32_le(c.rows[i][(patch*channels + channel)*4 + y%2*2 + x%2].to_bits())
+            }
+        }
+    }
+    shape
+}
+
+priv fn put_audio(mut b: std.bytes.Bytes, c: Conditions, i: u64, frames: u64) -> [u32; 3] fails { h3graph.Problem } {
+    let channels = h3layout.AUDIO_LATENT_CHANNELS
+    let shape: [u32; 3] = [channels.to_u32(), h3layout.AUDIO_CHANNELS.to_u32(), wire_extent(frames)?]
+    check_audio(shape)?
+    check_rows(c, i, shape)?
+    for channel in 0..channels {
+        for j in 0..(frames*h3layout.AUDIO_CHANNELS) { b.push_u32_le(c.rows[i][j*channels + channel].to_bits()) }
+    }
+    shape
+}
+
+pub fn encode_session_inputs(shape: h3layout.GenerationShape, prompt: [f32], conditions: Conditions) -> (Vec<h3wire.Condition>,Vec<u8>)
+    fails { h3graph.Problem } {
+    let tokens = prompt.len() / CONTEXT_WIDTH
+    if tokens == 0 || prompt.len() % CONTEXT_WIDTH != 0 { fail session_problem("invalid session context") }
+    let tagged = !conditions.modalities.is_empty()
+    if tagged && conditions.modalities.len() != tokens { fail session_problem("prompt modality count mismatch") }
+    let size = prompt.len()*4 + tokens
+    for rows in conditions.rows { size += rows.len()*4 }
+    let b = std.bytes.Bytes.with_capacity(size)
+    for x in prompt { b.push_u32_le(x.to_bits()) }
+    for i in 0..tokens {
+        b.push_byte(if !tagged { 1 } else { match conditions.modalities[i] { .Video => 0, .Text => 1, .Audio => 2 } })
+    }
+    let named = Vec.with_capacity<h3wire.Condition>(conditions.keyframes.len() + conditions.references.len())
+    let next: u64 = 0
+    for k in conditions.keyframes {
+        if k.frame_index >= shape.frames { fail session_problem("keyframe lies outside the video") }
+        let item = h3wire.Condition {
+            kind: h3wire.KEYFRAME, frame_index: wire_extent(k.frame_index)?, video_shape: [0,0,0,0], audio_shape: [0,0,0]
+        }
+        if k.latent_frames > 0 {
+            item.video_shape = put_video(mut b, conditions, next, k.latent_frames, shape.height/16, shape.width/16)?
+            next += 1
+        }
+        if k.audio_frames > 0 {
+            item.audio_shape = put_audio(mut b, conditions, next, k.audio_frames)?
+            next += 1
+        }
+        named.push(item)
+    }
+    for r in conditions.references {
+        let item = h3wire.Condition { kind: h3wire.REFERENCE_PICTURE, frame_index: 0, video_shape: [0,0,0,0], audio_shape: [0,0,0] }
+        match r {
+            .Picture { latent_height, latent_width } => {
+                item.video_shape = put_video(mut b, conditions, next, 1, latent_height, latent_width)?
+            },
+            .Video { latent_frames, latent_height, latent_width, audio_frames } => {
+                item.kind = h3wire.REFERENCE_VIDEO
+                // The wire carries a clip's video first, the packed rows its soundtrack first.
+                let sound: u64 = if audio_frames > 0 { 1 } else { 0 }
+                item.video_shape = put_video(mut b, conditions, next + sound, latent_frames, latent_height, latent_width)?
+                if sound > 0 { item.audio_shape = put_audio(mut b, conditions, next, audio_frames)? }
+                next += sound
+            },
+            .Audio { audio_frames } => {
+                item.kind = h3wire.REFERENCE_AUDIO
+                item.audio_shape = put_audio(mut b, conditions, next, audio_frames)?
+            },
+        }
+        next += 1
+        named.push(item)
+    }
+    if next != conditions.rows.len() { fail session_problem("condition count mismatch") }
+    (move named, b.into_vec())
+}
+
+priv fn take_values(data: [u8], mut at: u64, shape: [u32]) -> Vec<f32> fails { h3graph.Problem } {
+    let n = wire_values(shape)?
+    if n > (data.len() - at) / 4 { fail session_problem("session carried too few bytes") }
+    let start = at
+    at += n*4
+    from_wire(data[start..at]) ?? fail session_problem("non-finite session input")
+}
+
+pub fn decode_session_inputs(request: h3wire.OpenSession, data: [u8]) -> (h3layout.GenerationShape,Vec<f32>,Conditions)
+    fails { h3graph.Problem } {
+    let shape = session_shape(request.video_shape, request.audio_shape)?
+    let tokens = request.context_shape[0].to_u64()
+    if tokens == 0 || request.context_shape[1].to_u64() != CONTEXT_WIDTH { fail session_problem("invalid session context") }
+    if data.len() < tokens*(CONTEXT_WIDTH*4 + 1) { fail session_problem("session carried too few context bytes") }
+    let at: u64 = 0
+    let prompt = take_values(data, mut at, request.context_shape)?
+    let c = Conditions {}
+    let plain = true
+    for tag in data[at..at+tokens] {
+        if tag > 2 { fail session_problem("invalid prompt modality") }
+        if tag != 1 { plain = false }
+    }
+    if !plain {
+        for tag in data[at..at+tokens] { c.modalities.push(if tag == 0 { .Video } else if tag == 1 { .Text } else { .Audio }) }
+    }
+    at += tokens
+    let reference_rows = Vec.new<Vec<f32>>()
+    for item in request.conditions {
+        let v = item.video_shape
+        let a = item.audio_shape
+        let has_video = wire_values(v)? > 0
+        let has_audio = wire_values(a)? > 0
+        if has_video { check_video(v)? }
+        if has_audio { check_audio(a)? }
+        let latent_frames: u64 = if has_video { v[1].to_u64() } else { 0 }
+        let audio_frames: u64 = if has_audio { a[2].to_u64() } else { 0 }
+        let latent_height = v[2].to_u64()
+        let latent_width = v[3].to_u64()
+        let keyframe = item.kind == h3wire.KEYFRAME
+        if keyframe {
+            if item.frame_index.to_u64() >= shape.frames { fail session_problem("keyframe lies outside the video") }
+            if has_video && (latent_height != shape.height/16 || latent_width != shape.width/16) {
+                fail session_problem("keyframe does not match the session canvas")
+            }
+            c.keyframes.push(h3layout.KeyframeShape { frame_index: item.frame_index.to_u64(), latent_frames, audio_frames })
+        } else if item.kind == h3wire.REFERENCE_PICTURE && latent_frames == 1 && !has_audio {
+            c.references.push(.Picture { latent_height, latent_width })
+        } else if item.kind == h3wire.REFERENCE_VIDEO && has_video {
+            c.references.push(.Video { latent_frames, latent_height, latent_width, audio_frames })
+        } else if item.kind == h3wire.REFERENCE_AUDIO && has_audio && !has_video {
+            c.references.push(.Audio { audio_frames })
+        } else {
+            fail session_problem("invalid session condition")
+        }
+        let video = Vec.new<f32>()
+        if has_video { video = video_rows(take_values(data, mut at, v)?, latent_width, h3layout.VIDEO_LATENT_CHANNELS)? }
+        let audio = Vec.new<f32>()
+        if has_audio { audio = audio_rows(take_values(data, mut at, a)?, h3layout.AUDIO_LATENT_CHANNELS)? }
+        if keyframe {
+            if has_video { c.rows.push(move video) }
+            if has_audio { c.rows.push(move audio) }
+        } else {
+            if has_audio { reference_rows.push(move audio) }
+            if has_video { reference_rows.push(move video) }
+        }
+    }
+    if at != data.len() { fail session_problem("session carried unexpected bytes") }
+    c.rows.append_move(move reference_rows)
+    (shape, move prompt, move c)
+}

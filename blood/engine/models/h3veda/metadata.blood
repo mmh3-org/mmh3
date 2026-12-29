@@ -1,0 +1,96 @@
+namespace h3veda
+
+priv fn numbers(mut p: std.json.Pull, count: u64) -> Vec<u64> fails { std.json.Bad, h3graph.Problem } {
+    let v = Vec.with_capacity<u64>(count)
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let x = p.read_f64()?
+        if v.len() == count || !(x >= 0.0 && x <= 4294967295.0) || x.to_u64().to_f64() != x {
+            fail h3graph.Problem { message: "invalid Veda tile index" }
+        }
+        v.push(x.to_u64())
+    }
+    if v.len() != count { fail h3graph.Problem { message: "unexpected Veda plan dimensions" } }
+    v
+}
+
+priv fn tile_shape(value: str) -> Grid fails { h3graph.Problem } {
+    let parts = value.split("x")
+    if parts.len() == 3 {
+        let t = std.num.parse_u64(parts[0]) ?? 0
+        let h = std.num.parse_u64(parts[1]) ?? 0
+        let w = std.num.parse_u64(parts[2]) ?? 0
+        if t <= 128 && h <= 128 && w <= 128 && t * h * w == 128 { return Grid { t, h, w } }
+    }
+    fail h3graph.Problem { message: "invalid Veda tile shape" }
+}
+
+priv fn parse_plans(text: str, layers: u64, heads: u64) -> Vec<Plan> fails { std.json.Bad, h3graph.Problem } {
+    let p = std.json.Pull.with_surrogates(text, .Reject)
+    let plans = Vec.new<Plan>()
+    p.enter_object()?
+    while p.next_field_key()? is .Some(_) {
+        let grid = Grid { t: 0, h: 0, w: 0 }
+        let shapes = Vec.new<Grid>()
+        let head_shape = Vec.new<u64>()
+        p.enter_object()?
+        while p.next_field_key()? is .Some(field) {
+            if std.json.key_eq(field, "grid") {
+                let v = numbers(mut p, 3)?
+                grid = Grid { t: v[0], h: v[1], w: v[2] }
+            } else if std.json.key_eq(field, "shapes") {
+                p.enter_array()?
+                while p.next_elem_kind()? is .Some(_) { shapes.push(tile_shape(p.read_str()?)?) }
+            } else if std.json.key_eq(field, "head_shape") {
+                p.enter_array()?
+                while p.next_elem_kind()? is .Some(_) {
+                    if head_shape.len() >= layers * heads { fail h3graph.Problem { message: "too many Veda layers" } }
+                    head_shape.append_copy(numbers(mut p, heads)?)
+                }
+            } else { p.skip_value()? }
+        }
+        if !valid(grid) || head_shape.len() != layers * heads {
+            fail h3graph.Problem { message: "invalid Veda grid or head count" }
+        }
+        for idx in head_shape {
+            if idx >= shapes.len() { fail h3graph.Problem { message: "Veda head refers to an unknown tile shape" } }
+        }
+        plans.push(Plan { grid, shapes: move shapes, head_shape: move head_shape })
+    }
+    if !p.at_end() || plans.is_empty() { fail h3graph.Problem { message: "missing or invalid Veda tile plans" } }
+    plans
+}
+
+pub fn bundle(metadata: [(str,str)], layers: u64, heads: u64) -> Vec<Plan> fails { h3graph.Problem } {
+    let fields = Map.new<str,str>()
+    for pair in metadata {
+        if fields.contains(pair.0) { fail h3graph.Problem { message: "duplicate Veda metadata key" } }
+        fields.insert(pair.0.clone(), pair.1.clone())
+    }
+    let ratio = std.num.parse_f64(fields.get("keep_ratio") ?? "") ?? -1.0
+    if layers == 0 || heads == 0 || layers > 4294967295 / heads || !(ratio >= 0.0 && ratio <= 1.0) ||
+        (fields.get("format") ?? "") != "miowtion-veda-predictor-v1" || (fields.get("dtype") ?? "") != "float8_e4m3fn" ||
+        (fields.get("head_dim") ?? "") != "128" || (fields.get("num_layers") ?? "") != "$layers" ||
+        (fields.get("num_heads") ?? "") != "$heads" {
+        fail h3graph.Problem { message: "Veda predictor does not match this model" }
+    }
+    try { parse_plans(fields.get("plans") ?? "", layers, heads)? } catch {
+        std.json.Bad { at, .. } => fail h3graph.Problem { message: "invalid Veda plans at $at" }
+        _ => ?
+    }
+}
+
+test "the predictor validates every layer and head in metadata order" {
+    let fields: Vec<(str,str)> = [("format","miowtion-veda-predictor-v1"),("dtype","float8_e4m3fn"),
+        ("head_dim","128"),("num_layers","1"),("num_heads","2"),("keep_ratio","0.1")]
+    fields.push(("plans","{\"a\":{\"grid\":[8,16,32],\"shapes\":[\"8x4x4\",\"2x8x8\"],\"head_shape\":[[1,0]]}}"))
+    let plans = bundle(fields, 1, 2)?
+    assert plans[0].head_shape == [1,0] && plans[0].shapes[1].t == 2
+    let wrong_size = try { let _ = bundle(fields, 1, 1)?; false } catch { h3graph.Problem { .. } => true }
+    assert wrong_size
+    for invalid in ["[0,1]", "[0,0,0]", "[0,0.5]", "[0]", "[-1,0]"] {
+        fields[6] = ("plans","{\"a\":{\"head_shape\":[$invalid],\"shapes\":[\"8x4x4\"],\"grid\":[8,16,32]}}")
+        let rejected = try { let _ = bundle(fields, 1, 2)?; false } catch { h3graph.Problem { .. } => true }
+        assert rejected
+    }
+}

@@ -1,0 +1,143 @@
+namespace h3lead
+
+struct SessionPlan { model: Model, gated: bool, digest: u64, adapters: Vec<h3wire.Adapter> }
+
+fn session_plan(o: h3cli.Options) -> SessionPlan needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let graph = h3graph.Graph.new()
+    let base = Source.open(o.dit)?
+    defer Source.close(move base)
+    let tables = base_tables(mut graph,base.fd,base.header,0)?
+    let digest = base.fingerprint()?
+    let adapters = Vec.new<h3wire.Adapter>()
+    if !o.patch.is_empty() {
+        let patch = Source.open(o.patch)?
+        defer Source.close(move patch)
+        tables.overlay(mut graph,patch.fd,patch.header,1,1.0)?
+        adapters.push(h3wire.Adapter { digest: patch.fingerprint()?, strength: 1.0, mode: h3wire.ADAPTER })
+    }
+    let model = Tables.infer(move tables,graph)?
+    if !o.lora.is_empty() {
+        let lora = Source.open(o.lora)?
+        defer Source.close(move lora)
+        adapter_from(mut graph,lora.header,2,lora.fd,o.lora_strength)?
+        adapters.push(h3wire.Adapter { digest: lora.fingerprint()?, strength: o.lora_strength, mode: h3wire.ADAPTER })
+    }
+    let gated = graph.has("blocks.0.attn.to_gate_compress.weight")
+    if model.video_cols != 96 || model.audio_cols != 32 || model.text_cols != CONTEXT_WIDTH {
+        fail h3graph.Problem { message: "incompatible transformer for distributed video" }
+    }
+    SessionPlan { model: move model, gated, digest, adapters: move adapters }
+}
+
+fn plan_session(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32], conditions: Conditions,
+                peers: [h3net.Worker], plan: SessionPlan, layout: h3layout.PackedLayout, steps: u64, draft: bool)
+    -> (h3wire.OpenSession,Vec<u8>) fails { std.Malformed, h3graph.Problem } {
+    let (named,payload) = encode_session_inputs(shape,prompt,conditions)?
+    let method = h3cli.attention_method(o,plan.gated)
+    let mode = if method == "sol" { h3wire.SOL } else if method == "vsa" { h3wire.VSA } else { h3wire.DENSE }
+    if mode == h3wire.SOL && !draft && layout.len() < 12288 { mode = h3wire.DENSE }
+    let sparse = h3wire.SparseSettings { method: mode, tau: o.sparse_tau, vsa_sparsity: o.vsa_sparsity,
+        start_fraction: o.sparse_start, min_tokens: if mode == h3wire.SOL && !draft { 12288 } else { 0 } }
+    let processes = Vec.new<u64>()
+    for p in peers { processes.push(p.welcome.process) }
+    let ranks = peers.len().to_u32()
+    let speeds = Vec.new<Option<h3wire.Speed>>()
+    for p in peers { speeds.push(usable_speed(p.welcome.speed)) }
+    let shard = step_shard(speeds,layout.len(),plan.model.heads,layout.segment(.Text).end)?
+    let request = h3wire.OpenSession {
+        checkpoint: h3wire.Checkpoint { role: "dit.h3",digest: plan.digest }, ranks,rank: 0,
+        video_shape: [24,shape.latent_frames.to_u32(),(shape.height/16).to_u32(),(shape.width/16).to_u32()],
+        audio_shape: [32,2,shape.audio_frames.to_u32()],
+        context_shape: [(prompt.len()/CONTEXT_WIDTH).to_u32(),CONTEXT_WIDTH.to_u32()],
+        shift_video: o.shift_video, shift_audio: o.shift_audio, steps: steps.to_u32(), sparse,
+        precision: 0, conditions: move named, adapters: plan.adapters.clone(), shard: move shard.spans,
+        run: std.perf.now_ns(), processes: move processes
+    }
+    (move request, move payload)
+}
+
+fn begin_ranks(mut peers: [h3net.Worker], request: h3wire.OpenSession, payload: [u8])
+    needs { h3net.Requests, h3net.Route } fails { std.sys.IoError, std.Malformed, h3net.Remote } {
+    for i in 0..peers.len() {
+        let hello = request.clone()
+        hello.rank = i.to_u32()
+        h3net.open_session(mut peers[i],hello,payload)?
+    }
+    h3net.relay_links(mut peers)?
+    h3net.relay_regions(mut peers)?
+}
+
+fn combined_step(mut peers: [h3net.Worker], request: h3wire.OpenSession, layout: h3layout.PackedLayout,
+                 tr: Trajectory, i: u32, sigma: f32) -> h3shard.Velocity
+    needs { h3net.Requests } fails { h3net.Remote, std.sys.IoError, std.Malformed } {
+    let bytes = wire_floats(tr.samples.video)
+    bytes.append_copy(wire_floats(tr.samples.audio))
+    for j in 0..peers.len() {
+        h3net.step_shard(mut peers[j],h3wire.StepShard { step: i, sigma },bytes)?
+    }
+    let parts = Vec.new<h3shard.VelocityRows>()
+    for j in 0..peers.len() {
+        let reply = h3net.velocity(mut peers[j])?
+        parts.push(h3shard.VelocityRows.decode(request.shard[j],reply.value,reply.body[reply.position..])?)
+    }
+    let mode = session_attention(request.sparse,i,request.steps,layout.len())?
+    let sparse: Option<h3layout.SparseAttention> = match mode {
+        .Some(method) => .Some(h3layout.SparseAttention { method, start_fraction: 0.0, min_tokens: 0 })
+        .None => .None
+    }
+    h3shard.assemble_velocity(layout,24,32,sparse,parts)?
+}
+
+pub fn shared_sample(o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32], conditions: Conditions,
+    resize: (h3layout.GenerationShape,move Vec<f32>) -> Result<Vec<f32>,h3graph.Problem> from { resize })
+    -> Option<Samples> needs { h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    if o.workers.is_empty() || o.command == "image" || o.attention == "veda" { return .None }
+    let peers = Vec.new_linear<h3net.Worker>()
+    defer finish_workers(move peers)
+    step_workers(.Configured,o,mut peers)?
+    if peers.is_empty() { return .None }
+    let plan = session_plan(o)?
+    .Some(sample_on(mut peers,o,plan,shape,prompt,conditions,resize)?)
+}
+
+fn sample_on(mut peers: [h3net.Worker], o: h3cli.Options, plan: SessionPlan, shape: h3layout.GenerationShape,
+    prompt: [f32], conditions: Conditions,
+    resize: (h3layout.GenerationShape,move Vec<f32>) -> Result<Vec<f32>,h3graph.Problem> from { resize })
+    -> Samples needs { h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    if peers.is_empty() { fail h3graph.Problem { message: "no diffusion worker" } }
+    if prompt.len() == 0 || prompt.len() % CONTEXT_WIDTH != 0 {
+        fail h3graph.Problem { message: "invalid prompt context width" }
+    }
+    let grid = schedule(o,plan.model)?
+    let tr = Trajectory.start(o.seed,phase(shape,o.draft_steps > 0))
+    if grid.steps() <= o.draft_steps { fail h3graph.Problem { message: "leave at least one step at full resolution" } }
+    try {
+        // A session fixes the shape. The sampler and the connections span both resolutions.
+        let start_at = 0u64
+        while start_at < grid.steps() {
+            let draft = start_at < o.draft_steps
+            let current = phase(shape,draft)
+            let stop_at = if draft { o.draft_steps } else { grid.steps() }
+            let layout = conditions.layout(current,prompt.len()/CONTEXT_WIDTH)?
+            let (request,data) = plan_session(o,current,prompt,conditions,peers,plan,layout,grid.steps(),draft)?
+            begin_ranks(mut peers,request,data)?
+            for i in start_at..stop_at {
+                let start = std.perf.now_ns()
+                let cfg = setting(o,grid,i,layout.len(),plan.gated)?
+                let v = combined_step(mut peers,request,layout,tr,i.to_u32(),grid.video[i])?
+                tr.apply_velocity(o,current,cfg,grid,i,v.video,v.audio,resize)?
+                h3server.Status.progress(.Some(h3server.Progress { step: i + 1, steps: grid.steps() }))
+                std.sys.Stdio.eprintln("step ${i+1}/${grid.steps()} over ${peers.len()} ranks in ${(std.perf.now_ns()-start)/1000000} ms")
+            }
+            for i in 0..peers.len() { h3net.close_session(mut peers[i])? }
+            start_at = stop_at
+        }
+    } catch {
+        h3net.Remote { message } => fail h3graph.Problem { message }
+        _ => ?
+    }
+    move tr.samples
+}

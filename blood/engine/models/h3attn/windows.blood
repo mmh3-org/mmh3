@@ -1,0 +1,36 @@
+namespace h3attn
+
+priv fn gather(mut g: h3graph.Graph, input: h3graph.Buffer, indices: h3graph.Buffer) -> h3graph.Buffer fails { h3graph.Problem } {
+    let stride = input.bytes / input.rows
+    let rows = indices.len()
+    let packed = g.bind(rows, input.cols, rows * stride, .Empty)?
+    let vectors = stride / 16
+    g.run("gather_indexed_rows", [input, indices, packed], [rows.to_u32(), vectors.to_u32()], rows * vectors, false)?
+    packed
+}
+
+priv fn table(mut g: h3graph.Graph, indices: [u32], rows: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let words = Vec.with_capacity<u32>(indices.len())
+    for i in indices {
+        if i.to_u64() >= rows { fail h3graph.Problem { message: "attention row outside sequence" } }
+        words.push(i)
+    }
+    g.words(move words)?
+}
+
+/// Scatter one batch of rectangular windows. Across batches query indices must partition output.
+pub fn attend_windows(mut g: h3graph.Graph, x: Inputs, nq: u64, queries: [u32], nk: u64, keys: [u32], output: h3graph.Buffer) fails { h3graph.Problem } {
+    if nq == 0 || nk == 0 || queries.len() == 0 || queries.len() % nq != 0 || keys.len() % nk != 0 ||
+        queries.len() / nq != keys.len() / nk || x.q.bytes / x.q.rows % 16 != 0 || x.quant.is_some() ||
+        output.rows != x.q.rows || output.cols != x.q.cols || output.bytes != output.len() * 4 {
+        fail h3graph.Problem { message: "invalid indexed attention windows" }
+    }
+    let query = table(mut g, queries, x.q.rows)?
+    let key = table(mut g, keys, x.q.rows)?
+    let q = gather(mut g, x.q, query)?
+    let k = gather(mut g, x.k, key)?
+    let v = gather(mut g, x.v, key)?
+    let result = dispatch(mut g, q, k, v, x.heads, x.heads, x.dim, false, x.half, queries.len() / nq)?
+    let vectors = output.cols / 4
+    g.run("scatter_indexed_rows", [result, query, output], [queries.len().to_u32(), vectors.to_u32()], queries.len() * vectors, false)?
+}

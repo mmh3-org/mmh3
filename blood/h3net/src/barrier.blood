@@ -1,0 +1,33 @@
+namespace h3net
+
+pub fn barrier(fd: std.os.Fd, first: bool) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    if first { send(fd, .Ready, 0, [], [], 0)? }
+    let _ = expect(fd, .Ready, 0, 0)?
+    if !first { send(fd, .Ready, 0, [], [], 0)? }
+}
+
+priv fn crossed(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let ok: Option<()> = try barrier(fd, false)
+    ok.is_some()
+}
+
+test "barrier needs an empty Ready and reports a refusal" {
+    provide { std.sys.Host } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let a = std.sys.Net.connect(local(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close(move a)?
+        let b = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move b)?
+        send(b, .Ready, 0, [], [], 0)?
+        barrier(a, true)?
+        assert expect(b, .Ready, 0, 0)?.is_empty()
+        send(b, .Pong, 0, [], [], 0)?
+        assert !crossed(a)
+        send(b, .Error, 0, "stop", [], CONTROL_LIMIT)?
+        let refused = try { barrier(a, false)?; "" } catch { Remote { message } => message, _ => ? }
+        assert refused == "stop"
+        send(b, .Ready, 0, [], [1], 1)?
+        assert !crossed(a)
+    }
+}

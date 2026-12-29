@@ -1,0 +1,15 @@
+namespace h3lead
+
+pub fn session_attention(s: h3wire.SparseSettings, i: u32, steps: u32, tokens: u64)
+    -> Option<h3layout.SparseMethod> fails { h3net.Remote } {
+    if !s.start_fraction.is_finite() || s.start_fraction < 0.0 || s.start_fraction > 1.0 ||
+        !s.tau.is_finite() || !s.vsa_sparsity.is_finite() || s.vsa_sparsity < 0.0 || s.vsa_sparsity > 1.0 {
+        fail h3net.Remote { message: "invalid sparse settings" }
+    }
+    if i.to_f32() < s.start_fraction * steps.to_f32() || tokens < s.min_tokens.to_u64() { return .None }
+    match s.method {
+        h3wire.SOL => .Some(.Sol { tau: s.tau })
+        h3wire.VSA => .Some(.Vsa { sparsity: s.vsa_sparsity })
+        _ => .None
+    }
+}

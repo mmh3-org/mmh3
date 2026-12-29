@@ -1,0 +1,47 @@
+namespace h3linear
+
+fn slabs(mut g: h3graph.Graph, x: h3graph.Buffer, w: h3graph.Buffer, code: u32, half: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let out = g.empty(x.rows, w.rows)?
+    let size: u64 = if half { 2 } else { 4 }
+    let limit = 33554432 / size / w.cols
+    if limit == 0 { limit = 1 }
+    if limit > w.rows { limit = w.rows }
+    let scratch = g.bind(limit, w.cols, limit * w.cols * size, .Empty)?
+    let first: u64 = 0
+    while first < w.rows {
+        if w.rows - first < limit {
+            let tail = w.rows - first
+            scratch = g.bind(tail, w.cols, tail * w.cols * size, .Empty)?
+        }
+        let len = scratch.len()
+        let offset = (first * w.cols).to_u32()
+        if half {
+            g.run("int8_to_half", [w, scratch], [len.to_u32(), offset], len, false)?
+        } else {
+            g.run("convert_float", [w, scratch], [len.to_u32(), code, offset], len, false)?
+        }
+        g.product(x, scratch, out, first, half)?
+        first += scratch.rows
+    }
+    out
+}
+
+fn half_weight(mut g: h3graph.Graph, key: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let x = g.weight(key)?
+    let code = g.value_code(key)?
+    let scale = g.scales.lookup(key) ?? 1.0
+    if code == 1 && scale == 1.0 { return x }
+    let out = g.bind(x.rows, x.cols, x.len() * 2, .Empty)?
+    g.run("scaled_half_weight", [x, out], [x.len().to_u32(), code, scale.to_bits()], x.len(), false)?
+    out
+}
+
+fn lora_half(mut g: h3graph.Graph, x: h3graph.Buffer, w: h3graph.Buffer) -> h3graph.Buffer fails { h3graph.Problem } {
+    if x.cols != w.cols || x.len() > 2147483647 || w.len() > 2147483647 || x.rows * w.rows > 2147483647 {
+        fail h3graph.Problem { message: "invalid FP16 adapter dimensions" }
+    }
+    let out = g.empty(x.rows, w.rows)?
+    g.run("mpp_lora", [x, w, out], [x.rows.to_u32(), w.rows.to_u32(), x.cols.to_u32()],
+        tiles(x.rows, 64) * tiles(w.rows, 64), true)?
+    out
+}

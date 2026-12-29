@@ -1,0 +1,63 @@
+namespace h3gpu
+
+priv fn yuv_size(pixels: h3graph.Buffer, width: u64, height: u64, frames: u64) -> u64 fails { h3graph.Problem } {
+    let n = pixels.len()/3
+    if width == 0 || height == 0 || frames == 0 || width%2 != 0 || height%2 != 0 ||
+        frames > n/width/height || pixels.len() != 3*width*height*frames || pixels.bytes != 12*n {
+        fail h3graph.Problem { message: "invalid planar RGB dimensions" }
+    }
+    n+n/2
+}
+
+priv fn yuv_words(bytes: u64) -> u64 {
+    // The last aligned word flags non-finite pixels, including for six-byte 2x2 frames.
+    (bytes+3)/4+1
+}
+
+priv fn plane_buffer(input: u64, packed: u64, held: u64, budget: u64, alloc: () -> u64 from { alloc }) -> u64 {
+    if budget != 0 && (held >= budget || input+packed > budget-held) { return 0 }
+    alloc()
+}
+
+// Keep the RGB allocation live until we have a destination. A working-set estimate
+// cannot reserve Metal memory against allocations by another context.
+pub fn Device.try_yuv420(d: Device, pixels: h3graph.Buffer, rgb: Output, held: u64, width: u64, height: u64, frames: u64)
+    -> Option<Vec<u8>> needs { Gpu } fails { h3graph.Problem } {
+    let bytes = yuv_size(pixels,width,height,frames)?
+    if d.ctx != rgb.ctx || rgb.bytes != pixels.bytes { fail h3graph.Problem { message: "invalid RGB output" } }
+    let words = yuv_words(bytes)
+    if Gpu.backend() != 1 || 4*words > (d.available() ?? 0) { return .None }
+    let out = plane_buffer(rgb.bytes,4*words,held,d.budget,{ => Gpu.alloc(d.ctx,4*words,.None,d.pool_limit) })
+    if out == 0 { return .None }
+    defer Gpu.release(d.ctx,out)
+    dispatch(d,"fill_zero",[out],[words.to_u32()],words,false,0)?
+    dispatch(d,"checked_video_yuv420",[rgb.handle(),out],[width.to_u32(),height.to_u32(),frames.to_u32()],pixels.len()/12,false,1)?
+    d.sync()?
+    let data = Vec.zeroed_u8(4*words)
+    if Gpu.read_bytes(out,mut data,4*words) != 0 { fail h3graph.Problem { message: "video read failed" } }
+    if std.bytes.load_u32_le(data,4*words-4) != 0 { fail h3graph.Problem { message: "non-finite pixel" } }
+    while data.len() > bytes { let _ = data.pop() ?? fail h3graph.Problem { message: "truncated video" } }
+    .Some(move data)
+}
+
+test "a missed allocation and a tight working set both leave the RGB output available" {
+    let calls = 0u64
+    assert plane_buffer(48,12,4,64,{ => calls += 1; 0u64 }) == 0
+    assert plane_buffer(48,12,5,64,{ => calls += 1; 32u64 }) == 0
+    assert plane_buffer(48,12,4,64,{ => calls += 1; 32u64 }) == 32
+    assert calls == 2
+}
+
+test "the packed output reserves a whole aligned status word and validates RGB shape before multiplication" {
+    let g = h3graph.Graph.new()
+    let x = g.empty(3,4)?
+    let bytes = yuv_size(x,2,2,1)?
+    assert bytes == 6 && 4*yuv_words(bytes) == 12
+    assert (try yuv_size(x,2,2,2)).is_err()
+    assert (try yuv_size(x,4,1,1)).is_err()
+    assert (try yuv_size(x,0,2,1)).is_err()
+    assert (try yuv_size(x,std.u64.MAX-1,2,1)).is_err()
+    let raw = g.raw(12)?
+    assert (try yuv_size(raw,2,2,1)).is_err()
+    assert yuv_words(12) == 4
+}

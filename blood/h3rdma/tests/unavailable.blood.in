@@ -1,0 +1,12 @@
+namespace h3rdma
+test "socket fallback" {
+    provide { Native } {
+        assert devices()?.len() == 0
+        let absent = try {
+            let d = open([], DEFAULT_GLOBAL_ID)?
+            close(move d)
+            false
+        } catch { Error.Unavailable => true, e => fail e }
+        assert absent
+    }
+}

@@ -1,0 +1,188 @@
+namespace h3lead
+
+pub fn index(mut g: h3graph.Graph, header: h3file.Index, file: u64, prefix: str) fails { h3graph.Problem } {
+    for t in header.tensors {
+        if !t.name.starts_with(prefix) { continue }
+        let name = t.name[prefix.len()..].clone()
+        if t.dtype == "I8" && name.ends_with(".weight") {
+            let stem = t.name[0..t.name.len() - 7]
+            if header.lookup("${stem}.comfy_quant") is .None { fail h3graph.Problem { message: "missing quantisation metadata for ${t.name}" } }
+        }
+        if g.has(name) { fail h3graph.Problem { message: "overlapping tensor name $name" } }
+        g.tensors.insert(move name, h3graph.Tensor { shape: t.shape.clone(), dtype: t.dtype.clone(), file, offset: t.offset, bytes: t.length })
+    }
+}
+
+fn read_range(fd: std.os.Fd, t: h3file.Tensor, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    if t.length == 0 || t.length > limit { fail h3graph.Problem { message: "unexpected size for ${t.name}" } }
+    let buf = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, t.offset, t.length, mut buf)? != t.length { fail h3graph.Problem { message: "short read for ${t.name}" } }
+    buf
+}
+
+pub fn values(fd: std.os.Fd, t: h3file.Tensor) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    let buf = read_range(fd, t, 536870912)?
+    let data = buf.view_of()
+    let len = t.length / (if t.dtype == "F32" { 4 } else { 2 })
+    let v = Vec.with_capacity<f32>(len)
+    match t.dtype {
+        "F32" => { for i in 0..len { v.push(std.f32.from_bits(std.bytes.load_u32_le(data, i * 4))) } }
+        "BF16" => { for i in 0..len { v.push(std.f32.from_bits(std.bytes.load_u16_le(data, i * 2).to_u32() << 16)) } }
+        "F16" => { for i in 0..len { v.push(h3numeric.f16_value(std.bytes.load_u16_le(data, i * 2).to_u32())) } }
+        _ => fail h3graph.Problem { message: "expected a floating point tensor, got ${t.name} (${t.dtype})" }
+    }
+    v
+}
+
+pub fn tensor_values(fd: std.os.Fd, h: h3file.Index, key: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    let .Some(spec) = h.lookup(key) else { fail h3graph.Problem { message: "missing $key" } }
+    values(fd, spec)?
+}
+
+pub fn load_values(path: str, key: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    tensor_values(fd, h3file.read_header(fd)?, key)?
+}
+
+fn head_sigmas(json: str) -> Vec<f32> fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(json, .Reject)
+    let sigmas = Vec.new<f32>()
+    p.enter_object()?
+    while p.next_field_key()? is .Some(k) {
+        if !std.json.key_eq(k, "transformer") { p.skip_value()?; continue }
+        p.enter_object()?
+        while p.next_field_key()? is .Some(field) {
+            if !std.json.key_eq(field, "pdd_sigmas") { p.skip_value()?; continue }
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { sigmas.push(p.read_f64()?.to_f32()) }
+        }
+    }
+    if !sigmas.is_empty() && sigmas[sigmas.len()-1] == 0.0 {
+        let _ = sigmas.pop() ?? 0.0
+    }
+    sigmas
+}
+
+pub fn checkpoint(path: str) -> h3file.Index needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    checkpoint_from(fd)?
+}
+
+pub fn checkpoint_from(fd: std.os.Fd) -> h3file.Index needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let h = h3file.read_header(fd)?
+    for t in h.tensors {
+        if t.name.ends_with(".comfy_quant") {
+            let data = read_range(fd, t, 65536)?
+            h3file.check_int8_convrot(data.to_str()?)?
+        }
+    }
+    h
+}
+
+pub fn register(mut g: h3graph.Graph, name: str, t: h3file.Tensor, file: u64) fails { h3graph.Problem } {
+    if g.has(name) && g.shape(name)? != t.shape { fail h3graph.Problem { message: "patch shape mismatch for $name" } }
+    g.tensors.insert(name.clone(), h3graph.Tensor { shape: t.shape.clone(), dtype: t.dtype.clone(), file, offset: t.offset, bytes: t.length })
+}
+
+// fasth3_vsa_patch.py rotates the new gate like its block's QKV but writes only
+// the INT8 rows and their FP32 scales. There is no base gate to inherit from.
+priv fn implicit_gate(g: h3graph.Graph, stem: str, weight: h3file.Tensor, scales: h3file.Tensor) -> bool fails { h3graph.Problem } {
+    let parts = stem.split(".")
+    if parts.len() != 4 { return false }
+    let block = std.num.parse_u64(parts[1]) ?? return false
+    if stem != "blocks.${block}.attn.to_gate_compress" || g.has("${stem}.weight") { return false }
+    let qkv = "blocks.${block}.attn.qkv_proj"
+    if !g.has("${qkv}.comfy_quant") || !g.has("${qkv}.weight") || g.kind("${qkv}.weight")? != "I8" { return false }
+    if weight.shape.len() != 2 || scales.dtype != "F32" { return false }
+    let rows = weight.shape[0]
+    let cols = weight.shape[1]
+    rows > 0 && cols > 0 && cols % 256 == 0 && scales.shape == [rows,1u64] && g.shape("${qkv}.weight")? == [3*rows,cols]
+}
+
+pub fn add_lora(mut g: h3graph.Graph, path: str, id: u64, strength: f32)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let source = Source.open(path)?
+    defer Source.close(move source)
+    adapter_from(mut g,source.header,id,source.fd,strength)?
+}
+
+fn adapter_from(mut g: h3graph.Graph, h: h3file.Index, id: u64, fd: std.os.Fd, strength: f32)
+    needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    let count: u64 = 0
+    let prefix = "diffusion_model."
+    for t in h.tensors {
+        if t.name.starts_with("dwd_pixel_refiner.") { continue }
+        if !t.name.starts_with(prefix) { fail h3graph.Problem { message: "unknown adapter tensor ${t.name}" } }
+        let key = t.name[prefix.len()..].clone()
+        if key.ends_with(".lora_B.weight") || key.ends_with(".alpha") { continue }
+        if key.ends_with(".lora_A.weight") {
+            let layer = key[0..key.len() - 14]
+            let .Some(up) = h.lookup("$prefix${layer}.lora_B.weight") else { fail h3graph.Problem { message: "missing up projection for $layer" } }
+            let alpha = tensor_values(fd, h, "$prefix${layer}.alpha")?
+            if !g.has("${layer}.weight") || t.shape.len() != 2 || t.shape[0] == 0 || alpha.len() != 1 {
+                fail h3graph.Problem { message: "invalid adapter $layer" }
+            }
+            let scale = strength * alpha[0] / t.shape[0].to_f32()
+            if !(scale.abs() <= std.f32.MAX) { fail h3graph.Problem { message: "invalid scale for $layer" } }
+            register(mut g, "lora.${layer}.down", t, id)?
+            register(mut g, "lora.${layer}.up", up, id)?
+            if scale != 1.0 { g.scales.insert("lora.${layer}.up", scale) }
+        } else {
+            if t.dtype == "I8" && key.ends_with(".weight") {
+                let stem = key[0..key.len() - 7]
+                let .Some(scales) = h.lookup("$prefix${stem}.weight_scale") else {
+                    fail h3graph.Problem { message: "the patch must supply its own scales for $key" }
+                }
+                let inherits = g.has(key) && g.kind(key)? == "I8" && g.has("${stem}.comfy_quant")
+                if !inherits && h.lookup("$prefix${stem}.comfy_quant") is .None && !implicit_gate(g,stem,t,scales)? {
+                    fail h3graph.Problem { message: "missing quantisation metadata for $key" }
+                }
+            }
+            register(mut g, key, t, id)?
+        }
+        count += 1
+    }
+    if count == 0 { fail h3graph.Problem { message: "empty adapter" } }
+}
+
+struct Tables { table: Vec<f32>, freq: Vec<f32>, sigmas: Vec<f32> }
+
+fn base_tables(mut g: h3graph.Graph, fd: std.os.Fd, h: h3file.Index, file: u64) -> Tables
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    index(mut g, h, file, "")?
+    let table = tensor_values(fd, h, "adaln_t_table")?
+    let freq = tensor_values(fd, h, "rope.inv_freq")?
+    let sigmas = Vec.new<f32>()
+    for pair in h.metadata {
+        if pair.0 == "config" {
+            sigmas = try { head_sigmas(pair.1)? } catch { std.json.Bad { at, .. } => fail std.Malformed { at } }
+        }
+    }
+    Tables { table: move table, freq: move freq, sigmas: move sigmas }
+}
+
+fn Tables.overlay(mut tables: Tables, mut g: h3graph.Graph, fd: std.os.Fd, h: h3file.Index, file: u64, strength: f32)
+    needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    adapter_from(mut g,h,file,fd,strength)?
+    if h.lookup("diffusion_model.adaln_t_table") is .Some(t) { tables.table = values(fd,t)? }
+    if h.lookup("diffusion_model.rope.inv_freq") is .Some(t) { tables.freq = values(fd,t)? }
+}
+
+fn Tables.infer(move tables: Tables, g: h3graph.Graph) -> Model fails { h3graph.Problem } {
+    Model.infer(g,move tables.table,move tables.freq,move tables.sigmas)?
+}
+
+pub fn transformer(mut g: h3graph.Graph, path: str, file: u64, patch: str, extra: u64, strength: f32) -> Model
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let base = Source.open(path)?
+    defer Source.close(move base)
+    let tables = base_tables(mut g,base.fd,base.header,file)?
+    if !patch.is_empty() {
+        let more = Source.open(patch)?
+        defer Source.close(move more)
+        tables.overlay(mut g,more.fd,more.header,extra,strength)?
+    }
+    Tables.infer(move tables,g)?
+}

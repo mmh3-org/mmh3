@@ -1,0 +1,28 @@
+namespace h3dwd
+
+struct Plan { rotation: h3graph.Buffer, groups: Vec<Group> }
+
+fn plan(mut g: h3graph.Graph, grid: Grid, st: u64, s: u64) -> Plan fails { h3graph.Problem } {
+    let rotation = g.floats(grid.rows(), 24, angles(grid, st, s))?
+    Plan { rotation, groups: windows(grid, st, s) }
+}
+
+fn inputs(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, unit: h3graph.Buffer, angles: h3graph.Buffer,
+    precision: Precision) -> h3attn.Inputs fails { h3graph.Problem } {
+    if precision.fused_qkv && precision.half_attention && precision.linear == .Int8 {
+        if h3linear.project_interleaved_qkv(mut g, x, name, 32, unit, unit, 0.00001, .Some(angles))? is .Some((q, k, v)) {
+            return h3attn.Inputs.from_half(q, k, v, 32, 64)?
+        }
+    }
+    let qkv = project(mut g, x, name, precision.linear, false)?
+    h3attn.inputs(mut g, qkv, 32, unit, unit, 0.00001, .Some(angles), precision.half_attention, true, false)?
+}
+
+fn attend(mut g: h3graph.Graph, p: Plan, rows: h3graph.Buffer, name: str, unit: h3graph.Buffer, precision: Precision) -> h3graph.Buffer fails { h3graph.Problem } {
+    let x = inputs(mut g, rows, name, unit, p.rotation, precision)?
+    let out = g.empty(rows.rows, 2048)?
+    for batch in p.groups {
+        h3attn.attend_windows(mut g, x, batch.nq, batch.queries, batch.nk, batch.keys, out)?
+    }
+    out
+}

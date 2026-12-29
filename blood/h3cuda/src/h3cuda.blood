@@ -1,0 +1,105 @@
+namespace h3cuda
+
+@derive(Copy, Show)
+pub enum Error { InvalidShape, WrongDevice, TooSmall, InvalidHandle, NativeStatus(i32) }
+
+pub linear struct Buffer { priv ptr: std.ffi.MutPtr<u8>, priv size: u64, priv device: i32 }
+pub linear struct Stream { priv ptr: std.ffi.MutPtr<u8>, priv device: i32 }
+
+priv fn check(code: i32) fails { Error } {
+    if code != 0 { fail Error.NativeStatus(code) }
+}
+
+pub fn device_count() -> i32 needs { Native } fails { Error } {
+    let n: i32 = 0
+    check(Native.cuda_device_count(mut n))?
+    n
+}
+
+pub fn current() -> i32 needs { Native } fails { Error } {
+    let device: i32 = 0
+    check(Native.cuda_get_device(mut device))?
+    device
+}
+
+pub fn select_device(device: i32) needs { Native } fails { Error } {
+    if device < 0 || device >= device_count()? { fail Error.WrongDevice }
+    check(Native.cuda_set_device(device))?
+}
+
+pub fn allocate(size: u64) -> Buffer needs { Native } fails { Error } {
+    if size == 0 { fail Error.InvalidShape }
+    let device = current()?
+    let handle: Option<std.ffi.MutPtr<u8>> = .None
+    check(Native.cuda_malloc(mut handle, size))?
+    let .Some(ptr) = handle else { fail Error.InvalidHandle }
+    Buffer { ptr, size, device }
+}
+
+pub fn free(move buffer: Buffer) needs { Native } fails { Error } {
+    let Buffer { ptr, device, .. } = move buffer
+    check(Native.cuda_free_on(device, ptr))?
+}
+
+pub fn stream() -> Stream needs { Native } fails { Error } {
+    let device = current()?
+    let handle: Option<std.ffi.MutPtr<u8>> = .None
+    check(Native.cuda_stream_create(mut handle))?
+    let .Some(ptr) = handle else { fail Error.InvalidHandle }
+    Stream { ptr, device }
+}
+
+pub fn destroy(move s: Stream) needs { Native } fails { Error } {
+    let Stream { ptr, .. } = move s
+    check(Native.cuda_stream_destroy(ptr))?
+}
+
+priv fn active(s: Stream) needs { Native } fails { Error } {
+    if current()? != s.device { fail Error.WrongDevice }
+}
+
+pub fn synchronise(s: Stream) needs { Native } fails { Error } {
+    active(s)?
+    check(Native.cuda_stream_synchronize(s.ptr))?
+}
+
+priv fn require(b: Buffer, device: i32, bytes: u64) fails { Error } {
+    if b.device != device { fail Error.WrongDevice }
+    if bytes == 0 { fail Error.InvalidShape }
+    if b.size < bytes { fail Error.TooSmall }
+}
+
+pub fn upload(mut b: Buffer, data: [u8]) needs { Native } fails { Error } {
+    require(b, current()?, data.len())?
+    check(Native.cuda_copy_to_device(b.ptr, data, data.len()))?
+    check(Native.cuda_synchronize())?
+}
+
+pub fn download(b: Buffer, mut data: [u8]) needs { Native } fails { Error } {
+    let size = data.len()
+    require(b, current()?, size)?
+    check(Native.cuda_copy_to_host(mut data, b.ptr, size))?
+}
+
+pub fn copy(src: Buffer, mut dst: Buffer, bytes: u64) needs { Native } fails { Error } {
+    let device = current()?
+    require(src, device, bytes)?
+    require(dst, device, bytes)?
+    check(Native.cuda_copy_device(dst.ptr, src.ptr, bytes))?
+    check(Native.cuda_synchronize())?
+}
+
+pub fn fill(mut dst: Buffer, value: f32, count: u64) needs { Native } fails { Error } {
+    if count == 0 || count > dst.size / 4 { fail Error.InvalidShape }
+    require(dst, current()?, count * 4)?
+    check(Native.cuda_fill_f32(dst.ptr, value, count))?
+    check(Native.cuda_synchronize())?
+}
+
+pub fn bf16_to_f32(s: Stream, input: Buffer, mut output: Buffer, count: u64) needs { Native } fails { Error } {
+    active(s)?
+    if count > output.size / 4 { fail Error.TooSmall }
+    require(input, s.device, count * 2)?
+    require(output, s.device, count * 4)?
+    finish(s, Native.bf16_to_f32(input.ptr, output.ptr, count, s.ptr))?
+}

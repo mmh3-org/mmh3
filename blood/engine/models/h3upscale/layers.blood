@@ -1,0 +1,86 @@
+namespace h3upscale
+
+@derive(Copy)
+struct Clip { t: u64, h: u64, w: u64 }
+
+fn check(g: h3graph.Graph, key: str, shape: [u64]) -> u32 fails { h3graph.Problem } {
+    let t = g.spec(key)?
+    if t.shape.len() != shape.len() { fail h3graph.Problem { message: "wrong rank for $key" } }
+    for i in 0..shape.len() {
+        if t.shape[i] != shape[i] { fail h3graph.Problem { message: "wrong shape for $key" } }
+    }
+    match t.dtype {
+        "F32" => 0
+        "F16" => 1
+        "BF16" => 2
+        _ => fail h3graph.Problem { message: "unsupported precision for $key" }
+    }
+}
+
+fn array(mut g: h3graph.Graph, key: str, shape: [u64]) -> h3graph.Buffer fails { h3graph.Problem } {
+    let _ = check(g, key, shape)?
+    g.array(key)?
+}
+
+fn projection_width(g: h3graph.Graph, name: str, inputs: u64) -> u64 fails { h3graph.Problem } {
+    let s = g.shape("$name.weight")?
+    if s.len() != 2 || s[0] == 0 || s[0] > 4294967295 / inputs {
+        fail h3graph.Problem { message: "invalid linear layer $name" }
+    }
+    let _ = check(g, "$name.weight", [s[0], inputs])?
+    let _ = check(g, "$name.bias", [s[0]])?
+    s[0]
+}
+
+fn halves(mut g: h3graph.Graph, pixels: u64, channels: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let n = extent(channels, pixels, 1, 1)?
+    g.bind(pixels, channels, n * 2, .Empty)?
+}
+
+fn conv(mut g: h3graph.Graph, name: str, x: h3graph.Buffer, clip: Clip, inputs: u64, outputs: u64, residual: Option<h3graph.Buffer>) -> h3graph.Buffer fails { h3graph.Problem } {
+    let key = "$name.weight"
+    let shape = g.shape(key)?
+    if shape.len() != 5 || (shape[2] != 1 && shape[2] != 3) || x.cols != (inputs + 15) / 16 * 16 {
+        fail h3graph.Problem { message: "invalid Conv3d $name" }
+    }
+    let k = shape[2]
+    let kind = check(g, key, [outputs, inputs, k, k, k])?
+    let raw = g.weight(key)?
+    let weight = halves(mut g, outputs, x.cols * k * k * k)?
+    let taps = (k * k * k).to_u32()
+    g.run("pack_convolution_weight", [raw, weight], [weight.len().to_u32(), kind, inputs.to_u32(), x.cols.to_u32(), taps, taps], weight.len(), false)?
+    let bias = array(mut g, "$name.bias", [outputs])?
+    let y = halves(mut g, x.rows, outputs)?
+    let skip = residual ?? y
+    let add: u32 = if residual is .Some(_) { 1 } else { 0 }
+    let zero: u32 = if k == 3 { 1 } else { 0 }
+    let t = clip.t.to_u32()
+    let h = clip.h.to_u32()
+    let w = clip.w.to_u32()
+    g.run("mpp_video_convolution", [x, weight, bias, skip, y],
+        [x.rows.to_u32(), outputs.to_u32(), x.cols.to_u32(), t, h, w, t, h, w, k.to_u32(), k.to_u32(), 1, 1, add, zero],
+        ((x.rows + 127) / 128) * ((outputs + 127) / 128), true)?
+    y
+}
+
+fn norm_vector(mut g: h3graph.Graph, key: str, c: u64, folded: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    if !folded { return array(mut g, key, [c])? }
+    let _ = check(g, key, [c])?
+    g.input(key, 1, c)?
+}
+
+fn norm(mut g: h3graph.Graph, name: str, x: h3graph.Buffer, folded: bool) -> h3graph.Buffer fails { h3graph.Problem } {
+    let c = x.cols
+    let weight = norm_vector(mut g, "$name.weight", c, folded)?
+    let bias = norm_vector(mut g, "$name.bias", c, folded)?
+    let chunks = (x.rows + 1023) / 1024
+    let partial = g.empty(chunks, 64)?
+    let stats = g.empty(1, 64)?
+    let pixels = x.rows.to_u32()
+    let epsilon: f32 = 0.00001
+    g.run("video_encoder_norm_partials", [x, partial], [pixels, c.to_u32(), chunks.to_u32()], chunks, true)?
+    g.run("video_encoder_norm_statistics", [x, partial, stats], [32, pixels, c.to_u32(), chunks.to_u32(), epsilon.to_bits()], 32, false)?
+    let y = halves(mut g, x.rows, c)?
+    g.run("video_encoder_norm_silu", [x, stats, weight, bias, y], [x.len().to_u32(), pixels, c.to_u32()], x.len(), false)?
+    y
+}

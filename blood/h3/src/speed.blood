@@ -1,0 +1,99 @@
+namespace h3
+
+fn metal_speed(text: str) -> Option<h3wire.Speed> {
+    let lines = text.split("\n")
+    if lines.is_empty() || lines[0] != "mmh3 machine speed 4" { return .None }
+    for line in lines {
+        let fields = line.split(" ")
+        if fields.len() != 6 || fields[0] != "int8" || fields[4] != "Apple" || fields[5] != "GPU" { continue }
+        let gemm = std.num.parse_f32(fields[1]) ?? continue
+        let copy = std.num.parse_f32(fields[2]) ?? continue
+        let attn = std.num.parse_f32(fields[3]) ?? continue
+        if h3lead.positive_rate(gemm) && h3lead.positive_rate(copy) && h3lead.positive_rate(attn) {
+            return .Some(h3wire.Speed { gemm_tops: gemm, bandwidth_gbytes: copy, attention_tops: attn })
+        }
+    }
+    .None
+}
+
+fn stored_speed() -> Option<h3wire.Speed> needs { std.sys.Env, std.sys.Fs } {
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if cache.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? return .None
+        cache = std.path.join(home,".cache")
+    }
+    let text = std.sys.Fs.read_text(std.path.join(cache,"mmh3/speed.txt")) ?? return .None
+    metal_speed(text)
+}
+
+fn measure_product(d: h3gpu.Device) -> f32 needs { h3gpu.Gpu } fails { h3graph.Problem } {
+    let g = h3graph.Graph.new()
+    let m = 4096u64
+    let k = 5376u64
+    let input = Vec.with_capacity<f32>(m*k)
+    for i in 0..(m*k) { input.push((i%101).to_f32()/100.0-0.5) }
+    let x = g.floats(m,k,move input)?
+    let data = Vec.with_capacity<u32>(k*k/4)
+    for i in 0..(k*k/4) {
+        let word = 0u32
+        for j in 0..4u64 { word = word | (((4*i+j)%251).to_u32() << (8*j).to_u32()) }
+        data.push(word)
+    }
+    let w = g.bind(k,k,k*k,.Words(move data))?
+    let _ = h3linear.unscaled_int8(mut g,x,w)?
+    // CUDA stages at most 32 MiB of dot products before applying scales.
+    let workspace = if h3gpu.Gpu.backend() == 2 { 32u64 << 20 } else { 0u64 }
+    let ns = d.median_ns(g,10,workspace)?
+    (2.0*m.to_f64()*k.to_f64()*k.to_f64()/ns.to_f64()/1000.0).to_f32()
+}
+
+fn measure_copy(d: h3gpu.Device) -> f32 needs { h3gpu.Gpu } fails { h3graph.Problem } {
+    let g = h3graph.Graph.new()
+    let count = 67108864u64
+    let x = g.floats(1,count,Vec.filled<f32>(count,0.0))?
+    let y = g.empty(1,count)?
+    g.run("copy_rows",[x,y],[count.to_u32(),count.to_u32(),count.to_u32(),0,0],count,false)?
+    (8.0*count.to_f64()/d.median_ns(g,5,0)?.to_f64()).to_f32()
+}
+
+fn attention_rows(mut g: h3graph.Graph, tokens: u64, seed: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let data = Vec.with_capacity<f32>(tokens*128)
+    for i in 0..(tokens*128) { data.push(((i*seed)%97).to_f32()/97.0-0.5) }
+    g.floats(tokens,128,move data)?
+}
+
+fn measure_attention(d: h3gpu.Device) -> f32 needs { h3gpu.Gpu } fails { h3graph.Problem } {
+    let g = h3graph.Graph.new()
+    let tokens = 8192u64
+    let q = attention_rows(mut g,tokens,31)?
+    let k = attention_rows(mut g,tokens,17)?
+    let v = attention_rows(mut g,tokens,53)?
+    let _ = h3attn.attention(mut g,q,k,v,1,1,false,d.fast)?
+    let ns = d.median_ns(g,5,0)?
+    (4.0*tokens.to_f64()*tokens.to_f64()*128.0/ns.to_f64()/1000.0).to_f32()
+}
+
+fn worker_speed(d: h3gpu.Device) -> Option<h3wire.Speed> needs { std.sys.Env, std.sys.Fs, h3gpu.Gpu } fails { h3graph.Problem } {
+    let available = d.available()?
+    // Both hosts dispatch the same Metal kernels. Sharing a measurement also keeps
+    // the split stable when two processes take turns on one GPU.
+    if h3gpu.Gpu.backend() != 2 {
+        if stored_speed() is .Some(s) { return .Some(s) }
+    }
+    // Two 256 MiB buffers must fit at the same time for the copy measurement.
+    if available < 536870912 { return .None }
+    let gemm = measure_product(d)?
+    let copy = measure_copy(d)?
+    let attention = measure_attention(d)?
+    .Some(h3wire.Speed { gemm_tops: gemm, bandwidth_gbytes: copy, attention_tops: attention })
+}
+
+test "a measured product belongs to one device and linear precision" {
+    let cache = "mmh3 machine speed 4\nbf16 90 800 54 Other GPU\nmps-fp16 22 260 16 Apple GPU\nint8 61.5 410 29 Apple GPU\n"
+    let .Some(a) = metal_speed(cache) else { assert false; return }
+    assert a.gemm_tops == 61.5 && a.attention_tops == 29.0 && a.bandwidth_gbytes == 410.0
+    assert metal_speed("mmh3 machine speed 3\nint8 4 3 2 Apple GPU\n").is_none()
+    for entry in ["int8 0 1 2 Apple GPU","int8 -1 9 2 Apple GPU","int8 3 9 NaN Apple GPU","int8 3 2 1 Apple GPU 2","bf16 3 2 1 Apple GPU","mps-fp16 22 260 16 Apple GPU"] {
+        assert metal_speed("mmh3 machine speed 4\n$entry\n").is_none()
+    }
+}

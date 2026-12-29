@@ -1,0 +1,188 @@
+namespace h3lead
+
+pub const CONTEXT_WIDTH: u64 = 5120
+
+fn finish_workers(move peers: Vec<h3net.Worker>) needs { std.sys.Net } {
+    peers.drain_with({ move peer => h3net.disconnect(move peer) ?? () })
+}
+
+@derive(Copy, Eq)
+pub enum Placement { Configured, Alternatives }
+
+fn check_interrupted(kind: std.sys.IoKind) fails { h3graph.Problem } {
+    if kind is .Other { code } {
+        if code == std.os.EINTR { fail h3graph.Problem { message: "worker operation interrupted" } }
+    }
+}
+
+fn offered(policy: Placement, address: str, token: str, consistent: bool, slot: u32) -> Option<h3net.Worker>
+    needs { std.sys.Dns, h3net.Requests, std.sys.Net, std.sys.Stdio } fails { h3graph.Problem } {
+    try {
+        let peer = connect_worker(address,token,consistent,slot)?
+        .Some(move peer)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            check_interrupted(kind)?
+            if policy == .Configured || slot != 0 {
+                fail h3graph.Problem { message: "cannot reach worker $address slot $slot" }
+            }
+            std.sys.Stdio.eprintln("worker $address is unavailable")
+            .None
+        }
+        h3net.Remote { .. } => fail h3graph.Problem { message: "worker $address rejected the handshake for slot $slot" }
+        std.Malformed { .. } => fail h3graph.Problem { message: "invalid welcome from worker $address slot $slot" }
+        _ => ?
+    }
+}
+
+fn step_workers(policy: Placement, o: h3cli.Options, mut peers: Vec<h3net.Worker>)
+    needs { std.sys.Dns, h3net.Requests, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { h3graph.Problem } {
+    let token = h3cli.read_token(o) ?? fail h3graph.Problem { message: "cannot read worker token" }
+    let measured = false
+    for m in o.workers {
+        if m.units & h3wire.CAPABILITY_DIT_SHARD == 0 || m.local { continue }
+        let i = 0u32
+        let slots = 1u32
+        while i < slots {
+            let slot = i
+            i += 1
+            let .Some(w) = offered(policy,m.address,token,o.consistent,slot)? else { continue }
+            if slot == 0 { slots = w.welcome.devices }
+            if slots > 64 || w.welcome.devices != slots {
+                h3net.disconnect(move w) ?? ()
+                fail h3graph.Problem { message: "invalid slot count from worker ${m.address}" }
+            }
+            let eligible = w.welcome.capabilities & h3wire.CAPABILITY_DIT_SHARD != 0
+            let rated = usable_speed(w.welcome.speed).is_some()
+            // A mixed cluster uses only measured ranks. A wholly unmeasured cluster splits evenly.
+            if eligible && rated && !measured {
+                measured = true
+                finish_workers(std.mem.replace(mut peers,Vec.new_linear<h3net.Worker>()))
+            }
+            if eligible && (rated || !measured) {
+                peers.push(move w)
+            } else { h3net.disconnect(move w) ?? () }
+        }
+    }
+    if !peers.is_empty() { std.sys.Stdio.eprintln("sending diffusion steps to ${peers.len()} ranks") }
+}
+
+linear struct Assignment { node: h3net.Worker, checkpoint: h3wire.Checkpoint }
+
+fn candidate(policy: Placement, o: h3cli.Options, i: u64, token: str, unit: u32, role: str) -> Option<Assignment>
+    needs { std.sys.Dns, h3net.Requests, std.sys.Net, std.sys.Stdio } fails { h3graph.Problem } {
+    let machine = o.workers[i]
+    let .Some(w) = offered(policy,machine.address,token,o.consistent,0)? else { return .None }
+    if w.welcome.capabilities & unit != 0 {
+        for declared in w.welcome.checkpoints {
+            if declared.role == role {
+                let checkpoint = declared.clone()
+                return .Some(Assignment { node: move w, checkpoint })
+            }
+        }
+    }
+    h3net.disconnect(move w) ?? ()
+    .None
+}
+
+fn assign(policy: Placement, o: h3cli.Options, unit: u32, role: str) -> Option<Assignment>
+    needs { std.sys.Dns, h3net.Requests, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { h3graph.Problem } {
+    let token = h3cli.read_token(o) ?? fail h3graph.Problem { message: "cannot read the worker token" }
+    let spares = Vec.new<u64>()
+    let last = 0u64
+    for i in 0..o.workers.len() {
+        if o.workers[i].units & unit != 0 { last = i }
+    }
+    for i in 0..o.workers.len() {
+        let machine = o.workers[i]
+        if machine.units & unit == 0 { continue }
+        if machine.local { break }
+        let .Some(job) = candidate(policy,o,i,token,unit,role)? else { continue }
+        // Keep diffusion workers available for the next run. Release the slot
+        // while looking, since two addresses may refer to the same listener.
+        if unit != h3wire.CAPABILITY_DECODE_AUDIO || job.node.welcome.capabilities & h3wire.CAPABILITY_DIT_SHARD == 0 ||
+            i == last {
+            std.sys.Stdio.eprintln("assigned $role to ${machine.address} on ${job.node.welcome.device}")
+            return .Some(move job)
+        }
+        spares.push(i)
+        let Assignment { node, .. } = move job
+        h3net.disconnect(move node) ?? ()
+    }
+    for i in spares {
+        let .Some(job) = candidate(policy,o,i,token,unit,role)? else { continue }
+        std.sys.Stdio.eprintln("assigned $role to ${o.workers[i].address} on ${job.node.welcome.device}")
+        return .Some(move job)
+    }
+    .None
+}
+
+pub fn remote_prompt(policy: Placement, o: h3cli.Options, ids: [u32]) -> Option<Vec<f32>>
+    needs { std.sys.Dns, h3net.Requests, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { h3graph.Problem } {
+    let .Some(job) = assign(policy,o,h3wire.CAPABILITY_ENCODE_TEXT,"text_encoder.h3.int8_convrot")? else { return .None }
+    let Assignment { node, checkpoint } = move job
+    defer h3net.disconnect(move node) ?? ()
+    let packet = Vec.with_capacity<u32>(ids.len())
+    for id in ids { packet.push(id) }
+    let reply = h3net.encode_text(mut node,h3wire.EncodeText { checkpoint,ids: move packet }) ??
+        fail h3graph.Problem { message: "worker did not return prompt states" }
+    if reply.value.tokens != ids.len() || reply.value.hidden != CONTEXT_WIDTH {
+        fail h3graph.Problem { message: "invalid Qwen response dimensions" }
+    }
+    .Some(from_wire(reply.body[reply.position..]) ?? fail h3graph.Problem { message: "invalid prompt states" })
+}
+
+pub fn remote_audio(policy: Placement, o: h3cli.Options, frames: u64, audio: [f32]) -> Option<Vec<f32>>
+    needs { std.sys.Dns, h3net.Requests, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { h3graph.Problem } {
+    let .Some(job) = assign(policy,o,h3wire.CAPABILITY_DECODE_AUDIO,"audio_vae.h3.fp32")? else { return .None }
+    let Assignment { node, checkpoint } = move job
+    defer h3net.disconnect(move node) ?? ()
+    let request = h3wire.DecodeAudio { checkpoint, shape: [32,2,frames.to_u32()] }
+    let reply = h3net.decode_audio(mut node,request,wire_floats(audio)) ??
+        fail h3graph.Problem { message: "audio worker failed to decode the latent" }
+    if reply.value.shape != [2,(frames*800).to_u32()] { fail h3graph.Problem { message: "unexpected worker audio shape" } }
+    .Some(from_wire(reply.body[reply.position..]) ?? fail h3graph.Problem { message: "invalid audio samples" })
+}
+
+pub fn remote_video(policy: Placement, o: h3cli.Options, shape: h3layout.GenerationShape, video: [f32]) -> Option<h3net.Reply<h3wire.Frames>>
+    needs { std.sys.Dns, h3net.Requests, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { h3graph.Problem } {
+    if o.command == "image" || !o.dwd.is_empty() { return .None }
+    let role = if o.video_vae.ends_with(h3cli.VIDEO_VAE_FILE) { "video_vae.h3.fp16" } else { "video_vae.h3.int8_convrot" }
+    let token = h3cli.read_token(o) ?? fail h3graph.Problem { message: "cannot read the worker token" }
+    let unit = h3wire.CAPABILITY_DECODE_VIDEO
+    let last_error: Option<str> = .None
+    for i in 0..o.workers.len() {
+        let machine = o.workers[i]
+        if machine.units & unit == 0 { continue }
+        if machine.local { break }
+        let .Some(job) = candidate(policy,o,i,token,unit,role)? else { continue }
+        let Assignment { node, checkpoint } = move job
+        defer h3net.disconnect(move node) ?? ()
+        let request = h3wire.DecodeVideo {
+            checkpoint,chunk: 0,tile_size: 256,tile_overlap: 32,hand_over: false,
+            shape: [24,shape.latent_frames.to_u32(),(shape.height/16).to_u32(),(shape.width/16).to_u32()]
+        }
+        let frames = try {
+            h3net.decode_whole(mut node,request,wire_floats(video))?
+        } catch {
+            h3net.Remote { .. } => {
+                last_error = .Some("worker ${machine.address} declined video decoding")
+                continue
+            }
+            std.sys.IoError { kind, .. } => {
+                check_interrupted(kind)?
+                last_error = .Some("I/O error decoding video on worker ${machine.address}")
+                continue
+            }
+            std.Malformed { .. } => fail h3graph.Problem { message: "malformed video response from worker ${machine.address}" }
+        }
+        if frames.value.width.to_u64() != shape.width || frames.value.height.to_u64() != shape.height ||
+            frames.value.frames.to_u64() != shape.frames {
+            fail h3graph.Problem { message: "unexpected frame dimensions from worker ${machine.address}" }
+        }
+        std.sys.Stdio.eprintln("decoded video on ${machine.address}")
+        return .Some(move frames)
+    }
+    if last_error is .Some(message) { fail h3graph.Problem { message } }
+    .None
+}

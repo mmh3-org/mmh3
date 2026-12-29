@@ -1,0 +1,127 @@
+namespace h3tools
+
+fn problem(message: str) -> h3graph.Problem { h3graph.Problem { message: message.clone() } }
+
+struct Golden { path: str, index: h3file.Index }
+struct Tensor { shape: Vec<u64>, data: Vec<f32> }
+
+fn golden(path: str) -> Golden needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail problem("missing golden file $path") }
+    Golden { path: path.clone(), index: h3file.open(path)? }
+}
+
+fn Golden.field(f: Golden, key: str) -> Option<str> {
+    for (name,value) in f.index.metadata { if name == key { return .Some(value.clone()) } }
+    .None
+}
+
+fn Golden.metadata(f: Golden, key: str) -> str fails { h3graph.Problem } {
+    f.field(key) ?? fail problem("golden metadata lacks $key")
+}
+
+fn Golden.number(f: Golden, key: str) -> u64 fails { h3graph.Problem } {
+    std.num.parse_u64(f.metadata(key)?) ?? fail problem("bad $key")
+}
+
+fn Golden.indices(f: Golden) -> Vec<u64> fails { h3graph.Problem } {
+    let json = f.metadata("frame_indices")?
+    std.json.decode<Vec<u64>>(json) ?? fail problem("bad frame_indices")
+}
+
+fn Golden.spec(f: Golden, key: str) -> h3file.Tensor fails { h3graph.Problem } {
+    let t = f.index.lookup(key) ?? fail problem("golden data lacks $key")
+    if t.length == 0 { fail problem("empty golden tensor $key") }
+    t
+}
+
+fn Golden.tensor(f: Golden, key: str, batched: bool) -> Tensor needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let t = f.spec(key)?
+    if batched && (t.shape.is_empty() || t.shape[0] != 1) { fail problem("expected one batch for $key") }
+    let shape = Vec.new<u64>()
+    for i in (if batched { 1u64 } else { 0u64 })..t.shape.len() { shape.push(t.shape[i]) }
+    if t.length <= 536870912 { return Tensor { shape, data: h3lead.load_values(f.path,key)? } }
+    // Decoded videos and input clips can exceed the checkpoint loader's 512 MiB weight limit.
+    if t.dtype != "F32" { fail problem("large golden tensor $key must be F32") }
+    let fd = std.sys.Fs.open(f.path,.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let data = Vec.with_capacity<f32>(t.length/4)
+    let pos: u64 = 0
+    while pos < t.length {
+        let count = std.num.min(t.length-pos,4194304)
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(fd,t.offset+pos,count,mut bytes)? != count { fail problem("short read for $key") }
+        let view = bytes.view_of()
+        for j in 0..(count/4) { data.push(std.f32.from_bits(std.bytes.load_u32_le(view,4*j))) }
+        pos += count
+    }
+    Tensor { shape, data: move data }
+}
+
+fn Golden.integers(f: Golden, key: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, h3graph.Problem } {
+    let t = f.spec(key)?
+    if t.dtype != "I64" || t.length > 536870912 { fail problem("expected I64 $key") }
+    let fd = std.sys.Fs.open(f.path,.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd,t.offset,t.length,mut buf)? != t.length { fail problem("short read for $key") }
+    let view = buf.view_of()
+    let result = Vec.with_capacity<u64>(t.length/8)
+    for i in 0..(t.length/8) { result.push(std.bytes.load_u64_le(view,i*8)) }
+    result
+}
+
+@derive(Copy)
+struct Metrics {
+    dot: f64 = 0.0, actual: f64 = 0.0, expected: f64 = 0.0, squared: f64 = 0.0
+    worst: f64 = 0.0, scale: f64 = 0.0, count: u64 = 0
+}
+
+fn Metrics.add(mut m: Metrics, a: [f32], b: [f32]) fails { h3graph.Problem } {
+    if a.is_empty() || a.len() != b.len() { fail problem("empty or unequal tensor lengths") }
+    for i in 0..a.len() {
+        let x = a[i].to_f64()
+        let y = b[i].to_f64()
+        if !x.is_finite() || !y.is_finite() { fail problem("non-finite tensor value at $i") }
+        m.dot += x*y
+        m.actual += x*x
+        m.expected += y*y
+        m.squared += (x-y)*(x-y)
+        m.worst = m.worst.max((x-y).abs())
+        m.scale = m.scale.max(y.abs())
+    }
+    m.count += a.len()
+}
+
+fn Metrics.cosine(m: Metrics) -> f64 { m.dot/(m.actual.sqrt()*m.expected.sqrt()) }
+fn Metrics.relative(m: Metrics) -> f64 { m.squared.sqrt()/m.expected.sqrt() }
+
+fn Metrics.report(m: Metrics, name: str, kind: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let extra = match kind {
+        "video" => "PSNR ${10.0*(m.count.to_f64()/m.squared).ln()/10.0f64.ln()} dB"
+        "audio" => "SNR ${-20.0*m.relative().ln()/10.0f64.ln()} dB"
+        _ => "scale ${m.scale}"
+    }
+    line("$name  cosine ${m.cosine()}  rel L2 ${m.relative()}  max error ${m.worst}  $extra")?
+}
+
+fn compare(name: str, actual: Tensor, expected: Tensor, kind: str) needs { std.sys.Stdio } fails { std.sys.IoError, h3graph.Problem } {
+    if actual.shape != expected.shape {
+        fail problem("$name shape ${format_shape(actual.shape)} differs from golden ${format_shape(expected.shape)}")
+    }
+    let all = Metrics {}
+    all.add(actual.data,expected.data)?
+    all.report(name,kind)?
+    if kind == "video" {
+        let frames = actual.shape[1]
+        let plane = actual.shape[2]*actual.shape[3]
+        for i in 0..frames {
+            let frame = Metrics {}
+            for c in 0..3 {
+                let j = (c*frames+i)*plane
+                frame.add(actual.data[j..j+plane],expected.data[j..j+plane])?
+            }
+            frame.report("frame $i",kind)?
+        }
+    }
+}

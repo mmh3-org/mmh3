@@ -1,0 +1,21 @@
+namespace h3codec
+
+test "local bitmap path and planar RGB cross the native boundary" {
+    provide { std.sys.Host, Media } {
+        let tmp = std.r#test.TempDir.with_prefix("vt")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let path = "$dir/赤 ; blue.bmp"
+        let bmp: [u8;62] = [
+            66,77,62,0,0,0,0,0,0,0,54,0,0,0,40,0,0,0,2,0,0,0,1,0,0,0,1,0,24,0,
+            0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,255,255,0,0,0,0,
+        ]
+        std.sys.Fs.write_atomic(path,bmp)?
+        if Media.apple() != 0 {
+            let picture = still(path)?
+            assert picture.width == 2 && picture.height == 1
+            assert picture.pixels[0] > 0.99 && picture.pixels[1] < 0.01
+            assert picture.pixels[4] < 0.01 && picture.pixels[5] > 0.99
+        }
+    }
+}

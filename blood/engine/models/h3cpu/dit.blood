@@ -1,0 +1,159 @@
+namespace h3cpu
+
+pub struct Condition { kind: h3layout.SegmentKind, values: Vec<f32>, video_width: u64 }
+
+pub struct DitInputs {
+    layout: h3layout.PackedLayout, context: Vec<f32>, audio: Vec<f32>, video: Vec<f32>,
+    conditions: Vec<Condition>, sigma: f32, shift_video: f32, shift_audio: f32
+}
+
+pub struct DitTrace {
+    text_states: Vec<f32>, block_outputs: Vec<Vec<f32>>, video: Vec<f32>, audio: Vec<f32>
+}
+
+fn reorder(x: [f32], channels: u64, width: u64, velocity: bool) -> Vec<f32> fails { Problem } {
+    if channels == 0 || x.len() % channels != 0 { fail Problem { message: "incorrect channel count" } }
+    let stride = x.len() / channels
+    let area: u64 = if width == 0 { 1 } else { 4 }
+    if width != 0 && (width % 2 != 0 || stride % width != 0 || stride / width % 2 != 0) {
+        fail Problem { message: "incomplete video patches" }
+    }
+    let out = Vec.filled<f32>(x.len(), 0.0)
+    for token in 0..(stride / area) {
+        for ch in 0..channels {
+            for p in 0..area {
+                let pixel = if width == 0 { token } else {
+                    (token / (width / 2) * 2 + p / 2) * width + token % (width / 2) * 2 + p % 2
+                }
+                let i = ch * stride + pixel
+                let j = (token * channels + ch) * area + p
+                if velocity { out[i] = -x[j] } else { out[j] = x[i] }
+            }
+        }
+    }
+    out
+}
+
+fn DitWeights.embed(w: DitWeights, c: DitConfig, s: h3layout.Segment, values: [f32], width: u64) -> Vec<f32> fails { Problem } {
+    let video = s.kind.modality() == .Video
+    let channels = if video { c.video_channels } else { c.audio_channels }
+    let features = if video { channels * 4 } else { channels }
+    if video != (width > 0) || values.len() % features != 0 || values.len() / features != s.len() {
+        fail Problem { message: "latent does not match segment" }
+    }
+    let rows = reorder(values, channels, width, false)?
+    let name = if video { "video_patch_proj" } else { "audio_patch_proj" }
+    w.linear(rows, name, features, c.hidden, true)?
+}
+
+fn DitWeights.block(w: DitWeights, c: DitConfig, mut x: Vec<f32>, prefix: str, angles: [f32], rows: [u32], modulation: [f32]) fails { Problem } {
+    let width = c.hidden
+    for stage in 0..2 {
+        let y = x.clone()
+        let name = if stage == 0 { "$prefix.norm1" } else { "$prefix.norm2" }
+        w.norm(mut y, name, width, c.norm_eps)?
+        for t in 0..rows.len() {
+            let base = (rows[t].to_u64() * 6 + stage * 3) * width
+            for d in 0..width {
+                let i = t * width + d
+                y[i] = y[i] * (1.0 + modulation[base+width+d]) + modulation[base+d]
+            }
+        }
+        let delta = if stage == 0 { w.attend(c, y, prefix, angles)? } else { w.mlp(c, y, prefix)? }
+        for i in 0..x.len() {
+            let gate = if rows.len() == 0 { 1.0f32 } else {
+                modulation[(rows[i / width].to_u64() * 6 + stage * 3 + 2) * width + i % width]
+            }
+            x[i] += delta[i] * gate
+        }
+    }
+}
+
+fn DitWeights.project(w: DitWeights, c: DitConfig, x: [f32], s: h3layout.Segment, table: [f32], step: u64, width: u64) -> Vec<f32> fails { Problem } {
+    let y = Vec.with_capacity<f32>(s.len() * c.hidden)
+    for i in (s.start * c.hidden)..(s.end * c.hidden) { y.push(x[i]) }
+    w.norm(mut y, "final_layer.norm", c.hidden, c.norm_eps)?
+    for i in 0..y.len() {
+        let j = step * 2 * c.hidden + i % c.hidden
+        y[i] = y[i] * (1.0 + table[j+c.hidden]) + table[j]
+    }
+    let video = s.kind == .Video
+    let name = if video { "final_layer.video_out" } else { "final_layer.audio_out" }
+    let features = if video { c.video_channels * 4 } else { c.audio_channels }
+    let values = w.linear(y, name, c.hidden, features, true)?
+    reorder(values, if video { c.video_channels } else { c.audio_channels }, width, true)?
+}
+
+fn validate(c: DitConfig, inputs: DitInputs) fails { Problem } {
+    if c.hidden == 0 || c.hidden > std.u64.MAX / 18 || c.ffn == 0 || c.ffn > std.u64.MAX / 2 ||
+       c.heads == 0 || c.head_dim == 0 || c.heads > std.u64.MAX / 3 / c.head_dim ||
+       c.video_channels == 0 || c.video_channels > std.u64.MAX / 4 || c.audio_channels == 0 ||
+       c.text_dim == 0 || !c.norm_eps.is_finite() || c.norm_eps <= 0.0 {
+        fail Problem { message: "invalid dimensions or epsilon" }
+    }
+    if !inputs.sigma.is_finite() || inputs.sigma < 0.0 || inputs.sigma > 1.0 ||
+       !inputs.shift_audio.is_finite() || inputs.shift_audio <= 0.0 ||
+       !inputs.shift_video.is_finite() || inputs.shift_video <= 0.0 ||
+       !h3sampler.time_shift_sigma(inputs.sigma.max(0.000001), inputs.shift_video, inputs.shift_audio).is_finite() {
+        fail Problem { message: "invalid schedule" }
+    }
+    let layout = inputs.layout
+    let n = layout.segments.len()
+    if n < 3 || layout.segments[0].kind != .Text || layout.segments[n-2].kind != .Audio ||
+       layout.segments[n-1].kind != .Video || layout.positions.len() % 3 != 0 ||
+       layout.text_modalities.len() != layout.segments[0].end || inputs.conditions.len() != n - 3 ||
+       inputs.context.len() % c.text_dim != 0 || inputs.context.len() / c.text_dim != layout.text_modalities.len() {
+        fail Problem { message: "invalid input layout" }
+    }
+    let cursor: u64 = 0
+    for s in layout.segments {
+        if s.start != cursor || s.end < cursor { fail Problem { message: "invalid segment range" } }
+        cursor = s.end
+    }
+    if cursor != layout.len() { fail Problem { message: "incorrect position count" } }
+}
+
+pub fn forward(w: DitWeights, c: DitConfig, inputs: DitInputs) -> DitTrace fails { Problem } {
+    validate(c, inputs)?
+    let layout = inputs.layout
+    let steps = h3layout.StepTimesteps.for_layout(layout, inputs.sigma, inputs.shift_video, inputs.shift_audio)
+    let rows = layout.modulation_rows(steps)
+    let table = w.tensors[w.index("adaln_t_table")?]
+    let freq = w.tensors[w.index("rope.inv_freq")?]
+    if table.shape.len() != 2 || table.shape[0] < 2 || freq.shape.len() != 1 || freq.values.len() > c.head_dim / 6 {
+        fail Problem { message: "invalid timestep or rotary table" }
+    }
+    let rank = table.shape[1]
+    let time = steps.time_embedding(table.values, table.shape[0], rank)
+    let angles = layout.rope_angles(freq.values)
+    let text = w.linear(inputs.context, "condition_proj", c.text_dim, c.hidden, true)?
+    for layer in 0..c.refiner_layers {
+        w.block(c, mut text, "token_refiner.blocks.$layer", [], [], [])?
+    }
+    w.norm(mut text, "token_refiner.final_norm", c.hidden, c.norm_eps)?
+    let x = text.clone()
+    for i in 1..layout.segments.len() {
+        let s = layout.segments[i]
+        let part = match s.kind {
+            .Video => w.embed(c, s, inputs.video, layout.latent_width)?,
+            .Audio => w.embed(c, s, inputs.audio, 0)?,
+            _ => {
+                let cond = inputs.conditions[i-1]
+                if cond.kind != s.kind { fail Problem { message: "condition order mismatch" } }
+                w.embed(c, s, cond.values, cond.video_width)?
+            },
+        }
+        for v in part { x.push(v) }
+    }
+    let blocks = Vec.new<Vec<f32>>()
+    for layer in 0..c.layers {
+        let prefix = "blocks.$layer"
+        let modulation = w.linear(time, "$prefix.adaln_proj.linear", rank, 18 * c.hidden, true)?
+        w.block(c, mut x, prefix, angles, rows, modulation)?
+        blocks.push(x.clone())
+    }
+    let final_table = w.linear(time, "final_layer.adaln_proj.linear", rank, 2 * c.hidden, true)?
+    let video = w.project(c, x, layout.segment(.Video), final_table, steps.video, layout.latent_width)?
+    let audio = w.project(c, x, layout.segment(.Audio), final_table, steps.audio, 0)?
+    DitTrace { text_states: text, block_outputs: blocks, video, audio }
+}

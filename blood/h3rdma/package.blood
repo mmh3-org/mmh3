@@ -1,0 +1,8 @@
+Package {
+    name: "h3rdma"
+    ffi: Ffi {
+        symbols: ["h3rdma_*"]
+        macos: Link { c_sources: ["bridge.c"] }
+        linux: Link { libs: ["h3rdma"] }
+    }
+}

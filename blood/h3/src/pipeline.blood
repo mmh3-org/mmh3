@@ -1,0 +1,266 @@
+namespace h3
+
+pub fn add_transformer(mut g: h3graph.Graph, mut files: h3gpu.Files, o: h3cli.Options) -> h3lead.Model needs { std.sys.Fs, h3gpu.Disk } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let id = files.add(o.dit)?
+    let extra = if o.patch.is_empty() { 0 } else { files.add(o.patch)? }
+    let model = h3lead.transformer(mut g, o.dit, id, o.patch, extra, 1.0)?
+    if o.attention == "veda" {
+        model.plans = predictor(mut g, mut files, o.veda_predictor, model.layers, model.heads)?
+    }
+    if !o.lora.is_empty() {
+        h3lead.add_lora(mut g, o.lora, files.add(o.lora)?, o.lora_strength)?
+    }
+    model
+}
+
+pub fn run_one(d: h3gpu.Device, files: h3gpu.Files, g: h3graph.Graph, inputs: Map<str,Vec<f32>>, output: h3graph.Buffer) -> Vec<f32> needs { h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem } {
+    let results = d.execute(files, g, inputs, [output])?
+    results.pop() ?? fail h3graph.Problem { message: "missing device result" }
+}
+
+fn encode_ids(d: h3gpu.Device, mut m: MediaCache, path: str, ids: [u32], half: bool, identity: Option<PromptIdentity>) -> Vec<f32>
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    if ids.len() == 0 { fail h3graph.Problem { message: "empty prompt" } }
+    let g = h3graph.Graph.new()
+    let _ = m.index_encoder(mut g,path,identity)?
+    let out = context(mut g,ids,half)?
+    m.weights.encode(d,g,out,m.encoder_reserve)?
+}
+
+fn encoder_graph(mut g: h3graph.Graph, mut files: h3gpu.Files, path: str, ids: [u32], half: bool) -> h3graph.Buffer
+    needs { std.sys.Fs, h3gpu.Disk } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    if ids.len() == 0 { fail h3graph.Problem { message: "empty prompt" } }
+    h3lead.index(mut g, h3lead.checkpoint(path)?, files.add(path)?, "model.")?
+    context(mut g, ids, half)?
+}
+
+fn embed_text(d: h3gpu.Device, mut m: MediaCache, o: h3cli.Options, root: str, identity: Option<PromptIdentity>) -> Vec<f32> needs { h3numeric.HostMath, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3cli.Error } {
+    if !o.context.is_empty() { return h3lead.saved_prompt(o.context,o.dit)? }
+    let start = std.perf.now_ns()
+    let ids = h3lead.prompt_ids(o,root)?
+    let n = if o.command == "image" { std.num.min(ids.len(), 4096) } else { ids.len() }
+    let data = match h3lead.remote_prompt(.Configured,o,ids[0..n])? {
+        .Some(states) => move states
+        .None => encode_ids(d,mut m,o.text_encoder,ids[0..n],o.half_attention(),identity)?
+    }
+    if !o.save_context.is_empty() {
+        h3file.write_f32(o.save_context, [h3file.F32Tensor { name: "context", shape: [n,data.len()/n],values: data.clone() }], [])?
+        h3cli.check_destinations(o)?
+    }
+    std.sys.Stdio.eprintln("encoded $n prompt tokens in ${(std.perf.now_ns()-start)/1000000} ms")
+    data
+}
+
+fn weighted_rows(result: ResultRows, outputs: [Vec<f32>]) -> Vec<f32> fails { h3graph.Problem } {
+    if result.weights.len() == 0 { fail h3graph.Problem { message: "missing output head" } }
+    let data = outputs[0].clone()
+    for i in 0..data.len() { data[i] *= result.weights[0] }
+    for j in 1..result.weights.len() {
+        if data.len() != outputs[j].len() { fail h3graph.Problem { message: "inconsistent output heads" } }
+        for i in 0..data.len() { data[i] += result.weights[j] * outputs[j][i] }
+    }
+    data
+}
+
+fn velocities(result: ResultRows, outputs: [Vec<f32>], cols: u64, width: u64) -> Vec<f32> fails { h3graph.Problem } {
+    let data = weighted_rows(result,outputs)?
+    if result.vsa is .Some(plan) { data = plan.restore_video(data, cols) }
+    h3lead.video_velocity(data, width, cols / 4)?
+}
+
+fn advance_trajectory(mut tr: h3lead.Trajectory, d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, shape: h3layout.GenerationShape,
+    cfg: h3lead.Step, grid: h3sampler.Schedule, i: u64, result: ResultRows, outputs: [Vec<f32>])
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let video = if cfg.dwd {
+        tr.samples.features = outputs[0].clone()
+        Vec.new<f32>()
+    } else { velocities(result, outputs, 96, shape.width / 16)? }
+    let audio = if shape.audio_frames > 0 { h3lead.audio_velocity(outputs[outputs.len()-1], 32)? } else { [] }
+    tr.apply_velocity(o,shape,cfg,grid,i,video,audio,{ current,move latent =>
+        try enlarge(d,mut weights,o,current,move latent)
+    })?
+}
+
+struct Denoiser {
+    base: h3graph.Graph, model: h3lead.Model, grid: h3sampler.Schedule,
+    text: Vec<f32>, tokens: u64, gated: bool, conditions: h3lead.Conditions = h3lead.Conditions {}, keep: bool = false
+}
+
+fn load_denoiser(mut weights: h3gpu.Weights, o: h3cli.Options) -> Denoiser
+    needs { std.sys.Fs, h3gpu.Disk } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let base = h3graph.Graph.new()
+    let model = add_transformer(mut base, mut weights.files, o)?
+    let gated = base.has("blocks.0.attn.to_gate_compress.weight")
+    Denoiser { base: move base, model: move model, grid: h3sampler.Schedule { video: [], audio: [] }, text: [], tokens: 0, gated }
+}
+
+fn Denoiser.plan(mut dit: Denoiser, o: h3cli.Options, shape: h3layout.GenerationShape, prompt: [f32]) fails { h3graph.Problem } {
+    if dit.model.video_cols != 96 || (shape.audio_frames > 0 && dit.model.audio_cols != 32) || prompt.len() == 0 || prompt.len() % dit.model.text_cols != 0 {
+        fail h3graph.Problem { message: "invalid context or latent width" }
+    }
+    let grid = h3lead.schedule(o, dit.model)?
+    if grid.steps() <= o.draft_steps { fail h3graph.Problem { message: "leave at least one step at full size" } }
+    dit.grid = move grid
+}
+
+fn Denoiser.read_prompt(mut dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, prompt: Vec<f32>)
+    needs { h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem } {
+    let tokens = prompt.len() / dit.model.text_cols
+    let g = dit.base.clone()
+    let raw = g.floats(tokens, dit.model.text_cols, prompt.clone())?
+    let refined = refine(mut g, dit.model, raw, Attention { precision: h3lead.denoiser_precision(o)?, fused_qkv: d.fused_qkv })?
+    dit.text = if dit.keep {
+        let result = weights.prepare(d,g,Map.new(),[refined])?
+        result.pop() ?? fail h3graph.Problem { message: "missing prompt projection" }
+    } else { run_one(d, weights.files, g, Map.new(), refined)? }
+    dit.tokens = tokens
+}
+
+fn prepare_model(d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, shape: h3layout.GenerationShape, prompt: Vec<f32>) -> Denoiser
+    needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let dit = load_denoiser(mut weights, o)?
+    dit.plan(o, shape, prompt)?
+    dit.read_prompt(d, mut weights, o, prompt)?
+    dit
+}
+
+fn Denoiser.step_graph(dit: Denoiser, d: h3gpu.Device, layout: h3layout.PackedLayout, cfg: h3lead.Step)
+    -> (h3graph.Graph, ResultRows) fails { h3graph.Problem } {
+    let g = dit.base.clone()
+    let projection = g.floats(dit.tokens, dit.model.width, dit.text.clone())?
+    let result = step(mut g, dit.model, layout, h3lead.Step { fused_qkv: d.fused_qkv, ..cfg }, projection)?
+    (move g, move result)
+}
+
+fn Denoiser.predict(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, shape: h3layout.GenerationShape,
+    g: h3graph.Graph, result: ResultRows, paths: [h3lead.Trajectory], retain: bool) -> Vec<Vec<f32>>
+    needs { h3gpu.Collective, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem } {
+    let inputs = Map.new<str,Vec<f32>>()
+    for j in 0..paths.len() {
+        let data = h3lead.video_rows(paths[j].samples.video, shape.width / 16, 24)?
+        if result.vsa is .Some(plan) { data = plan.reorder_video(data, dit.model.video_cols) }
+        inputs.insert("video.$j", move data)
+        for k in 0..dit.conditions.rows.len() { inputs.insert("condition.${k+1}.$j",dit.conditions.rows[k].clone()) }
+        if shape.audio_frames > 0 { inputs.insert("audio.$j", h3lead.audio_rows(paths[j].samples.audio, 32)?) }
+    }
+    if retain {
+        weights.distributed(d, g, inputs, result.outputs)?
+    } else {
+        d.execute(weights.files, g, inputs, result.outputs)?
+    }
+}
+
+fn Denoiser.forward(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options, shape: h3layout.GenerationShape,
+    g: h3graph.Graph, result: ResultRows, cfg: h3lead.Step, i: u64, mut paths: [h3lead.Trajectory])
+    needs { h3numeric.HostMath, std.sys.Fs, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let retain = dit.keep || dit.grid.steps() > 1 || o.seeds.len() > paths.len()
+    let outputs = provide { h3gpu.Collective.Local } {
+        dit.predict(d,mut weights,shape,g,result,paths,retain)?
+    }
+    if outputs.len() % paths.len() != 0 { fail h3graph.Problem { message: "uneven output count" } }
+    let stride = outputs.len() / paths.len()
+    for j in 0..paths.len() {
+        advance_trajectory(mut paths[j], d, mut weights, o, shape, cfg, dit.grid, i, result, outputs[j*stride..(j+1)*stride])?
+    }
+}
+
+// The residual, QKV and MLP arrays are live together. Use the same working
+// estimate as MetalDit, with the full first MLP projection rather than half.
+fn batch_capacity(tokens: u64, width: u64, inner: u64, expanded: u64, available: u64) -> u64 {
+    if tokens == 0 || width == 0 || inner == 0 || expanded == 0 { return 1 }
+    let bytes = 32 * width + 30 * inner + 8 * expanded
+    std.num.max(1u64, available / bytes / tokens)
+}
+
+fn Denoiser.window_count(dit: Denoiser, layout: h3layout.PackedLayout, cfg: h3lead.Step, count: u64, available: u64) -> u64 fails { h3graph.Problem } {
+    if count < 2 || available == 0 || layout.is_empty() || layout.has_conditions() || cfg.precision == .Fp32 ||
+        cfg.rank.is_some() || cfg.sparse is .Some(.Veda { .. }) { return 1 }
+    let channels: u64 = 0
+    let limit = count
+    for i in 0..dit.model.layers {
+        let prefix = "blocks.$i"
+        for part in ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"] {
+            let rows = h3linear.max_stack_rows(dit.base, "${prefix}.${part}")?
+            limit = std.num.min(limit, rows / layout.len())
+        }
+        if cfg.sparse is .Some(.Vsa { .. }) && dit.base.has("${prefix}.attn.to_gate_compress.weight") {
+            let rows = h3linear.max_stack_rows(dit.base, "${prefix}.attn.to_gate_compress")?
+            limit = std.num.min(limit, rows / layout.len())
+        }
+        if limit < 2 { return 1 }
+        channels = std.num.max(channels, h3lead.matrix_shape(dit.base, "${prefix}.mlp.fc1.weight")?.0)
+    }
+    let capacity = batch_capacity(layout.len(), dit.model.width, dit.model.heads * dit.model.head_dim, channels, available)
+    std.num.min(limit, capacity)
+}
+
+fn step_fits(g: h3graph.Graph, outputs: [h3graph.Buffer], available: u64) -> bool fails { h3graph.Problem } {
+    g.schedule(outputs)?.peak <= available
+}
+
+test "seed groups include every live binding in the budget before execution" {
+    let g = h3graph.Graph.new()
+    let x = g.empty(32, 128)?
+    let y = g.add(x, x)?
+    let end = g.transpose(y)?
+    assert !step_fits(g, [end], 32767)?
+    assert step_fits(g, [end], 32768)?
+    assert !step_fits(g, [x, end], 32768)?
+}
+
+test "seed batches fit the memory budget" {
+    let n: u64 = 5376 * 32 + 7168 * 30 + 28672 * 8
+    assert batch_capacity(4162, 5376, 7168, 28672, 0) == 1
+    assert batch_capacity(4162, 5376, 7168, 28672, n * 4162 * 2 - 1) == 1
+    assert batch_capacity(4162, 5376, 7168, 28672, n * 4162 * 2) == 2
+}
+
+fn Denoiser.sample(dit: Denoiser, d: h3gpu.Device, mut weights: h3gpu.Weights, o: h3cli.Options,
+    shape: h3layout.GenerationShape, seeds: [u64]) -> Vec<h3lead.Trajectory>
+    needs { h3numeric.HostMath, h3server.Status, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let paths = Vec.with_capacity<h3lead.Trajectory>(seeds.len())
+    for seed in seeds { paths.push(h3lead.Trajectory.start(seed, h3lead.phase(shape, o.draft_steps > 0))) }
+    for i in 0..dit.grid.steps() {
+        let start = std.perf.now_ns()
+        let current = h3lead.phase(shape, i < o.draft_steps)
+        let layout = dit.conditions.layout(current,dit.tokens)?
+        let cfg = h3lead.setting(o, dit.grid, i, layout.len(), dit.gated)?
+        let available = if paths.len() > 1 { weights.available(d) ?? 0 } else { 0 }
+        let capacity = dit.window_count(layout, cfg, paths.len(), available)?
+        let j: u64 = 0
+        while j < paths.len() {
+            let count = std.num.min(capacity, paths.len() - j)
+            cfg.windows = count
+            let (g, result) = dit.step_graph(d, layout, cfg)?
+            // The shape estimate excludes live checkpoint weights and the shared routing tables.
+            if count > 1 && !step_fits(g, result.outputs, available)? {
+                capacity = count / 2
+                continue
+            }
+            while count <= paths.len() - j {
+                dit.forward(d, mut weights, o, current, g, result, cfg, i, mut paths[j..j+count])?
+                j += count
+            }
+        }
+        std.sys.Stdio.eprintln("step ${i+1}/${dit.grid.steps()} over ${paths.len()} seeds in ${(std.perf.now_ns()-start)/1000000} ms")
+        h3server.Status.progress(.Some(h3server.Progress { step: i + 1, steps: dit.grid.steps() }))
+    }
+    if !o.save_latent.is_empty() {
+        h3file.write_f32(o.save_latent, [h3file.F32Tensor { name: "video", shape: shape.video_latent_shape(), values: paths[0].samples.video.clone() }], [])?
+    }
+    paths
+}
+
+
+pub fn sample_latents(d: h3gpu.Device, mut o: h3cli.Options, root: str) -> (h3layout.GenerationShape, h3lead.Samples)
+    needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, std.sys.Fs, std.sys.Process, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
+    fails { std.sys.IoError, std.Malformed, h3graph.Problem, h3media.Error, h3cli.Error } {
+    let (shape, prompt, conditions) = conditioning(d, mut o, root)?
+    let weights = h3gpu.Weights.new(d, h3gpu.Files.new())
+    defer h3gpu.Weights.close(move weights)
+    let dit = prepare_model(d, mut weights, o, shape, prompt)?
+    dit.conditions = move conditions
+    let paths = provide { h3server.Status.Silent } { dit.sample(d, mut weights, o, shape, [o.seed])? }
+    (shape, paths[0].samples.clone())
+}

@@ -1,0 +1,33 @@
+Package {
+    name: "h3"
+    entry: "h3.main"
+    ffi: Ffi { symbols: ["exit", "_NSGetExecutablePath", "readlink"] }
+    deps: [
+        Dep { name: "h3lead" }
+        Dep { name: "h3graph" }
+        Dep { name: "h3gpu", allow_ffi: true }
+        Dep { name: "h3file" }
+        Dep { name: "h3tokens" }
+        Dep { name: "h3linear" }
+        Dep { name: "h3attn" }
+        Dep { name: "h3qwen" }
+        Dep { name: "h3numeric", allow_ffi: true }
+        Dep { name: "h3audio", allow_ffi: true }
+        Dep { name: "h3vae" }
+        Dep { name: "h3dwd" }
+        Dep { name: "h3layout" }
+        Dep { name: "h3sampler" }
+        Dep { name: "h3cli" }
+        Dep { name: "h3media" }
+        Dep { name: "h3picture" }
+        Dep { name: "h3server" }
+        Dep { name: "h3reference", allow_ffi: true }
+        Dep { name: "h3upscale" }
+        Dep { name: "h3veda" }
+        Dep { name: "h3codec", allow_ffi: true }
+        Dep { name: "h3net", allow_ffi: true }
+        Dep { name: "h3rdma", allow_ffi: true }
+        Dep { name: "h3wire" }
+        Dep { name: "h3shard" }
+    ]
+}

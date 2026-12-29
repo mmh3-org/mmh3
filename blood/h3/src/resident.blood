@@ -1,0 +1,413 @@
+namespace h3
+
+struct ModelFile { role: str, path: str, version: std.sys.Stat }
+
+fn model_file(role: str, path: str) -> ModelFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let version = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    ModelFile { role: role.clone(), path: path.clone(), version }
+}
+
+fn same_files(a: [ModelFile], b: [ModelFile]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].role != b[i].role || !h3lead.same_version(a[i].version,b[i].version) { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, std.Show)
+enum FileChange { Unchanged, Replaced, Rewritten }
+
+// An open descriptor still reads a replaced file, but not one that was written over.
+fn file_change(files: [ModelFile]) -> FileChange needs { std.sys.Fs } {
+    let change = FileChange.Unchanged
+    for f in files {
+        let now = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f.path)) ?? {
+            change = .Replaced
+            continue
+        }
+        if h3lead.same_version(f.version,now) { continue }
+        let same = f.version.dev == now.dev && f.version.inode == now.inode && f.version.inode_hi == now.inode_hi
+        if same && (f.version.len != now.len || f.version.modified.ns != now.modified.ns) { return .Rewritten }
+        change = .Replaced
+    }
+    change
+}
+
+fn require_unchanged(files: [ModelFile]) needs { std.sys.Fs } fails { h3graph.Problem } {
+    if file_change(files) != .Unchanged { fail h3graph.Problem { message: "a model file changed while it was being read" } }
+}
+
+struct ModelIdentity { files: Vec<ModelFile>, strength: u32 }
+
+fn model_identity(o: h3cli.Options) -> ModelIdentity needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<ModelFile> = [model_file("dit",o.dit)?]
+    if !o.patch.is_empty() { files.push(model_file("patch",o.patch)?) }
+    if o.attention == "veda" { files.push(model_file("veda",o.veda_predictor)?) }
+    if !o.lora.is_empty() { files.push(model_file("lora",o.lora)?) }
+    identify_model(o,move files)
+}
+
+fn identify_model(o: h3cli.Options, move files: Vec<ModelFile>) -> ModelIdentity {
+    ModelIdentity { files, strength: if o.lora.is_empty() { 0 } else { o.lora_strength.to_bits() } }
+}
+
+fn same_model(a: ModelIdentity, b: ModelIdentity) -> bool { a.strength == b.strength && same_files(a.files,b.files) }
+
+struct PromptIdentity { files: Vec<ModelFile>, command: str, precision: str, text: [u8; 32], media: [u8; 32] }
+
+fn media_digest(media: Media) -> [u8; 32] {
+    let hash = std.hash.Blake3.new()
+    let head = std.bytes.Bytes.new()
+    for item in media.order {
+        match item {
+            .Picture(grid) => {
+                head.push_byte(1)
+                head.push_u64_le(grid.height)
+                head.push_u64_le(grid.width)
+            }
+            .Sound => head.push_byte(2)
+            .Clip { grid, timestamps } => {
+                head.push_byte(3)
+                head.push_u64_le(grid.height)
+                head.push_u64_le(grid.width)
+                head.push_u64_le(timestamps.len())
+                head.push_bytes(h3lead.wire_floats(timestamps))
+            }
+        }
+    }
+    hash.update(head.view_of())
+    for v in media.patches {
+        let size = std.bytes.Bytes.new()
+        size.push_u64_le(v.grid.height)
+        size.push_u64_le(v.grid.width)
+        size.push_u64_le(v.patches.len())
+        hash.update(size.view_of())
+        hash.update(h3lead.wire_floats(v.patches))
+    }
+    hash.finish()
+}
+
+// Only a locally encoded prompt has an identity: a worker may hold another checkpoint, and
+// --save-context has to write its file every time.
+fn local_prompt(o: h3cli.Options) -> bool {
+    o.context.is_empty() && o.save_context.is_empty() && o.workers.is_empty()
+}
+
+fn prompt_identity(o: h3cli.Options, root: str, media: Media) -> Option<PromptIdentity>
+    needs { std.sys.Fs } fails { std.sys.IoError, h3cli.Error } {
+    if !local_prompt(o) { return .None }
+    let files: Vec<ModelFile> = [
+        model_file("text_encoder",o.text_encoder)?,
+        model_file("tokenizer","$root/crates/mmh3-core/src/tokenizer/merges.txt")?
+    ]
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(h3cli.read_prompt(o)?)
+    .Some(PromptIdentity { files, command: o.command.clone(), precision: o.attention_precision.clone(),
+        text: std.hash.blake3(bytes.view_of()), media: media_digest(media) })
+}
+
+fn same_prompt(a: Option<PromptIdentity>, b: Option<PromptIdentity>) -> bool {
+    let .Some(x) = a else { return false }
+    let .Some(y) = b else { return false }
+    x.text == y.text && same_prompt_source(x,y)
+}
+
+fn same_prompt_source(x: PromptIdentity, y: PromptIdentity) -> bool {
+    x.command == y.command && x.precision == y.precision && x.media == y.media && same_files(x.files,y.files)
+}
+
+struct EncodedPrompt { identity: Option<PromptIdentity>, context: Vec<f32>, modalities: Vec<h3layout.Modality> }
+
+linear struct ResidentModel {
+    identity: ModelIdentity
+    first: u64
+    end: u64
+    dit: Denoiser
+    refined: Option<PromptIdentity> = .None
+}
+
+linear struct ResidentDevice {
+    card: h3gpu.Device
+    media: MediaCache
+    model: Option<ResidentModel> = .None
+    prefix: Option<PicturePrefix> = .None
+}
+
+linear struct Resident { device: Option<ResidentDevice> = .None, prompt: PromptCache<EncodedPrompt> = PromptCache<EncodedPrompt> {} }
+
+fn close_model(mut weights: h3gpu.Weights, move held: Option<ResidentModel>) needs { h3gpu.Gpu, h3gpu.Disk } {
+    if move held is .Some(m) {
+        let ResidentModel { first, end, .. } = move m
+        weights.forget(first,end)
+    }
+}
+
+fn close_device(move held: Option<ResidentDevice>) needs { h3gpu.Gpu, h3gpu.Disk } {
+    if move held is .Some(r) {
+        let ResidentDevice { card, media, model, prefix } = move r
+        close_prefix(move prefix)
+        close_model(mut media.weights,move model)
+        MediaCache.close(move media)
+        h3gpu.Device.close(move card)
+    }
+}
+
+fn Resident.unload(mut held: Resident) needs { h3gpu.Gpu, h3gpu.Disk } {
+    held.prompt.entries.clear()
+    // Closing the device also returns the buffers that its pool keeps after a release.
+    close_device(held.device.take())
+}
+
+fn release_resident(move state: std.sync.Shared<std.sync.Mutex<Resident>>) needs { h3gpu.Gpu, h3gpu.Disk } {
+    std.sync.Shared.release_mutex_with(move state, { move held =>
+        let Resident { device, .. } = move held
+        close_device(move device)
+    })
+}
+
+fn load_model(mut weights: h3gpu.Weights, o: h3cli.Options, move identity: ModelIdentity) -> ResidentModel
+    needs { std.sys.Fs, h3gpu.Gpu, h3gpu.Disk } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let first = weights.files.position()
+    errdefer { let end = weights.files.position(); weights.forget(first,end) }
+    let dit = load_denoiser(mut weights,o)?
+    dit.keep = true
+    require_unchanged(identity.files)?
+    ResidentModel { identity: move identity, first, end: weights.files.position(), dit: move dit }
+}
+
+fn ResidentModel.sample(mut m: ResidentModel, mut weights: h3gpu.Weights, card: h3gpu.Device, o: h3cli.Options, shape: h3layout.GenerationShape,
+    prompt: EncodedPrompt, seeds: [u64]) -> Vec<h3lead.Trajectory>
+    needs { h3numeric.HostMath, h3server.Status, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    if !same_prompt(m.refined,prompt.identity) {
+        m.refined = .None
+        m.dit.read_prompt(card,mut weights,o,prompt.context)?
+        m.refined = prompt.identity.clone()
+    }
+    let paths = m.dit.sample(card,mut weights,o,shape,seeds)?
+    if file_change(m.identity.files) == .Rewritten { fail h3graph.Problem { message: "a model file was overwritten during sampling" } }
+    paths
+}
+
+fn ResidentDevice.holds(r: ResidentDevice, wanted: ModelIdentity) -> bool {
+    match r.model {
+        .Some(m) => same_model(m.identity,wanted)
+        .None => false
+    }
+}
+
+fn ResidentDevice.evict(mut r: ResidentDevice) needs { h3gpu.Gpu, h3gpu.Disk, std.sys.Stdio } {
+    let bytes = r.media.weights.stats().0
+    if bytes > 0 { std.sys.Stdio.eprintln("released $bytes bytes of DiT weights") }
+    close_model(mut r.media.weights,r.model.take())
+}
+
+fn encoder_reserve(model: ModelIdentity, local: bool, budget: u64, backend: u32, stream: str) -> Option<u64> {
+    if !local || budget != 0 || backend != 1 || stream != "0" { return .None }
+    let bytes = 0u64
+    for file in model.files {
+        let size = file.version.len
+        if size > std.u64.MAX-bytes { return .None }
+        bytes += size
+    }
+    .Some(bytes)
+}
+
+fn ResidentDevice.inputs(mut r: ResidentDevice, o: h3cli.Options, root: str, media: Media, mut kept: PromptCache<EncodedPrompt>) -> h3lead.Conditions
+    needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3numeric.HostMath, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
+    fails { std.sys.IoError, std.Malformed, h3graph.Problem, h3cli.Error } {
+    let conditions = h3lead.Conditions {}
+    let identity = prompt_identity(o,root,media)?
+    if kept.hit({ p => same_prompt(p.identity,identity) }) {
+        std.sys.Stdio.eprintln("reused the encoded prompt")
+        conditions.modalities = kept.entries[0].modalities.clone()
+    } else {
+        if kept.limit == 1 { kept.entries.clear() }
+        let (_,hits,reads) = r.media.weights.encoder_stats()
+        let context = {
+            errdefer {
+                r.media.forget(.TextEncoder)
+                close_prefix(r.prefix.take())
+            }
+            let data = multimodal(r.card,mut r.media,o,root,media,mut conditions,identity,mut r.prefix)?
+            if identity is .Some(id) { require_unchanged(id.files)? }
+            move data
+        }
+        let (bytes,reused,loaded) = r.media.weights.encoder_stats()
+        if loaded != reads || reused != hits {
+            std.sys.Stdio.eprintln("encoder read ${loaded-reads} bytes, retained $bytes bytes, reused ${reused-hits} weights")
+        }
+        if bytes == 0 { r.media.forget(.TextEncoder) }
+        kept.keep(EncodedPrompt { identity: move identity, context: move context, modalities: conditions.modalities.clone() },
+            { p => p.context.len() / h3lead.CONTEXT_WIDTH })
+    }
+    encode_conditions(mut conditions,r.card,mut r.media.weights,mut r.prefix,o,media)?
+    conditions
+}
+
+fn ResidentDevice.write(mut r: ResidentDevice, o: h3cli.Options, shape: h3layout.GenerationShape, samples: h3lead.Samples, path: str)
+    needs { h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3numeric.HostMath, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { h3media.Error, std.sys.IoError, h3graph.Problem, std.Malformed } {
+    let (_,hits,reads) = r.media.weights.decoder_stats()
+    write_media_using(r.card,mut r.media,o,shape,samples,path)?
+    let (bytes,reused,loaded) = r.media.weights.decoder_stats()
+    std.sys.Stdio.eprintln("decoders read ${loaded-reads} bytes, retained $bytes bytes, reused ${reused-hits} weights")
+}
+
+fn ResidentDevice.ready(mut r: ResidentDevice, o: h3cli.Options, shape: h3layout.GenerationShape, conditions: h3lead.Conditions, prompt: EncodedPrompt)
+    needs { std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk } fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let identity = model_identity(o)?
+    if !r.holds(identity) {
+        r.evict()
+        let loaded = load_model(mut r.media.weights,o,move identity)?
+        close_model(mut r.media.weights,std.mem.replace(mut r.model,.Some(move loaded)))
+    }
+    let .Some(m) = r.model.take() else { fail h3graph.Problem { message: "no resident DiT" } }
+    defer close_model(mut r.media.weights,std.mem.replace(mut r.model,.Some(move m)))
+    m.dit.plan(o,shape,prompt.context)?
+    m.dit.conditions = conditions.clone()
+}
+
+// A failed run may have been short of the memory that the DiT holds, so only a finished one keeps it.
+fn ResidentDevice.sample(mut r: ResidentDevice, o: h3cli.Options, shape: h3layout.GenerationShape, prompt: EncodedPrompt, seeds: [u64]) -> Vec<h3lead.Trajectory>
+    needs { h3numeric.HostMath, h3server.Status, std.sys.Fs, std.sys.Stdio, h3gpu.Gpu, h3gpu.Disk, h3gpu.Reader }
+    fails { h3graph.Problem, std.sys.IoError, std.Malformed } {
+    let .Some(m) = r.model.take() else { fail h3graph.Problem { message: "no resident DiT" } }
+    errdefer close_model(mut r.media.weights,.Some(move m))
+    let (_, previous_hits, previous_reads) = r.media.weights.stats()
+    let paths = m.sample(mut r.media.weights,r.card,o,shape,prompt,seeds)?
+    let (bytes, hits, reads) = r.media.weights.stats()
+    std.sys.Stdio.eprintln("DiT read ${reads - previous_reads} bytes, retained $bytes bytes, reused ${hits - previous_hits} weights")
+    close_model(mut r.media.weights,std.mem.replace(mut r.model,.Some(move m)))
+    paths
+}
+
+fn ResidentDevice.generate(mut r: ResidentDevice, root: str, mut o: h3cli.Options, mut kept: PromptCache<EncodedPrompt>)
+    needs { h3net.Route, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+    fails { h3cli.Error, h3media.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let start = std.perf.now_ns()
+    configure(mut r.card,o)?
+    if r.card.budget != 0 { close_prefix(r.prefix.take()) }
+    let media = read_media(mut o)?
+    let shape = h3lead.dimensions(o)?
+    let model = model_identity(o)?
+    if !r.holds(model) { r.evict() }
+    let stream = std.sys.Env.var("MMH3_STREAM_TEXT_ENCODER") ?? ""
+    r.media.encoder_reserve = encoder_reserve(model,local_prompt(o),r.card.budget,h3gpu.Gpu.backend(),stream)
+    if r.media.encoder_reserve.is_none() { r.media.forget(.TextEncoder) }
+    let conditions = r.inputs(o,root,media,mut kept)?
+    report_memory(r.card)
+    let prompt = kept.entries[0]
+    if shared_sample(r.card,mut r.media.weights,o,shape,prompt.context,conditions)? is .Some(samples) {
+        r.write(o,shape,samples,h3cli.output_path(o,o.seed))?
+        return
+    }
+    let seeds = o.seeds.clone()
+    if seeds.is_empty() { seeds.push(o.seed) }
+    let begin: u64 = 0
+    while begin < seeds.len() {
+        let count = std.num.min(seeds.len()-begin,std.num.max(o.batch_size,1u64))
+        r.ready(o,shape,conditions,prompt)?
+        let paths = r.sample(o,shape,prompt,seeds[begin..begin+count])?
+        report_memory(r.card)
+        begin += count
+        for tr in paths {
+            let out = h3cli.output_path(o,tr.seed)
+            r.write(o,shape,tr.samples,out)?
+            std.sys.Stdio.eprintln("wrote $out in ${(std.perf.now_ns()-start)/1000000} ms")
+        }
+    }
+}
+
+fn report_memory(card: h3gpu.Device) needs { h3server.Status, h3gpu.Gpu } {
+    let counts = card.memory() ?? [0u64,0u64]
+    h3server.Status.memory(if counts[0] > 0 {
+        .Some(h3server.Memory { free: counts[0]-std.num.min(counts[0],counts[1]), total: counts[0] })
+    } else { .None })
+}
+
+fn Resident.report(held: Resident) needs { h3server.Status, h3gpu.Gpu } {
+    let loaded = match held.device { .Some(r) => r.media.loaded(), .None => [] }
+    h3server.Status.models(.Some(move loaded))
+    if held.device is .Some(r) { report_memory(r.card) } else { h3server.Status.memory(.None) }
+}
+
+// The cache key and the encoder must see the same bytes even if the file is replaced.
+fn resolve_prompt(mut o: h3cli.Options) needs { std.sys.Fs } fails { h3cli.Error } {
+    if o.raw.contains("prompt-file") {
+        o.prompt = h3cli.read_prompt(o)?
+        let _ = o.raw.remove("prompt-file")
+    }
+}
+
+fn Resident.generate(mut held: Resident, root: str, args: [str])
+    needs { h3net.Route, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+    fails { h3cli.Error, h3media.Error, std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let o = generation_options(args)?
+    let index = local_card(o,h3gpu.Gpu.count())?
+    resolve_prompt(mut o)?
+    let changed = match held.device { .Some(r) => r.card.index != index, .None => false }
+    if changed { held.unload() }
+    if held.device.is_none() {
+        let card = device_on(root,index)?
+        let media = MediaCache.new(card,true)
+        close_device(std.mem.replace(mut held.device,.Some(ResidentDevice { card: move card, media: move media })))
+    }
+    let .Some(r) = held.device.take() else { fail h3graph.Problem { message: "no resident device" } }
+    defer close_device(std.mem.replace(mut held.device,.Some(move r)))
+    if local_prompt(o) {
+        r.generate(root,mut o,mut held.prompt)?
+    } else {
+        let transient = PromptCache<EncodedPrompt> {}
+        r.generate(root,mut o,mut transient)?
+    }
+}
+
+fn Resident.healthy(held: Resident) -> bool needs { h3gpu.Gpu } {
+    match held.device {
+        .Some(r) => (try r.card.sync()).is_ok()
+        .None => true
+    }
+}
+
+fn Resident.render(mut held: Resident, root: str, args: [str]) -> Option<str>
+    needs { h3net.Route, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
+    let problem: Option<str> = try {
+        held.generate(root,args)?
+        Option<str>.None
+    } catch {
+        h3graph.Problem { message } => .Some(message)
+        h3media.Error { message } => .Some(message)
+        h3cli.Error { message } => .Some(message)
+        std.Malformed { at } => .Some("malformed input at offset $at")
+        std.sys.IoError { path, .. } => .Some("I/O error on $path")
+    }
+    // A Metal context repeats its first execution error for the rest of its life.
+    if problem.is_some() && !held.healthy() { held.unload() }
+    held.report()
+    problem
+}
+
+layer InProcess(root: str, state: std.sync.Shared<std.sync.Mutex<Resident>>): h3server.Generate
+    needs { h3net.Route, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, h3codec.Media, h3gpu.Reader, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath } {
+    fn render(args: [str]) -> Option<str> {
+        std.sync.Shared.with_mutex(state, { mut held => held.render(root,args) })
+    }
+    fn unload() {
+        std.sync.Shared.with_mutex(state, { mut held =>
+            held.unload()
+            held.report()
+        })
+    }
+}
+
+fn serve_resident(root: str, args: [str])
+    needs { h3net.Route, h3codec.Media, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, h3net.Requests, std.sys.Net, std.sys.Dns, h3gpu.Reader, std.tasks.Tasks, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+    fails { h3server.Error, std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
+    let prompt = PromptCache<EncodedPrompt> { limit: configured_prompts() }
+    let state = std.sync.Shared.new_mutex<Resident>(Resident { prompt: move prompt })
+    defer release_resident(move state)
+    provide { h3server.Status.Live, InProcess(root,state) } { h3server.run_resident(args)? }
+}

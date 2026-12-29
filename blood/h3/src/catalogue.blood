@@ -1,0 +1,52 @@
+namespace h3
+
+struct Offer {
+    checkpoint: h3wire.Checkpoint,
+    path: str,
+    version: std.sys.Stat,
+    unit: u32,
+}
+
+fn unit_supported(unit: u32, tensor_ops: bool) -> bool {
+    tensor_ops || unit != h3wire.CAPABILITY_ENCODE_TEXT
+}
+
+fn catalogue(dir: str, tensor_ops: bool) -> Vec<Offer> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let offers = Vec.new<Offer>()
+    for (role, name, unit) in [
+        ("text_encoder.h3.int8_convrot",h3cli.TEXT_ENCODER_FILE,h3wire.CAPABILITY_ENCODE_TEXT),
+        ("video_vae.h3.int8_convrot",h3cli.VIDEO_VAE_INT8_FILE,h3wire.CAPABILITY_DECODE_VIDEO),
+        ("video_vae.h3.fp16",h3cli.VIDEO_VAE_FILE,h3wire.CAPABILITY_DECODE_VIDEO),
+        ("audio_vae.h3.fp32",h3cli.AUDIO_VAE_FILE,h3wire.CAPABILITY_DECODE_AUDIO)
+    ] {
+        if !unit_supported(unit,tensor_ops) { continue }
+        let path = std.path.join(dir,name)
+        if !std.sys.Fs.exists(path)? { continue }
+        let (digest, version) = h3lead.identify(path)?
+        let checkpoint = h3wire.Checkpoint { role: role.clone(), digest }
+        offers.push(Offer { checkpoint, path, version, unit })
+    }
+    offers
+}
+
+fn slot_offers(offers: [Offer], tensor_ops: bool) -> Vec<Offer> {
+    let available = Vec.new<Offer>()
+    for offer in offers {
+        if unit_supported(offer.unit,tensor_ops) { available.push(offer.clone()) }
+    }
+    available
+}
+
+fn select_offer(offers: [Offer], request: h3wire.Checkpoint, unit: u32) -> Offer fails { h3net.Remote } {
+    for o in offers {
+        if o.unit != unit || request.role != o.checkpoint.role { continue }
+        if request.digest != 0 && request.digest != o.checkpoint.digest { continue }
+        return o.clone()
+    }
+    fail h3net.Remote { message: "no matching checkpoint for this operation" }
+}
+
+fn Offer.verify(o: Offer) needs { std.sys.Fs } fails { h3net.Remote } {
+    let version = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(o.path)) ?? fail h3net.Remote { message: "checkpoint unavailable" }
+    if !h3lead.same_version(o.version, version) { fail h3net.Remote { message: "checkpoint changed, reconnect" } }
+}

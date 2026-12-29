@@ -1,0 +1,87 @@
+namespace h3shard
+
+priv fn values(first: u64, end: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(end - first)
+    for i in first..end { out.push(i.to_f32() - 7.0) }
+    out
+}
+
+priv fn digest(data: [f32]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for x in data { h = (h ^ x.to_bits().to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+test "Rust dense and VSA velocity bits with unordered ranks and split stereo rows" {
+    let layout = h3layout.PackedLayout.text_to_video(2, 3, 6, 10, 3)
+    let parts = [
+        VelocityRows { first: 11, end: 53, video: values(24, 360), audio: [] },
+        VelocityRows { first: 0, end: 4, video: [], audio: values(0, 6) },
+        VelocityRows { first: 4, end: 11, video: values(0, 24), audio: values(6, 18) }
+    ]
+    let dense = assemble_velocity(layout, 2, 3, .None, parts)?
+    assert digest(dense.video) == 5899665555116684613
+    assert digest(dense.audio) == 17001457265567769389
+    let sparse = h3layout.SparseAttention.vsa(0.9)
+    sparse.min_tokens = 53
+    let vsa = assemble_velocity(layout, 2, 3, .Some(sparse), parts)?
+    assert digest(vsa.video) == 1170948107489801541
+    assert digest(vsa.audio) == 17001457265567769389
+    sparse.min_tokens = 54
+    assert assemble_velocity(layout, 2, 3, .Some(sparse), parts)?.video == dense.video
+}
+
+test "wire rows match assigned span, little endian counts and finite data" {
+    let span = h3wire.ShardSpan { tokens: [4, 6], heads: [2, 3] }
+    let part = VelocityRows { first: 4, end: 6, video: [1.0], audio: [-2.0] }
+    let body = part.payload()?
+    let header = part.descriptor()?
+    assert body == [0u8,0,128,63,0,0,0,192]
+    let decoded = VelocityRows.decode(span, header, body)?
+    assert decoded.video == part.video && decoded.audio == part.audio
+    assert (try VelocityRows.decode(span, header, body[..7])).is_err()
+    header.first_row = 3
+    assert (try VelocityRows.decode(span, header, body)).is_err()
+    header.first_row = 4
+    header.video_values = std.u64.MAX
+    assert (try VelocityRows.decode(span, header, body)).is_err()
+    header.video_values = 1
+    body[3] = 127
+    assert (try VelocityRows.decode(span, header, body)).is_err()
+}
+
+test "condition rows require coverage but produce no velocity" {
+    let layout = h3layout.PackedLayout.new(1, 1, 2, 2, 0, [], [.Audio { audio_frames: 1 }])
+    let parts = [
+        VelocityRows { first: 0, end: 3, video: [], audio: [] },
+        VelocityRows { first: 3, end: 4, video: [1.0, -2.0, 3.0, 0.0], audio: [] }
+    ]
+    let result = assemble_velocity(layout, 1, 0, .None, parts)?
+    assert result.video == [-1.0f32, 2.0, -3.0, 0.0] && result.audio.len() == 0
+    assert result.video[3].to_bits() == 0x80000000
+    assert (try assemble_velocity(layout, 1, 0, .None, parts[1..])).is_err()
+    parts[0].audio.push(1.0)
+    assert (try assemble_velocity(layout, 1, 0, .None, parts)).is_err()
+}
+
+test "equal combined lengths cannot hide overlap and gaps" {
+    let layout = h3layout.PackedLayout.text_to_video(0, 1, 2, 8, 0)
+    let parts = [
+        VelocityRows { first: 0, end: 2, video: values(0, 8), audio: [] },
+        VelocityRows { first: 1, end: 3, video: values(8, 16), audio: [] }
+    ]
+    assert (try assemble_velocity(layout, 1, 0, .None, parts)).is_err()
+    parts[1].first = 3
+    parts[1].end = 5
+    assert (try assemble_velocity(layout, 1, 0, .None, parts)).is_err()
+    parts[1].end = 3
+    assert (try assemble_velocity(layout, 1, 0, .None, parts)).is_err()
+    parts[1].first = 2
+    parts[1].end = 4
+    assert (try assemble_velocity(layout, std.u64.MAX, 0, .None, parts)).is_err()
+    assert (try assemble_velocity(layout, 2, 0, .None, parts)).is_err()
+    parts[1].video[0] = std.f32.from_bits(0x7fc00000)
+    assert (try assemble_velocity(layout, 1, 0, .None, parts)).is_err()
+    layout.latent_width = 7
+    assert (try assemble_velocity(layout, 1, 0, .None, parts)).is_err()
+}

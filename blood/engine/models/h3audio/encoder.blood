@@ -1,0 +1,114 @@
+namespace h3audio
+
+priv fn check_kernel(g: h3graph.Graph, name: str, width: u64, taps: u64) fails { h3graph.Problem } {
+    let shape = g.shape("$name.weight")?
+    if shape.len() != 3 || shape[0] != width || shape[1] != width || shape[2] != taps {
+        fail h3graph.Problem { message: "unexpected audio kernel for $name" }
+    }
+}
+
+pub fn latent_frames(samples: u64) -> u64 {
+    if samples == 0 { 0 } else { 1 + (samples - 1) / SAMPLES_PER_LATENT }
+}
+
+priv fn snake(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let alpha = vector(mut g, "$name.alpha", x.cols)?
+    let y = g.empty(x.rows, x.cols)?
+    g.run("audio_encoder_snake", [x, alpha, y], [y.len().to_u32(), y.cols.to_u32()], y.len(), false)?
+    y
+}
+
+priv fn layer_norm(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let weight = g.vector("$name.weight")?
+    let bias = g.vector("$name.bias")?
+    let y = g.norm(x, weight, 0.00001, true)?
+    g.add(y, bias)?
+}
+
+priv fn linear(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let weight = g.array("$name.weight")?
+    let bias = g.vector("$name.bias")?
+    let y = g.matmul(x, weight)?
+    g.add(y, bias)?
+}
+
+priv fn project(mut g: h3graph.Graph, features: h3graph.Buffer) -> h3graph.Buffer fails { h3graph.Problem } {
+    let width = features.cols
+    let frames = features.rows
+    if width != 2048 { fail h3graph.Problem { message: "expected eight 256-wide audio heads" } }
+    let norm = layer_norm(mut g, features, "pre_block.norm1")?
+    let weight = g.array("pre_block.attn.qkv.weight")?
+    let product = g.matmul(norm, weight)?
+    let qb = vector(mut g, "pre_block.attn.q_bias", width)?
+    let kb = vector(mut g, "pre_block.attn.zero_k_bias", width)?
+    let vb = vector(mut g, "pre_block.attn.v_bias", width)?
+    let bias = g.concat([qb, kb, vb], true)?
+    let qkv = g.add(product, bias)?
+    let q = g.slice(qkv, 0, frames, 0, width)?
+    let k = g.slice(qkv, 0, frames, width, width)?
+    let v = g.slice(qkv, 0, frames, width * 2, width)?
+    let attention = g.empty(frames, width)?
+    g.run("attention_256", [q, k, v, attention], [frames.to_u32(), 8, 8, 256, 1, frames.to_u32()], ((frames + 7) / 8) * 8, true)?
+    let pooled = g.empty(frames, CHANNELS)?
+    g.run("audio_pool_heads", [attention, pooled], [pooled.len().to_u32(), 8, 256, CHANNELS.to_u32()], pooled.len(), false)?
+    let attended = linear(mut g, pooled, "pre_block.attn.proj")?
+    let skip = layer_norm(mut g, features, "pre_block.norm3")?
+    let projected = linear(mut g, skip, "pre_block.proj")?
+    let x = g.add(projected, attended)?
+    let n = layer_norm(mut g, x, "pre_block.norm2")?
+    let input = layer_norm(mut g, n, "pre_block.mlp.norm")?
+    let gate = linear(mut g, input, "pre_block.mlp.w0")?
+    let value = linear(mut g, input, "pre_block.mlp.w1")?
+    if gate.cols != 2 * CHANNELS || value.cols != gate.cols { fail h3graph.Problem { message: "invalid audio GeGLU" } }
+    let hidden = g.empty(frames, gate.cols)?
+    g.run("audio_geglu", [gate, value, hidden], [hidden.len().to_u32()], hidden.len(), false)?
+    let y = linear(mut g, hidden, "pre_block.mlp.w2")?
+    let residual = g.add(y, x)?
+    check_kernel(g, "mean_proj", CHANNELS, 1)?
+    convolve(mut g, residual, "mean_proj", frames, 1, 1)?
+}
+
+priv fn encode_channel(mut g: h3graph.Graph, signal: h3graph.Buffer, frames: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let x = convolve(mut g, signal, "encoder.block.0", signal.rows, 1, 1)?
+    let strides: Vec<u64> = [2, 4, 4, 5, 5]
+    let dilations: Vec<u64> = [1, 3, 9]
+    for stage in 0..strides.len() {
+        let name = "encoder.block.${stage + 1}.block"
+        for unit in 0..dilations.len() {
+            let p = "$name.$unit.block"
+            check_kernel(g, "$p.1", x.cols, 7)?
+            check_kernel(g, "$p.3", x.cols, 1)?
+            let a = snake(mut g, x, "$p.0")?
+            let b = convolve(mut g, a, "$p.1", x.rows, dilations[unit], 1)?
+            let c = snake(mut g, b, "$p.2")?
+            let d = convolve(mut g, c, "$p.3", x.rows, 1, 1)?
+            x = g.add(x, d)?
+        }
+        let y = snake(mut g, x, "$name.3")?
+        x = convolve(mut g, y, "$name.4", x.rows, 1, strides[stage])?
+    }
+    if x.rows != frames { fail h3graph.Problem { message: "unexpected audio frame count" } }
+    let y = snake(mut g, x, "encoder.block.6")?
+    let features = convolve(mut g, y, "encoder.block.7", frames, 1, 1)?
+    project(mut g, features)?
+}
+
+pub fn encode(mut g: h3graph.Graph, waveform: h3graph.Buffer) -> h3graph.Buffer fails { h3graph.Problem } {
+    if waveform.bytes != waveform.len() * 4 { fail h3graph.Problem { message: "expected FP32 audio samples" } }
+    let frames = latent_frames(waveform.cols)
+    let length = frames * SAMPLES_PER_LATENT
+    let channels = Vec.with_capacity<h3graph.Buffer>(waveform.rows)
+    for sequence in 0..waveform.rows {
+        let row = g.slice(waveform, sequence, 1, 0, waveform.cols)?
+        if length > waveform.cols {
+            let pad = g.empty(1, length - waveform.cols)?
+            g.run("fill_zero", [pad], [pad.len().to_u32()], pad.len(), false)?
+            row = g.concat([row, pad], true)?
+        }
+        channels.push(encode_channel(mut g, row.reshape(length, 1)?, frames)?)
+    }
+    let raw = g.concat(channels, false)?
+    let normal = normalise(mut g, raw, false)?
+    let latent = g.transpose(normal)?
+    latent.reshape(CHANNELS * waveform.rows, frames)?
+}

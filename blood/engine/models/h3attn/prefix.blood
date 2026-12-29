@@ -1,0 +1,50 @@
+namespace h3attn
+
+@derive(Copy)
+pub struct Prefix { store: h3graph.Buffer, rows: u64, resume: bool }
+
+pub fn prefix_layer_bytes(rows: u64, q: u64, kv: u64) -> Option<u64> {
+    let limit: u64 = 268435456
+    if rows == 0 || rows > limit || q == 0 || q > limit || kv == 0 ||
+        q % kv != 0 || kv % 128 != 0 { return .None }
+    let bytes = (rows % 64 * q + 2 * rows * kv) * 2
+    if bytes > limit { return .None }
+    .Some(bytes)
+}
+
+priv fn transfer(mut g: h3graph.Graph, prefix: Prefix, offset: u64, first: u64, rows: u64, x: h3graph.Buffer) -> h3graph.Buffer fails { h3graph.Problem } {
+    let packed = pack(mut g, x, 128, 128, 1.0)?
+    if rows == 0 { return packed }
+    let bytes = rows * x.cols * 2
+    if !prefix.resume {
+        g.run("copy_bytes", [packed, prefix.store], [bytes.to_u32(), (first * x.cols * 2).to_u32(), offset.to_u32()], bytes, false)?
+        return packed
+    }
+    let joined = g.bind(rows + x.rows, x.cols, bytes + packed.bytes, .Empty)?
+    g.run("copy_bytes", [prefix.store, joined], [bytes.to_u32(), offset.to_u32(), 0], bytes, false)?
+    g.run("copy_bytes", [packed, joined], [packed.bytes.to_u32(), 0, bytes.to_u32()], packed.bytes, false)?
+    joined
+}
+
+pub fn prefix_attention(mut g: h3graph.Graph, q: h3graph.Buffer, k: h3graph.Buffer, v: h3graph.Buffer, prefix: Prefix, layer: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let rows = prefix.rows
+    let .Some(stride) = prefix_layer_bytes(rows, q.cols, k.cols) else {
+        fail h3graph.Problem { message: "unsupported prefix dimensions" }
+    }
+    if !floats(q) || !floats(k) || !floats(v) || q.rows != k.rows || k.rows != v.rows || k.cols != v.cols ||
+        (!prefix.resume && rows > q.rows) || q.len() > 2147483647 ||
+        (prefix.resume && rows > 2147483647 / q.cols - q.rows) ||
+        prefix.store.bytes > 268435456 || layer >= prefix.store.bytes / stride {
+        fail h3graph.Problem { message: "invalid prefix attention layout" }
+    }
+    // Replay the partial query tile so suffix queries retain their matrix lanes.
+    let tail = rows % 64
+    let start = layer * stride
+    let keys = start + tail * q.cols * 2
+    let query = transfer(mut g, prefix, start, rows - tail, tail, q)?
+    let key = transfer(mut g, prefix, keys, 0, rows, k)?
+    let value = transfer(mut g, prefix, keys + rows * k.cols * 2, 0, rows, v)?
+    let out = dispatch(mut g, query, key, value, q.cols / 128, k.cols / 128, 128, true, true, 1)?
+    if prefix.resume && tail != 0 { return g.slice(out, tail, q.rows, 0, q.cols)? }
+    out
+}

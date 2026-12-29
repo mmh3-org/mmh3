@@ -1,0 +1,76 @@
+namespace h3codec
+
+fn sub_rows(pixels: [f32], width: u64, height: u64) -> Vec<u8> needs { Media } fails { h3media.Error } {
+    let n = pixels.len()
+    if width == 0 || height == 0 || width > 2147483647 || height > 2147483647 ||
+        height > n/3/width || n != 3*width*height {
+        fail bad("expected non-empty RGB [3, frames, height, width]")
+    }
+    let rows = Vec.filled<u8>(n+height,0)
+    if Media.png_rows(pixels,mut rows,width,height) != 0 { fail bad("non-finite pixel") }
+    rows
+}
+
+pub fn image(path: str, pixels: [f32], width: u64, height: u64) needs { Media, std.sys.Fs }
+    fails { h3media.Error, std.sys.IoError } {
+    if path.is_empty() || path.contains("\0") { fail bad("invalid image destination") }
+    let n = pixels.len()
+    if width == 0 || height == 0 || width > 2147483647 || height > 2147483647 ||
+        height > n/3/width || n != 3*width*height {
+        fail bad("expected non-empty RGB [3, frames, height, width]")
+    }
+    let status = Media.write_png(terminated(path)?, pixels, width, height)
+    if status == 1 { fail bad("non-finite pixel") }
+    if status == 2 { fail bad("PNG exceeds a single data chunk") }
+    if status == 3 { fail bad("PNG compression failed") }
+    if status != 0 { fail bad("failed to write PNG $path") }
+}
+
+test "PNG preserves truncated RGB codes across rows and channels" {
+    provide { std.sys.Host, Media } {
+        let tmp = std.r#test.TempDir.with_prefix("h3png")?
+        defer tmp.close()?
+        let path = std.path.join(tmp.path(), "odd name.png")
+        image(path,[0.5,1.1,0.0,1.0, 0.0,-0.1,1.0,0.5, 1.0,0.25,0.5,1.0],2,2)?
+        assert (std.sys.Fs.stat(path)?.mode & 63u16) == 0
+        let expected: Vec<u8> = [127,0,255,255,0,63,0,255,127,255,127,255]
+        let pic = h3media.still(path)?
+        assert pic.width == 2 && pic.height == 2
+        assert h3media.rgb(pic.pixels,2,2)? == expected
+        let native = still(path)?
+        assert h3media.rgb(native.pixels,2,2)? == expected
+    }
+}
+
+
+test "PNG rows carry the h3media.rgb codes" {
+    provide { Media } {
+        let edges: Vec<f32> = [-1000000.0,-1.0,-0.0,0.0,0.000001,0.003921,0.003922,0.25,0.5,0.75,0.996078,0.999999,1.0,1.000001,2.0,1000000.0]
+        for (width,height) in [(1u64,1u64),(1,7),(7,1),(31,29)] {
+            let count = width*height*3
+            let pixels = Vec.with_capacity<f32>(count)
+            for i in 0..count {
+                if i%2 == 0 { pixels.push(edges[(i/2)%edges.len()]) }
+                else { pixels.push((i%771).to_f32()/765.0) }
+            }
+            let rows = sub_rows(pixels,width,height)?
+            let expected = h3media.rgb(pixels,width,height)?
+            let stride = width*3
+            assert rows.len() == height*(stride+1)
+            for y in 0..height {
+                let line = rows[y*(stride+1)..(y+1)*(stride+1)]
+                assert line[0] == 1
+                let left = [0u64;3]
+                for i in 0..stride {
+                    left[i%3] = (left[i%3]+line[i+1].to_u64()) & 255
+                    assert left[i%3] == expected[y*stride+i].to_u64()
+                }
+            }
+        }
+        for bits in [0x7fc00000u32,0x7f800000,0xff800000] {
+            let pixels: Vec<f32> = [0.0,0.0,std.f32.from_bits(bits)]
+            let failed = try { let _ = sub_rows(pixels,1,1)?; false } catch { h3media.Error { .. } => true }
+            assert failed
+        }
+    }
+}

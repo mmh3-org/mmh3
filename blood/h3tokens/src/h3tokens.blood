@@ -1,0 +1,153 @@
+namespace h3tokens
+
+pub struct Tokenizer {
+    priv pairs: Map<u64, u32>,
+    priv added: Vec<str>,
+}
+
+priv fn special_tokens() -> Vec<str> {
+    [
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|object_ref_start|>",
+        "<|object_ref_end|>",
+        "<|box_start|>",
+        "<|box_end|>",
+        "<|quad_start|>",
+        "<|quad_end|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|vision_pad|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+        "<tool_call>",
+        "</tool_call>",
+        "<|fim_prefix|>",
+        "<|fim_middle|>",
+        "<|fim_suffix|>",
+        "<|fim_pad|>",
+        "<|repo_name|>",
+        "<|file_sep|>",
+        "<tool_response>",
+        "</tool_response>",
+        "<think>",
+        "</think>",
+        "<d>",
+        "</d>",
+        "<|cutoff|>",
+        "<|lyrics_start|>",
+        "<|lyrics_end|>",
+        "<|caption_start|>",
+        "<|caption_end|>",
+    ]
+}
+
+priv fn byte_id(b: u32) -> u32 {
+    if b < 33 { return 188 + b }
+    if b < 127 { return b - 33 }
+    if b < 161 { return 221 + b - 127 }
+    if b < 173 { return b - 161 + 94 }
+    if b == 173 { return 255 }
+    b - 174 + 106
+}
+
+priv fn pair(a: u32, b: u32) -> u64 {
+    a.to_u64() * 4294967296 + b.to_u64()
+}
+
+pub fn Tokenizer.new(merges: str) -> Tokenizer fails { std.Malformed } {
+    let vocab = Map.new<str, u32>()
+    for i in 0..256 {
+        let b = i.to_u32()
+        let id = byte_id(b)
+        let scalar = if id < 188 { b } else { id + 68 }
+        vocab.insert(std.text.from_scalar(scalar), id)
+    }
+    let pairs = Map.new<u64, u32>()
+    let start: u64 = 0
+    while start < merges.len() {
+        let end = merges.find_from("\n", start) ?? merges.len()
+        let stop = if end < merges.len() && end > start && merges.byte(end - 1) == 13 { end - 1 } else { end }
+        let line = merges[start..stop]
+        let split = line.find(" ") ?? 0
+        if split == 0 { fail std.Malformed { at: start } }
+        let left = line[0..split]
+        let right = line[split + 1..line.len()]
+        let .Some(a) = vocab.lookup(left) else { fail std.Malformed { at: start } }
+        let .Some(b) = vocab.lookup(right) else { fail std.Malformed { at: start } }
+        let token = "$left$right"
+        if vocab.contains(token) { fail std.Malformed { at: start } }
+        let id = vocab.len().to_u32()
+        vocab.insert(move token, id)
+        pairs.insert(pair(a, b), id)
+        start = end + 1
+    }
+    Tokenizer { pairs: move pairs, added: special_tokens() }
+}
+
+priv fn encode_piece(t: Tokenizer, piece: str, mut ids: Vec<u32>) {
+    let symbols = Vec.with_capacity<u32>(piece.len())
+    for i in 0..piece.len() { symbols.push(byte_id(piece.byte(i).to_u32())) }
+    let n = symbols.len()
+    while n > 1 {
+        let best = std.u32.MAX
+        let key: u64 = 0
+        for i in 1..n {
+            let p = pair(symbols[i - 1], symbols[i])
+            if t.pairs.lookup(p) is .Some(id) {
+                if id < best {
+                    best = id
+                    key = p
+                }
+            }
+        }
+        if best == std.u32.MAX { break }
+        let i: u64 = 0
+        let out: u64 = 0
+        while i < n {
+            if i + 1 < n && pair(symbols[i], symbols[i + 1]) == key {
+                symbols[out] = best
+                i += 2
+            } else {
+                let id = symbols[i]
+                symbols[out] = id
+                i += 1
+            }
+            out += 1
+        }
+        n = out
+    }
+    for i in 0..n { ids.push(symbols[i]) }
+}
+
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
+    let ids = Vec.new<u32>()
+    let pos = text.find("<") ?? text.len()
+    let segment: u64 = 0
+    while pos < text.len() {
+        let size: u64 = 0
+        let id: u32 = 0
+        for i in 0..t.added.len() {
+            if text[pos..text.len()].starts_with(t.added[i]) && t.added[i].len() > size {
+                size = t.added[i].len()
+                id = 151643 + i.to_u32()
+            }
+        }
+        if size > 0 {
+            encode_segment(t, text[segment..pos], mut ids)
+            ids.push(id)
+            segment = pos + size
+            pos = segment
+        } else {
+            pos += 1
+        }
+        pos = text.find_from("<", pos) ?? text.len()
+    }
+    encode_segment(t, text[segment..text.len()], mut ids)
+    ids
+}
+
+pub fn encode(text: str, merges: str) -> Vec<u32> fails { std.Malformed } {
+    Tokenizer.new(merges)?.encode(text)
+}

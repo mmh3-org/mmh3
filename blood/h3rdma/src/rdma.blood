@@ -1,0 +1,150 @@
+namespace h3rdma
+
+pub const DEFAULT_GLOBAL_ID: i32 = 3
+
+@derive(Copy, Show)
+pub enum Error { Unavailable, InvalidName, InvalidRange, InvalidPaths, NativeStatus(i32) }
+
+// Different ranks own independent links and regions. Calls that mutate one
+// handle still require its exclusive owner.
+pub shareable extern service Native {
+    fn names(@ptr mut data: [u8]) -> i32 = "h3rdma_names"
+    fn open(@ptr name: [u8], length: u64, gid: i32, mut handle: Option<std.ffi.MutPtr<u8>>) -> i32 = "h3rdma_open"
+    fn close(d: std.ffi.MutPtr<u8>) = "h3rdma_close"
+    fn link(d: std.ffi.MutPtr<u8>, mut handle: Option<std.ffi.MutPtr<u8>>) -> i32 = "h3rdma_link"
+    fn unlink(l: std.ffi.MutPtr<u8>) = "h3rdma_unlink"
+    fn address(l: std.ffi.MutPtr<u8>, i: u64, @ptr mut data: [u8]) -> i32 = "h3rdma_address"
+    fn connect(l: std.ffi.MutPtr<u8>, i: u64, @ptr data: [u8]) -> i32 = "h3rdma_connect"
+    fn register(d: std.ffi.MutPtr<u8>, size: u64, mut handle: Option<std.ffi.MutPtr<u8>>, mut address: u64, @ptr mut keys: [u32]) -> i32 = "h3rdma_register"
+    fn unregister(r: std.ffi.MutPtr<u8>) = "h3rdma_unregister"
+    fn put(r: std.ffi.MutPtr<u8>, offset: u64, @ptr data: [u8], n: u64) -> i32 = "h3rdma_put"
+    fn get(r: std.ffi.MutPtr<u8>, offset: u64, @ptr mut data: [u8], n: u64) -> i32 = "h3rdma_get"
+    fn transfer(l: std.ffi.MutPtr<u8>, r: std.ffi.MutPtr<u8>, offset: u64, address: u64, @ptr keys: [u32], count: i32, bytes: u64, each: u64, ms: i32, writing: i32) -> i32 = "h3rdma_transfer"
+}
+
+pub linear struct Device { priv ptr: std.ffi.MutPtr<u8>, priv count: u64 }
+pub linear struct Link { priv ptr: std.ffi.MutPtr<u8>, priv count: u64 }
+pub linear struct Region { priv ptr: std.ffi.MutPtr<u8>, priv size: u64, priv base: u64, priv keys: Vec<u32> }
+
+priv fn check(status: i32) fails { Error } {
+    if status != 0 { fail Error.NativeStatus(status) }
+}
+
+pub fn devices() -> Vec<Vec<u8>> needs { Native } fails { Error } {
+    let data: [u8; 256] = [0; 256]
+    let n = Native.names(mut data)
+    if n < 0 { fail Error.NativeStatus(n) }
+    let result: Vec<Vec<u8>> = []
+    for i in 0..n.to_u64() {
+        let name: Vec<u8> = []
+        for j in 0..64 {
+            let byte = data[i * 64 + j]
+            if byte == 0 { break }
+            name.push(byte)
+        }
+        result.push(move name)
+    }
+    result
+}
+
+pub fn open(name: [u8], gid: i32) -> Device needs { Native } fails { Error } {
+    if name.len() >= 64 { fail Error.InvalidName }
+    for byte in name { if byte == 0 { fail Error.InvalidName } }
+    let handle: Option<std.ffi.MutPtr<u8>> = .None
+    let n = Native.open(name, name.len(), gid, mut handle)
+    if n < 0 { fail Error.NativeStatus(n) }
+    let .Some(ptr) = handle else { fail Error.Unavailable }
+    Device { ptr, count: n.to_u64() }
+}
+
+pub fn paths(d: Device) -> u64 { d.count }
+
+pub fn close(move d: Device) needs { Native } {
+    let Device { ptr, .. } = move d
+    Native.close(ptr)
+}
+
+pub fn link(d: Device) -> Link needs { Native } fails { Error } {
+    let handle: Option<std.ffi.MutPtr<u8>> = .None
+    check(Native.link(d.ptr, mut handle))?
+    let .Some(ptr) = handle else { fail Error.Unavailable }
+    Link { ptr, count: d.count }
+}
+
+pub fn unlink(move l: Link) needs { Native } {
+    let Link { ptr, .. } = move l
+    Native.unlink(ptr)
+}
+
+pub fn addresses(l: Link) -> Vec<[u8; 26]> needs { Native } fails { Error } {
+    let result: Vec<[u8; 26]> = []
+    for i in 0..l.count {
+        let data: [u8; 26] = [0; 26]
+        check(Native.address(l.ptr, i, mut data))?
+        result.push(data)
+    }
+    result
+}
+
+pub fn connect(mut l: Link, peers: Vec<[u8; 26]>) needs { Native } fails { Error } {
+    if peers.len() != l.count { fail Error.InvalidPaths }
+    for i in 0..l.count { check(Native.connect(l.ptr, i, peers[i]))? }
+}
+
+pub fn register(d: Device, size: u64) -> Region needs { Native } fails { Error } {
+    if size == 0 { fail Error.InvalidRange }
+    let handle: Option<std.ffi.MutPtr<u8>> = .None
+    let base: u64 = 0
+    let data: [u32; 4] = [0; 4]
+    check(Native.register(d.ptr, size, mut handle, mut base, mut data))?
+    let .Some(ptr) = handle else { fail Error.Unavailable }
+    let keys: Vec<u32> = []
+    for i in 0..d.count { keys.push(data[i]) }
+    Region { ptr, size, base, keys }
+}
+
+pub fn unregister(move r: Region) needs { Native } {
+    let Region { ptr, .. } = move r
+    Native.unregister(ptr)
+}
+
+pub fn address(r: Region) -> u64 { r.base }
+pub fn bytes(r: Region) -> u64 { r.size }
+pub fn remote_keys(r: Region) -> Vec<u32> { r.keys.clone() }
+
+priv fn bounds(r: Region, offset: u64, n: u64) fails { Error } {
+    if offset > r.size || n > r.size - offset { fail Error.InvalidRange }
+}
+
+pub fn put(mut r: Region, offset: u64, data: [u8]) needs { Native } fails { Error } {
+    bounds(r, offset, data.len())?
+    check(Native.put(r.ptr, offset, data, data.len()))?
+}
+
+pub fn get(r: Region, offset: u64, mut data: [u8]) needs { Native } fails { Error } {
+    let n = data.len()
+    bounds(r, offset, n)?
+    check(Native.get(r.ptr, offset, mut data, n))?
+}
+
+priv fn parted(l: Link, r: Region, offset: u64, remote: u64, keys: [u32], n: u64, ms: i32, writing: i32) needs { Native } fails { Error } {
+    bounds(r, offset, n)?
+    if n > 0xffffffffffffffff - remote || ms > 2147483 { fail Error.InvalidRange }
+    let count = l.count
+    if keys.len() < count { count = keys.len() }
+    if count == 0 { fail Error.InvalidPaths }
+    let each = n / count / 4096 * 4096
+    check(Native.transfer(l.ptr, r.ptr, offset, remote, keys, count.to_i32(), n, each, ms, writing))?
+}
+
+pub fn write_out(mut l: Link, r: Region, offset: u64, remote: u64, keys: [u32], n: u64, ms: i32) needs { Native } fails { Error } {
+    parted(l, r, offset, remote, keys, n, ms, 1)?
+}
+
+pub fn read_into(mut l: Link, mut r: Region, offset: u64, remote: u64, keys: [u32], n: u64, ms: i32) needs { Native } fails { Error } {
+    parted(l, r, offset, remote, keys, n, ms, 0)?
+}
+
+pub fn read_from(mut l: Link, mut r: Region, remote: u64, keys: [u32], n: u64, ms: i32) needs { Native } fails { Error } {
+    read_into(mut l, mut r, 0, remote, keys, n, ms)?
+}

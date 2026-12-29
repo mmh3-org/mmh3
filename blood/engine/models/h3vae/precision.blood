@@ -1,0 +1,102 @@
+namespace h3vae
+
+pub struct Precision {
+    accelerated: bool = false
+    half_attention: bool = false
+    fused_qkv: bool = false
+    available: u64 = 0
+}
+
+fn Decoder.linear(d: Decoder, mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    if d.precision.accelerated {
+        if d.patch == 1 && g.kind("${name}.weight")? == "F16" {
+            return h3linear.linear_fp16(mut g, x, name)?
+        }
+        return h3linear.linear(mut g, x, name)?
+    }
+    h3linear.project(mut g, x, name, .Fp32, false)?
+}
+
+fn Decoder.can_fuse(d: Decoder, g: h3graph.Graph) -> bool fails { h3graph.Problem } {
+    if !d.precision.accelerated || !h3linear.supports_residual(d.registers.cols) { return false }
+    for i in 0..d.layers {
+        let p = "decoder.transformer_blocks.$i"
+        if g.kind("${p}.attn.to_qkv.weight")? != "I8" || g.kind("${p}.ff.w1.weight")? != "I8" ||
+            g.has("${p}.norm1.bias") || g.has("${p}.norm2.bias") { return false }
+    }
+    true
+}
+
+fn Decoder.inputs(d: Decoder, mut g: h3graph.Graph, qkv: h3graph.Buffer, batch: u64) -> h3attn.Inputs fails { h3graph.Problem } {
+    let dim = d.registers.cols
+    let grouped = qkv.reshape(d.rotation.rows, batch * 3 * dim)?
+    h3attn.inputs(mut g, grouped, batch * (dim / 64), d.ones, d.ones,
+        0.00001, .Some(d.rotation), d.precision.half_attention, true, false)?
+}
+
+fn Decoder.packed_inputs(d: Decoder, mut g: h3graph.Graph, packed: h3linear.Packed, name: str,
+    rotation: Option<h3graph.Buffer>, batch: u64) -> h3attn.Inputs fails { h3graph.Problem } {
+    let dim = d.registers.cols
+    if rotation.is_some() {
+        let parts = h3linear.prepacked_interleaved_qkv(mut g, packed, name, dim / 64, d.ones, d.ones, 0.00001, rotation)?
+        if parts is .Some((q, k, v)) {
+            // Adjacent tiles share one row of attention, each with its own heads.
+            let n = d.rotation.rows
+            let w = batch * dim
+            return h3attn.Inputs.from_half(q.reshape(n, w)?, k.reshape(n, w)?, v.reshape(n, w)?, w / 64, 64)?
+        }
+    }
+    let qkv = h3linear.prepacked(mut g, packed, name, false)?
+    d.inputs(mut g, qkv, batch)?
+}
+
+fn Decoder.attend(d: Decoder, mut g: h3graph.Graph, inputs: h3attn.Inputs, batch: u64, p: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let attention = h3attn.attend_inputs(mut g, inputs, 1)?
+    d.linear(mut g, attention.reshape(d.rotation.rows * batch, d.registers.cols)?, "${p}.attn.to_out")?
+}
+
+fn Decoder.layers_for_tiles(d: Decoder, mut g: h3graph.Graph, initial: h3graph.Buffer, batch: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    let x = initial
+    if d.can_fuse(g)? {
+        let m = filled(mut g, 1, x.cols, 0.0)?
+        let indices = g.words(Vec.filled<u32>(x.rows, 0))?
+        let rotation: Option<h3graph.Buffer> = .None
+        if d.patch != 1 && d.precision.fused_qkv && d.precision.half_attention && x.rows >= 64 {
+            let angles = if batch == 1 { d.rotation } else { g.concat(Vec.filled(batch, d.rotation), true)? }
+            rotation = .Some(angles.reshape(x.rows, d.rotation.cols)?)
+        }
+        let pending: Option<h3linear.Update> = .None
+        for i in 0..d.layers {
+            let p = "decoder.transformer_blocks.$i"
+            let w1 = g.vector("${p}.norm1.weight")?
+            let (updated, q) = h3linear.residual(mut g, x, pending, w1, m, indices, 0, 0, 0.00001)?
+            let inputs = d.packed_inputs(mut g, q, "${p}.attn.to_qkv", rotation, batch)?
+            let attended = d.attend(mut g, inputs, batch, p)?
+            let u = h3linear.Update { delta: attended, gates: g.vector("${p}.scale1")?, gate: 0 }
+            let w2 = g.vector("${p}.norm2.weight")?
+            let (state, y) = h3linear.residual(mut g, updated, .Some(u), w2, m, indices, 0, 0, 0.00001)?
+            let gated = h3linear.prepacked(mut g, y, "${p}.ff.w1", true)?
+            let delta = h3linear.linear(mut g, gated, "${p}.ff.w2")?
+            x = state
+            pending = .Some(h3linear.Update { delta, gates: g.vector("${p}.scale2")?, gate: 0 })
+        }
+        if pending is .Some(u) { x = scaled(mut g, x, u.delta, u.gates)? }
+    } else {
+        for i in 0..d.layers {
+            let p = "decoder.transformer_blocks.$i"
+            let input = norm(mut g, x, "${p}.norm1")?
+            let qkv = d.linear(mut g, input, "${p}.attn.to_qkv")?
+            let inputs = d.inputs(mut g, qkv, batch)?
+            let attended = d.attend(mut g, inputs, batch, p)?
+            let a = g.vector("${p}.scale1")?
+            x = scaled(mut g, x, attended, a)?
+            let normed = norm(mut g, x, "${p}.norm2")?
+            let expanded = d.linear(mut g, normed, "${p}.ff.w1")?
+            let gated = h3linear.gate(mut g, expanded)?
+            let delta = d.linear(mut g, gated, "${p}.ff.w2")?
+            let b = g.vector("${p}.scale2")?
+            x = scaled(mut g, x, delta, b)?
+        }
+    }
+    x
+}

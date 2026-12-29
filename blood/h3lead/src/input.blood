@@ -1,0 +1,69 @@
+namespace h3lead
+
+pub fn prompt_ids(o: h3cli.Options, root: str) -> Vec<u32>
+    needs { std.sys.Fs } fails { h3graph.Problem, std.sys.IoError, std.Malformed, h3cli.Error } {
+    let source = h3cli.read_prompt(o)?
+    let ids = h3tokens.encode(source, std.sys.Fs.read_text("$root/crates/mmh3-core/src/tokenizer/merges.txt")?)?
+    if ids.len() == 0 { fail h3graph.Problem { message: "empty prompt" } }
+    ids
+}
+
+pub fn resize_draft(shape: h3layout.GenerationShape, move latent: Vec<f32>) -> Vec<f32> fails { h3graph.Problem } {
+    let h = shape.height / 16
+    let w = shape.width / 16
+    h3upscale.resize_video(latent,24,shape.latent_frames,h,w,h*2,w*2)?
+}
+
+pub fn saved_prompt(path: str, dit: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let fd = std.sys.Fs.open(dit,.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let header = h3file.read_header(fd)?
+    let .Some(projection) = header.lookup("condition_proj.weight") else { fail h3graph.Problem { message: "missing condition projection" } }
+    if projection.shape.len() != 2 || projection.shape[1] == 0 { fail h3graph.Problem { message: "invalid condition projection" } }
+    load_context(path,projection.shape[1])?
+}
+
+fn load_context(path: str, width: u64) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let fd = std.sys.Fs.open(path,.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let header = h3file.read_header(fd)?
+    let .Some(tensor) = header.lookup("context") else { fail h3graph.Problem { message: "missing context" } }
+    let dims = tensor.shape
+    let start = if dims.len() == 3 && dims[0] == 1 { 1u64 } else { 0u64 }
+    if dims.len() != start+2 || dims[start] == 0 || dims[start+1] != width {
+        fail h3graph.Problem { message: "expected prompt context [tokens,$width] or [1,tokens,$width]" }
+    }
+    let data = values(fd,tensor)?
+    for x in data {
+        if !x.is_finite() { fail h3graph.Problem { message: "non-finite prompt context" } }
+    }
+    move data
+}
+
+test "context input checks the actual width before flattening" {
+    provide { std.sys.MemFs } {
+        let cases: Vec<(Vec<u64>,bool)> = [
+            ([1u64,5120u64],true),([1u64,1u64,5120u64],true),
+            ([2u64,2560u64],false),([2u64,1u64,2560u64],false),([5120u64],false)
+        ]
+        for (shape,valid) in cases {
+            let t = h3file.F32Tensor { name: "context", shape: shape.clone(), values: Vec.filled<f32>(5120,0.0) }
+            h3file.write_f32("context.st",[move t],[])?
+            let data: Option<Vec<f32>> = try load_context("context.st",CONTEXT_WIDTH)
+            assert data.is_some() == valid
+        }
+    }
+}
+
+test "a small transformer uses its own context width and rejects non-finite values" {
+    provide { std.sys.MemFs } {
+        let projection = h3file.F32Tensor { name: "condition_proj.weight", shape: [2,4], values: Vec.filled<f32>(8,0.0) }
+        h3file.write_f32("dit.st",[move projection],[])?
+        for bits in [0u32,2139095040u32,2143289344u32,4286578688u32] {
+            let sample = h3file.F32Tensor { name: "context", shape: [1,2,4], values: Vec.filled<f32>(8,std.f32.from_bits(bits)) }
+            h3file.write_f32("input.st",[move sample],[])?
+            let data: Option<Vec<f32>> = try saved_prompt("input.st","dit.st")
+            assert data.is_some() == (bits == 0)
+        }
+    }
+}

@@ -1,0 +1,124 @@
+namespace h3veda
+
+test "reference shapes prefer fitting boxes with the least padding" {
+    assert least(Grid { t: 1, h: 16, w: 16 }) == Grid { t: 1, h: 8, w: 16 }
+    assert least(Grid { t: 2, h: 12, w: 21 }) == Grid { t: 2, h: 8, w: 8 }
+}
+
+test "portrait selects the nearest landscape frame count and swaps axes" {
+    let tile = Grid { t: 8, h: 2, w: 8 }
+    let plans = [Plan { grid: Grid { t: 37, h: 24, w: 42 }, shapes: [tile], head_shape: [0] },
+        Plan { grid: Grid { t: 72, h: 24, w: 42 }, shapes: [tile], head_shape: [0] }]
+    let choice = choose(plans, Grid { t: 70, h: 42, w: 24 }, 1)?
+    assert choice.0 == 1 && choice.1
+    assert transpose(tile, choice.1) == Grid { t: 8, h: 8, w: 2 }
+}
+
+test "padding does not inflate fractional budgets" {
+    let sum: u32 = 0
+    for row in 0..10 { sum += allowed(0.75, 1280, 10, row) }
+    assert sum == 25
+    assert allowed(0.75, 1280, 20, 2) == 1
+    assert allowed(0.75, 1280, 20, 3) == 2
+    assert allowed(0.0, 1280, 20, 3) == 20
+    assert allowed(1.0, 1280, 20, 3) == 1
+    assert allowed(0.77, 1280, 10, 9) == 3
+}
+
+priv fn table(g: h3graph.Graph, b: h3graph.Buffer, expected: [u32]) {
+    for op in g.ops {
+        if op is .Bind { buf, source } {
+            if buf == b && source is .Words(values) {
+                assert expected.len() == values.len()
+                for i in 0..values.len() { assert values[i] == expected[i] }
+                return
+            }
+        }
+    }
+    assert false
+}
+
+test "partial frame boxes precede packed global rows" {
+    let g = h3graph.Graph.new()
+    let target = Span { start: 70, grid: Grid { t: 5, h: 3, w: 6 } }
+    let s = shape(mut g, 240, target, [], Grid { t: 4, h: 4, w: 8 }, 0.9, 0.9)?
+    table(g, s.lengths, [72, 18, 128, 22])
+    table(g, s.small_lengths, [64, 8, 18, 0, 64, 64, 22, 0])
+    table(g, s.starts, [0, 72, 90, 218])
+    let order = Vec.new<u32>()
+    for row in 70..160 { order.push(row.to_u32()) }
+    for row in 0..70 { order.push(row.to_u32()) }
+    for row in 160..240 { order.push(row.to_u32()) }
+    table(g, s.order, order)
+}
+
+priv fn dispatch(half: bool, int8: bool, expected: str) fails { h3graph.Problem } {
+    let g = h3graph.Graph.new()
+    for key in ["layers.0.proj_q", "layers.0.proj_k"] {
+        g.tensors.insert(key.clone(), h3graph.Tensor { shape: [3, 384, 128], dtype: "F8_E4M3", offset: 0, bytes: 147456 })
+        g.tensors.insert("${key}.__scale", h3graph.Tensor { shape: [3], dtype: "F32", offset: 0, bytes: 12 })
+    }
+    let grid = Grid { t: 2, h: 8, w: 16 }
+    let plan = Plan { grid, shapes: [Grid { t: 1, h: 8, w: 16 }, Grid { t: 2, h: 8, w: 8 }], head_shape: [0, 1, 0] }
+    let refs = [Span { start: 1, grid: Grid { t: 1, h: 8, w: 16 } }]
+    let p = setup(mut g, "", 1, 3, [move plan], 385, Span { start: 129, grid }, refs, 0.9, 0.5)?
+    let qkv = g.empty(385, 1152)?
+    let norm = g.empty(1, 128)?
+    let x = inputs(mut g, qkv, 3, norm, norm, 0.000001, .None, if int8 { .Int8 } else if half { .Half } else { .Float }, false)?
+    let out = attend(mut g, p, x, 0)?
+    assert out.rows == 385 && out.cols == 384 && p.pairs == 27
+    let projections: u64 = 0
+    let scatters: u64 = 0
+    let kernels: u64 = 0
+    let second: u64 = 0
+    for op in g.ops {
+        if op is .Kernel { name, args, params, count, groups } {
+            if name == "veda_project" {
+                assert params[0] == 3 && params[2] == 0 && count == params[1].to_u64()
+                projections += 1
+            }
+            if name == "veda_gather" && params[4] == 385 {
+                assert params[5] == 385 && params[3] == 1
+                second += 1
+            }
+            if name == expected {
+                assert groups && params[0] == 8 && params[2] == 1 && params[3] == 0
+                assert count == params[1].to_u64() * if half { 8 } else { 64 }
+                if int8 { assert args.len() == 14 && params[5] == 385 }
+                kernels += 1
+            }
+            if name == "veda_scatter" {
+                assert args[1] == out && !groups
+                scatters += 1
+            }
+        }
+    }
+    assert second == if int8 { 2 } else { 0 }
+    assert projections == 4 && kernels == 2 && scatters == 2
+}
+
+test "grouped predictor and attention dispatch all precisions" {
+    dispatch(false, false, "attention_sparse_128")?
+    dispatch(true, false, "mpp_sparse_attention_128")?
+    dispatch(true, true, "mpp_sparse_attention_int8_128")?
+}
+
+test "reference budgets precede target budgets and zero reference sparsity leaves rows global" {
+    let g = h3graph.Graph.new()
+    let target = Span { start: 256, grid: Grid { t: 2, h: 8, w: 16 } }
+    let refs = [Span { start: 0, grid: target.grid }]
+    let tile = Grid { t: 1, h: 8, w: 16 }
+    let tiled = shape(mut g, 512, target, refs, tile, 0.0, 0.5)?
+    assert tiled.video == 4 && tiled.refs == 2
+    table(g, tiled.budgets, [1, 2, 1, 2, 1, 2, 1, 2])
+    let global = shape(mut g, 512, target, refs, tile, 0.0, 0.0)?
+    assert global.video == 2 && global.refs == 0
+    table(g, global.budgets, [0, 2, 0, 2])
+}
+
+test "frame boxes advance before column boxes" {
+    let g = h3graph.Graph.new()
+    let target = Span { start: 0, grid: Grid { t: 2, h: 1, w: 4 } }
+    let s = shape(mut g, 8, target, [], Grid { t: 1, h: 64, w: 2 }, 0.9, 0.0)?
+    table(g, s.order, [0, 1, 4, 5, 2, 3, 6, 7])
+}

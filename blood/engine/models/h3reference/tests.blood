@@ -1,0 +1,167 @@
+namespace h3reference
+
+fn tensor(mut g: h3graph.Graph, key: str, move shape: Vec<u64>) {
+    let bytes: u64 = 2
+    for n in shape { bytes *= n }
+    g.tensors.insert(key.clone(), h3graph.Tensor { shape: move shape, dtype: "F16", offset: 0, bytes })
+}
+
+fn layer(mut g: h3graph.Graph, name: str, inputs: u64, outputs: u64, k: u64) {
+    if k == 0 { tensor(mut g, "$name.weight", [outputs]) }
+    else { tensor(mut g, "$name.weight", [outputs, inputs, k, k, k]) }
+    tensor(mut g, "$name.bias", [outputs])
+}
+
+fn fixture(picture: bool) -> h3graph.Graph {
+    let g = h3graph.Graph.new()
+    if picture { tensor(mut g, "decoder.proj_out.weight", [768, 1024]) }
+    else {
+        tensor(mut g, "latents_mean", [24])
+        tensor(mut g, "latents_std", [24])
+        tensor(mut g, "decoder.proj_out.weight", [3072, 2048])
+    }
+    layer(mut g, "encoder.conv_in", 3, 128, 3)
+    let widths: Vec<u64> = [128, 256, 256, 512, 512, 1024]
+    let n: u64 = 128
+    for level in 0..6 {
+        let out = widths[level]
+        for i in 0..2 {
+            let key = "encoder.down.$level.block.$i"
+            layer(mut g, "$key.norm1", n, n, 0)
+            layer(mut g, "$key.conv1", n, out, 3)
+            layer(mut g, "$key.norm2", out, out, 0)
+            layer(mut g, "$key.conv2", out, out, 3)
+            if n != out { layer(mut g, "$key.nin_shortcut", n, out, 1) }
+            n = out
+        }
+        if level < 4 { layer(mut g, "encoder.down.$level.downsample.conv", n, n, 3) }
+    }
+    layer(mut g, "encoder.norm_out", n, n, 0)
+    layer(mut g, "encoder.conv_out", n, 48, 3)
+    layer(mut g, "quant_conv", 48, 48, 1)
+    g
+}
+
+test "reference picture uses the final tap and four tiles in one batch" {
+    let g = fixture(true)
+    let pixels = g.input("rgb", 272 * 448, 3)?
+    let p = encode_picture(mut g, pixels, 272, 448)?
+    assert p.frames == 1 && p.height == 17 && p.width == 28
+    assert p.mean.rows == 24 && p.mean.cols == 17 * 28
+    let _ = g.schedule(p.outputs())?
+    let products: u64 = 0
+    let norms: u64 = 0
+    for op in g.ops {
+        if op is .Kernel { name, params, count, groups, args } {
+            if name == "mpp_video_convolution" {
+                assert groups && params[10] == 1 && params[14] == 0
+                assert args[4].bytes == args[4].len() * 2
+                if products == 0 {
+                    assert params[0] == 262144 && params[2] == 16 && count == 2048
+                    assert args[1].cols == 144
+                }
+                products += 1
+            }
+            if name == "video_encoder_norm_partials" {
+                if norms == 0 { assert count == 256 && params[2] == 64 && groups }
+                norms += 1
+            }
+        }
+    }
+    assert products == 34 && norms == 25
+}
+
+test "clip groups use causal strides and only five final input frames" {
+    assert latent_frames(0) == 0 && latent_frames(1) == 2 && latent_frames(17) == 2
+    assert latent_frames(18) == 7 && latent_frames(34) == 7 && latent_frames(35) == 12
+    let g = fixture(false)
+    let pixels = g.input("rgb", 18 * 32 * 48, 3)?
+    let p = encode_clip(mut g, pixels, 18, 32, 48)?
+    assert p.mean.rows == 24 && p.mean.cols == 42 && p.frames == 7
+    let _ = g.schedule(p.outputs())?
+    let downs: u64 = 0
+    let packs: u64 = 0
+    let expected: Vec<u32> = [17, 9, 5, 5, 5, 3, 2, 2]
+    for op in g.ops {
+        if op is .Kernel { name, params, .. } {
+            if name == "mpp_video_convolution" && params[11] == 2 {
+                assert params[6] == expected[downs] && params[10] == 3
+                downs += 1
+            }
+            if name == "pack_convolution_weight" {
+                assert params[4] == params[5]
+                packs += 1
+            }
+        }
+    }
+    assert downs == 8 && packs == 34
+    provide { h3numeric.HostMath } {
+        let values = [Vec.filled<f32>(24*42, 1.0004), Vec.filled<f32>(24*42, 0.0),
+                      Vec.filled<f32>(24, 0.5), Vec.filled<f32>(24, 0.25)]
+        let mean = p.latent(values, [])?
+        assert mean[0] == (1.0004 - 0.5) / 0.25
+        let sample = p.latent(values, Vec.filled<f32>(24*42, 0.5))?
+        assert sample.len() == 24 * 42 && sample[0] == 4.0
+        let bad = try {
+            let _ = p.latent(values, [0.25])?
+            false
+        } catch { h3graph.Problem { .. } => true }
+        assert bad
+    }
+}
+
+fn blend_scalar(map: [u32], pixel: u64, values: [f32]) -> f32 {
+    let i = pixel * 5
+    let here = values[map[i].to_u64() / 256]
+    let above = values[map[i + 1].to_u64() / 256]
+    let left = values[map[i + 2].to_u64() / 256]
+    let y = std.f32.from_bits(map[i + 3])
+    let x = std.f32.from_bits(map[i + 4])
+    left * (1.0 - x) + (above * (1.0 - y) + here * y) * x
+}
+
+test "Rust blend_encoded_tiles ramp and unblended left neighbour at corners" {
+    let map = blend_map(split(16), split(28), 16, 28)
+    let expected: Vec<f32> = [1.0, 1.5, 2.0, 2.5, 3.0]
+    for i in 0..5 { assert blend_scalar(map, 12 + i, [1.0, 3.0]) == expected[i] }
+    let both = blend_map(split(28), split(28), 28, 28)
+    assert blend_scalar(both, 14 * 28 + 14, [0.0, 4.0, 10.0, 8.0]) == 8.0
+    let a = split(48)
+    assert a.len() == 4 && a[1].start == 10 && a[2].start == 21 && a[3].start == 32
+}
+
+test "reject unsafe reflection, overflowing dimensions and truncated weights" {
+    let g = fixture(false)
+    let pixels = g.input("rgb", 32 * 32, 3)?
+    for h in [16u64, 33, 4294967296] {
+        let bad = try {
+            let _ = encode_picture(mut g, pixels, h, 32)?
+            false
+        } catch { h3graph.Problem { .. } => true }
+        assert bad
+    }
+    tensor(mut g, "encoder.conv_in.weight", [128, 3, 2, 3, 3])
+    let bad = try {
+        let _ = encode_picture(mut g, pixels, 32, 32)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert bad
+}
+
+test "the final partial batch stores moments after the full batch" {
+    let g = fixture(false)
+    let pixels = g.input("keyframe", 256 * 1024, 3)?
+    let p = encode_picture(mut g, pixels, 256, 1024)?
+    assert p.mean.cols == 16 * 64
+    let copies: u64 = 0
+    for op in g.ops {
+        if op is .Kernel { name, params, count, .. } {
+            if name == "copy_bytes" {
+                assert params[2].to_u64() == copies * 4 * 256 * 96
+                assert count == if copies == 0 { 4 * 256 * 96 } else { 256 * 96 }
+                copies += 1
+            }
+        }
+    }
+    assert copies == 2
+}

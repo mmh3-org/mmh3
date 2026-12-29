@@ -1,0 +1,141 @@
+namespace h3dwd
+
+fn put(mut g: h3graph.Graph, name: str, dtype: str, move shape: Vec<u64>, bytes: u64) {
+    g.tensors.insert(name.clone(), h3graph.Tensor { shape: move shape, dtype: dtype.clone(), offset: 0, bytes })
+}
+
+fn fixture() -> h3graph.Graph {
+    let g = h3graph.Graph.new()
+    put(mut g, "feature_expand.bias", "F16", [8192], 16384)
+    put(mut g, "feature_expand.weight", "F16", [8192, 5376], 88080384)
+    put(mut g, "first_frame_proj_out.bias", "F16", [768], 1536)
+    put(mut g, "first_frame_proj_out.weight", "F16", [768, 2048], 3145728)
+    put(mut g, "norm_out.bias", "F16", [2048], 4096)
+    put(mut g, "norm_out.weight", "F16", [2048], 4096)
+    put(mut g, "proj_out.bias", "F16", [3072], 6144)
+    put(mut g, "proj_out.weight", "F16", [3072, 2048], 12582912)
+    put(mut g, "register_tokens", "F16", [1, 4, 2048], 16384)
+    for i in 0..8 {
+        put(mut g, "blocks.${i}.attn.to_out.weight_scale", "F32", [2048, 1], 8192)
+        put(mut g, "blocks.${i}.attn.to_qkv.weight_scale", "F32", [6144, 1], 24576)
+        put(mut g, "blocks.${i}.ff.w1.weight_scale", "F32", [16384, 1], 65536)
+        put(mut g, "blocks.${i}.ff.w2.weight_scale", "F32", [2048, 1], 8192)
+        put(mut g, "blocks.${i}.attn.to_out.bias", "F16", [2048], 4096)
+        put(mut g, "blocks.${i}.attn.to_qkv.bias", "F16", [6144], 12288)
+        put(mut g, "blocks.${i}.ff.w1.bias", "F16", [16384], 32768)
+        put(mut g, "blocks.${i}.ff.w2.bias", "F16", [2048], 4096)
+        put(mut g, "blocks.${i}.norm1.weight", "F16", [2048], 4096)
+        put(mut g, "blocks.${i}.norm2.weight", "F16", [2048], 4096)
+        put(mut g, "blocks.${i}.scale1", "F16", [2048], 4096)
+        put(mut g, "blocks.${i}.scale2", "F16", [2048], 4096)
+        put(mut g, "blocks.${i}.attn.to_out.weight", "I8", [2048, 2048], 4194304)
+        put(mut g, "blocks.${i}.attn.to_qkv.weight", "I8", [6144, 2048], 12582912)
+        put(mut g, "blocks.${i}.ff.w1.weight", "I8", [16384, 2048], 33554432)
+        put(mut g, "blocks.${i}.ff.w2.weight", "I8", [2048, 8192], 16777216)
+        put(mut g, "blocks.${i}.attn.to_out.comfy_quant", "U8", [72], 72)
+        put(mut g, "blocks.${i}.attn.to_qkv.comfy_quant", "U8", [72], 72)
+        put(mut g, "blocks.${i}.ff.w1.comfy_quant", "U8", [72], 72)
+        put(mut g, "blocks.${i}.ff.w2.comfy_quant", "U8", [72], 72)
+    }
+    g
+}
+
+test "partial block projections write planar RGB in sequence" {
+    for half in [false, true] {
+        let g = fixture()
+        let features = g.input("features", 14, 5376)?
+        let mode: h3linear.Precision = if half { .Int8 } else { .MpsFp16 }
+        let rgb = decode(mut g, features, 7, 1, 2, mode, half)?
+        assert rgb.rows == 3 && rgb.cols == 22 * 32 * 64
+        let positions: Vec<u32> = []
+        let lengths: Vec<u32> = []
+        let layers: u64 = 0
+        for op in g.ops {
+            if op is .Kernel { name, params, .. } {
+                if name == "dwd_pixels" {
+                    positions.push(params[2])
+                    lengths.push(params[0] / (3 * 32 * 64))
+                }
+                if name == "attention_inputs" { layers += 1 }
+            }
+        }
+        assert layers == 8
+        assert positions == [0, 1, 17, 18]
+        assert lengths == [1, 16, 1, 4]
+    }
+}
+
+test "only eligible DWD rows and backends fuse interleaved attention inputs" {
+    for (width, linear, half, supported, expected) in [
+        (15u64, h3linear.Precision.Int8, true, true, 8u64),
+        (14, .Int8, true, true, 0),
+        (15, .Int8, true, false, 0),
+        (15, .Int8, false, true, 0),
+        (15, .Fp16, true, true, 0),
+    ] {
+        let g = fixture()
+        let features = g.input("features", width, 5376)?
+        let _ = decode_using(mut g, features, 1, 1, width, Precision { linear, half_attention: half, fused_qkv: supported })?
+        let fused = 0u64
+        let separate = 0u64
+        for op in g.ops {
+            if op is .Kernel { name, params, count, groups, .. } {
+                if name == "mpp_int8_qkv_per_head_64" {
+                    assert groups && count == 48
+                    assert params == [65, 16, 2048, 3, 0, 4, 24, 925353388]
+                    fused += 1
+                }
+                if name == "attention_inputs" { separate += 1 }
+            }
+        }
+        assert fused == expected && separate == 8 - expected
+    }
+}
+
+test "shifted windows include both native blocks and zero global angles" {
+    let grid = Grid { time: 7, height: 2, width: 2 }
+    let groups = windows(grid, 2, 8)
+    assert groups.len() == 4
+    assert groups[0].nq == 5 && groups[0].nk == 13
+    assert groups[1].nq == 5 && groups[1].nk == 25
+    assert groups[2].nq == 12 && groups[2].nk == 17
+    assert groups[3].nq == 16 && groups[3].nk == 26
+    for i in 0..26 { assert groups[3].keys[i] == (12 + i).to_u32() }
+    let values = angles(grid, 2, 8)
+    assert values[0] == 0.0 && values[8] > 0.39 && values[8] < 0.40
+    for i in (28 * 24)..values.len() { assert values[i] == 0.0 }
+}
+
+test "edge tiles partition all rows" {
+    let grid = Grid { time: 37, height: 18, width: 20 }
+    assert grid.frames() == 124
+    for shifted in [false, true] {
+        let groups = if shifted { windows(grid, 2, 8) } else { windows(grid, 0, 0) }
+        let seen = Vec.with_capacity<bool>(grid.rows())
+        for _ in 0..grid.rows() { seen.push(false) }
+        for batch in groups {
+            assert batch.queries.len() * batch.nk == batch.keys.len() * batch.nq
+            for row in batch.queries {
+                assert !seen[row.to_u64()]
+                seen[row.to_u64()] = true
+            }
+        }
+        for hit in seen { assert hit }
+    }
+}
+
+test "invalid input and incompatible weights fail before dispatch" {
+    let g = fixture()
+    let features = g.input("features", 1, 5376)?
+    let rejected = try {
+        let _ = decode(mut g, features, 1, 2, 1, .Int8, true)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert rejected && g.ops.len() == 1
+    put(mut g, "blocks.7.ff.w2.weight_scale", "F32", [1, 2048], 8192)
+    let invalid = try {
+        validate(g)?
+        false
+    } catch { h3graph.Problem { .. } => true }
+    assert invalid
+}

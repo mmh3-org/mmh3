@@ -1,0 +1,158 @@
+namespace h3net
+
+priv linear struct SessionLink {
+    device: h3rdma.Device
+    link: h3rdma.Link
+}
+
+linear struct SessionMemory {
+    peer: Option<SessionLink> = .None
+    staging: Option<h3rdma.Region> = .None
+}
+
+priv fn drop_stage(move slot: Option<h3rdma.Region>) needs { h3rdma.Native } {
+    if move slot is .Some(r) { h3rdma.unregister(move r) }
+}
+
+fn SessionMemory.close(move mem: SessionMemory) needs { h3rdma.Native } {
+    let SessionMemory { peer, staging } = move mem
+    if move peer is .Some(p) {
+        let SessionLink { device, link } = move p
+        h3rdma.unlink(move link)
+        drop_stage(move staging)
+        h3rdma.close(move device)
+    } else { drop_stage(move staging) }
+}
+
+priv fn start_link(mut addresses: Vec<[u8; 26]>) -> SessionLink
+    needs { h3rdma.Native } fails { h3rdma.Error } {
+    let device = h3rdma.open([],h3rdma.DEFAULT_GLOBAL_ID)?
+    errdefer h3rdma.close(move device)
+    let link = h3rdma.link(device)?
+    errdefer h3rdma.unlink(move link)
+    addresses = h3rdma.addresses(link)?
+    SessionLink { device: move device, link: move link }
+}
+
+priv fn end_link(move p: SessionLink) needs { h3rdma.Native } {
+    let SessionLink { device, link } = move p
+    h3rdma.unlink(move link)
+    h3rdma.close(move device)
+}
+
+priv fn pair(offer: Vec<[u8; 26]>, mut welcome: h3wire.Welcome) -> SessionLink
+    needs { h3rdma.Native } fails { h3rdma.Error } {
+    let addresses: Vec<[u8; 26]> = []
+    let peer = start_link(mut addresses)?
+    errdefer end_link(move peer)
+    h3rdma.connect(mut peer.link,offer)?
+    welcome.rdma = move addresses
+    welcome.transports = h3wire.TRANSPORT_TCP | h3wire.TRANSPORT_RDMA
+    move peer
+}
+
+fn SessionMemory.negotiate(mut mem: SessionMemory, offer: Vec<[u8; 26]>, mut welcome: h3wire.Welcome)
+    needs { h3rdma.Native } fails { std.Malformed } {
+    check(welcome.rdma.is_empty() && (welcome.transports & h3wire.TRANSPORT_TCP) != 0)?
+    let enabled = (welcome.transports & h3wire.TRANSPORT_RDMA) != 0
+    welcome.transports = h3wire.TRANSPORT_TCP
+    if enabled && !offer.is_empty() {
+        let peer = pair(offer,mut welcome) ?? return
+        SessionMemory.close(std.mem.replace(mut mem,SessionMemory { peer: .Some(move peer) }))
+    }
+}
+
+// A connection keeps its registration across replies. The length belongs to
+// the current transfer, even when an earlier one needed a larger region.
+priv fn take_stage(mut slot: Option<h3rdma.Region>, device: h3rdma.Device, size: u64)
+    -> h3rdma.Region needs { h3rdma.Native } fails { h3rdma.Error } {
+    if size == 0 { fail h3rdma.Error.InvalidRange }
+    if move slot.take() is .Some(r) {
+        if h3rdma.bytes(r) >= size { return move r }
+        h3rdma.unregister(move r)
+    }
+    h3rdma.register(device,size)?
+}
+
+fn SessionMemory.offer(mut mem: SessionMemory, chunk: u32, size: u64, data: [u8])
+    -> Option<h3wire.Canvas> needs { h3rdma.Native } {
+    let .Some(p) = mem.peer else { return .None }
+    let stage = take_stage(mut mem.staging,p.device,size) ?? return .None
+    defer drop_stage(std.mem.replace(mut mem.staging,.Some(move stage)))
+    if !data.is_empty() { h3rdma.put(mut stage,0,data) ?? return .None }
+    .Some(h3wire.Canvas { chunk, bytes: size, remote_address: h3rdma.address(stage),
+        remote_keys: h3rdma.remote_keys(stage), handed: 0 })
+}
+
+fn SessionMemory.measurement(mem: SessionMemory, body: [u8], limit: u64) -> Option<u64> {
+    // A socket measurement can itself be a descriptor-sized block of zeroes.
+    if mem.peer.is_none() || body.len() != 33 { return .None }
+    let decoded = h3wire.decode_canvas(body) ?? return .None
+    let c = decoded.value
+    if decoded.position != body.len() || c.chunk != 0 || c.remote_address != 0 ||
+        !c.remote_keys.is_empty() || c.handed != 0 || c.bytes == 0 || c.bytes > limit { return .None }
+    .Some(c.bytes)
+}
+
+// Allow for the peer's 30 second transfer and the two socket messages.
+// A partial release must not restart the clock or hold the registration indefinitely.
+fn send_registered(fd: std.os.Fd, id: u64, canvas: h3wire.Canvas, limit: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    publish(fd,id,h3wire.encode_canvas(canvas)?,limit,expires(60000000000))?
+}
+
+fn publish(fd: std.os.Fd, id: u64, descriptor: [u8], limit: u64, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let head = envelope(.Canvas,id,descriptor,[],limit)?
+    std.sys.Net.set_nonblocking(fd,true)?
+    errdefer std.sys.Net.set_nonblocking(fd,false) ?? ()
+    write_before(fd,head,deadline)?
+    write_before(fd,descriptor,deadline)?
+    let release = h3wire.decode_header(read_before(fd,h3wire.HEADER_BYTES,deadline)?,0)?
+    check(release.kind == .Release)?
+    std.sys.Net.set_nonblocking(fd,false)?
+}
+
+fn SessionMemory.initiate(mut mem: SessionMemory, mut hello: h3wire.Hello) needs { h3rdma.Native } {
+    let peer = start_link(mut hello.rdma) ?? return
+    SessionMemory.close(std.mem.replace(mut mem,SessionMemory { peer: .Some(move peer) }))
+}
+
+priv fn restore_link(mut slot: Option<SessionLink>, move p: SessionLink) needs { h3rdma.Native } {
+    if move std.mem.replace(mut slot,.Some(move p)) is .Some(old) { end_link(move old) }
+}
+
+fn SessionMemory.complete(mut mem: SessionMemory, welcome: h3wire.Welcome)
+    needs { h3rdma.Native } fails { Remote } {
+    if welcome.rdma.is_empty() {
+        SessionMemory.close(std.mem.replace(mut mem,SessionMemory {}))
+        return
+    }
+    let .Some(p) = mem.peer.take() else { fail Remote { message: "unrequested worker transport" } }
+    errdefer end_link(move p)
+    h3rdma.connect(mut p.link,welcome.rdma) ?? fail Remote { message: "cannot connect to the worker over RDMA" }
+    restore_link(mut mem.peer,move p)
+}
+
+fn SessionMemory.connected(mem: SessionMemory) -> bool { mem.peer.is_some() }
+
+fn SessionMemory.transfer(mut mem: SessionMemory, c: h3wire.Canvas, write: bool)
+    -> Vec<u8> needs { h3rdma.Native } fails { std.Malformed, Remote } {
+    let .Some(p) = mem.peer.take() else { fail Remote { message: "missing RDMA connection" } }
+    defer restore_link(mut mem.peer,move p)
+    check(c.bytes > 0 && c.remote_address != 0 && c.bytes <= std.u64.MAX - c.remote_address &&
+        c.remote_keys.len() == h3rdma.paths(p.device))?
+    let stage = take_stage(mut mem.staging,p.device,c.bytes) ??
+        fail Remote { message: "cannot register a transfer buffer" }
+    defer drop_stage(std.mem.replace(mut mem.staging,.Some(move stage)))
+    if write {
+        h3rdma.write_out(mut p.link,stage,0,c.remote_address,c.remote_keys,c.bytes,30000) ??
+            fail Remote { message: "cannot write the bandwidth probe" }
+        return []
+    }
+    h3rdma.read_from(mut p.link,mut stage,c.remote_address,c.remote_keys,c.bytes,30000) ??
+        fail Remote { message: "cannot read the video chunk" }
+    let payload = Vec.zeroed_u8(c.bytes)
+    h3rdma.get(stage,0,mut payload) ?? fail Remote { message: "cannot copy the video chunk" }
+    move payload
+}

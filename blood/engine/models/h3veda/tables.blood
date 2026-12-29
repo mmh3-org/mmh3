@@ -1,0 +1,94 @@
+namespace h3veda
+
+priv struct Tables {
+    order: Vec<u32>, starts: Vec<u32>, lengths: Vec<u32>, covered: Vec<bool>
+}
+priv struct Shape {
+    order: h3graph.Buffer, starts: h3graph.Buffer, lengths: h3graph.Buffer
+    small_starts: h3graph.Buffer, small_lengths: h3graph.Buffer, budgets: h3graph.Buffer
+    video: u64, refs: u64
+}
+
+priv fn append(mut b: Tables, span: Span, s: Grid) fails { h3graph.Problem } {
+    let a = span.grid
+    if !valid(a) || span.start >= b.covered.len() || a.t * a.h * a.w > b.covered.len() - span.start || tiles(a, s) + b.starts.len() > 4096 {
+        fail h3graph.Problem { message: "invalid Veda span or more than 4096 video tiles" }
+    }
+    let y: u64 = 0
+    while y < a.h {
+        let x: u64 = 0
+        while x < a.w {
+            let z: u64 = 0
+            while z < a.t {
+                let first = b.order.len()
+                for t in z..std.num.min(z + s.t, a.t) {
+                    for h in y..std.num.min(y + s.h, a.h) {
+                        for w in x..std.num.min(x + s.w, a.w) {
+                            let row = span.start + (t * a.h + h) * a.w + w
+                            if b.covered[row] { fail h3graph.Problem { message: "overlapping Veda spans" } }
+                            b.order.push(row.to_u32())
+                            b.covered[row] = true
+                        }
+                    }
+                }
+                b.starts.push(first.to_u32())
+                b.lengths.push((b.order.len() - first).to_u32())
+                z += s.t
+            }
+            x += s.w
+        }
+        y += s.h
+    }
+}
+
+priv fn shape(mut g: h3graph.Graph, rows: u64, target: Span, references: [Span], tile: Grid, sparsity: f64, reference_sparsity: f64) -> Shape fails { h3graph.Problem } {
+    let b = Tables { order: Vec.with_capacity(rows), starts: [], lengths: [], covered: Vec.with_capacity(rows) }
+    for i in 0..rows { b.covered.push(false) }
+    if reference_sparsity > 0.0 {
+        for r in references {
+            if !valid(r.grid) { fail h3graph.Problem { message: "invalid reference grid" } }
+            append(mut b, r, least(r.grid))?
+        }
+    }
+    let refs = b.starts.len()
+    let tokens = b.order.len()
+    append(mut b, target, tile)?
+    let video = b.starts.len()
+    let budgets = Vec.with_capacity<u32>(2 * video)
+    for row in 0..video {
+        budgets.push(allowed(reference_sparsity, tokens, refs, row))
+        budgets.push(allowed(sparsity, b.order.len() - tokens, video - refs, row))
+    }
+    let first = b.order.len()
+    for row in 0..rows {
+        if !b.covered[row] {
+            b.order.push(row.to_u32())
+            if b.order.len() - first == 128 {
+                b.starts.push(first.to_u32())
+                b.lengths.push(128)
+                first += 128
+            }
+        }
+    }
+    if first < rows {
+        b.starts.push(first.to_u32())
+        b.lengths.push((rows - first).to_u32())
+    }
+    if b.starts.len() > 32767 { fail h3graph.Problem { message: "Veda route index overflow" } }
+    let starts = Vec.with_capacity<u32>(2 * b.starts.len())
+    let lengths = Vec.with_capacity<u32>(2 * b.starts.len())
+    for i in 0..b.starts.len() {
+        starts.push(b.starts[i])
+        starts.push(b.starts[i] + 64)
+        let n = std.num.min(b.lengths[i], 64)
+        lengths.push(n)
+        lengths.push(b.lengths[i] - n)
+    }
+    let order = g.words(move b.order)?
+    let offsets = g.words(move b.starts)?
+    let sizes = g.words(move b.lengths)?
+    let small_starts = g.words(move starts)?
+    let small_lengths = g.words(move lengths)?
+    let limits = g.words(move budgets)?
+    Shape { order, starts: offsets, lengths: sizes, small_starts, small_lengths, budgets: limits, video, refs }
+}

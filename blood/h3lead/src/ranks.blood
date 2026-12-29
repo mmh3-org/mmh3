@@ -1,0 +1,61 @@
+namespace h3lead
+
+pub fn positive_rate(x: f32) -> bool { x > 0.0 && x.is_finite() }
+
+pub fn usable_speed(speed: Option<h3wire.Speed>) -> Option<h3wire.Speed> {
+    if speed is .Some(s) && positive_rate(s.gemm_tops) { return .Some(s) }
+    .None
+}
+
+pub fn step_shard(speeds: [Option<h3wire.Speed>], tokens: u64, heads: u64, text: u64) -> h3shard.Shard fails { std.Malformed } {
+    let products = Vec.new<f64>()
+    let attention = Vec.new<f64>()
+    for speed in speeds {
+        if speed is .Some(s) {
+            products.push(s.gemm_tops.to_f64())
+            attention.push(if positive_rate(s.attention_tops) { s.attention_tops.to_f64() } else { s.gemm_tops.to_f64() })
+        }
+    }
+    let ranks = speeds.len()
+    if ranks == 0 || text > tokens || tokens - text < ranks - 1 { fail std.Malformed { at: 0 } }
+    let shard = if products.is_empty() {
+        h3shard.Shard.even(0,ranks.to_u32(),tokens,heads,1)?
+    } else {
+        if products.len() != ranks { fail std.Malformed { at: 0 } }
+        h3shard.Shard.weighted(0,products,attention,tokens,heads,1)?
+    }
+    // The first rank refines the whole prompt. Move only boundaries that cross it,
+    // leaving at least one row for each following rank and preserving the head split.
+    for i in 1..ranks {
+        let boundary = std.num.max(shard.spans[i].tokens[0], (text + i - 1).to_u32())
+        shard.spans[i-1].tokens[1] = boundary
+        shard.spans[i].tokens[0] = boundary
+    }
+    move shard
+}
+
+test "a leader assigns tokens by product throughput and heads by attention throughput" {
+    let a = h3wire.Speed { gemm_tops: 3.0, attention_tops: 1.0, bandwidth_gbytes: 5.0 }
+    let b = h3wire.Speed { gemm_tops: 1.0, attention_tops: 3.0, bandwidth_gbytes: 5.0 }
+    let s = step_shard([.Some(a),.Some(b)],100,56,10)?
+    assert s.own().tokens[1] == 75 && s.own().heads[1] == 14
+    let u = step_shard([.None,.None],541,56,47)?
+    assert u.own().tokens[1] == 270 && u.own().heads[1] == 28
+    b.attention_tops = 0.0
+    assert step_shard([.Some(a),.Some(b)],100,56,10)?.own().heads[1] == 28
+    b.gemm_tops = 0.0
+    assert usable_speed(.Some(b)).is_none()
+    assert (try step_shard([.Some(a),.None],100,56,10)).is_err()
+}
+
+test "the first rank owns every text row even with a very slow product" {
+    let a = h3wire.Speed { gemm_tops: 1.0, attention_tops: 3.0, bandwidth_gbytes: 5.0 }
+    let b = h3wire.Speed { gemm_tops: 4.0, attention_tops: 1.0, bandwidth_gbytes: 5.0 }
+    let s = step_shard([.Some(a),.Some(b)],622,56,128)?
+    assert s.spans[0].tokens[1] == 128 && s.spans[1].tokens[0] == 128
+    assert s.spans[0].heads[1] == 42 && s.spans[1].heads[0] == 42
+    let u = step_shard([.None,.None,.None],300,56,280)?
+    assert u.spans[0].tokens[1] == 280 && u.spans[1].tokens[0] == 280
+    assert u.spans[1].tokens[1] == 281 && u.spans[2].tokens[0] == 281 && u.spans[2].tokens[1] == 300
+    assert (try step_shard([.None,.None,.None],300,56,299)).is_err()
+}

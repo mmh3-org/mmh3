@@ -1,0 +1,106 @@
+namespace h3server
+
+fn exchange(fd: std.os.Fd, queue: Queue, c: Config, mut head_only: bool) needs { Status, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let end = 0u64
+    while true {
+        if buf.len() >= 16384 { fail bad("headers too large") }
+        let limit = 16384 - buf.len()
+        if std.sys.Net.recv_upto(fd,mut buf,limit)? == 0 { fail bad("incomplete headers") }
+        end = std.bytes.find(buf,0,buf.len(),"\r\n\r\n")
+        if end != buf.len() { break }
+    }
+    let head = std.text.from_utf8_slice(buf.view_of()[0..end]) ?? fail bad("invalid headers")
+    let lines = head.split("\r\n")
+    if lines.is_empty() { fail bad("empty request") }
+    let line = lines[0].split(" ")
+    if line.len() != 3 || !among(line[2],["HTTP/1.1","HTTP/1.0"]) { fail bad("invalid request line") }
+    head_only = line[0] == "HEAD"
+    let fields = headers(lines.view_of()[1..])?
+    let host = fields.get("host") ?? ""
+    let port = c.address.port()
+    if fields.contains("origin") || !among(host,["127.0.0.1:$port","localhost:$port"]) {
+        fail Error { code: 403, message: "forbidden host or origin" }
+    }
+    if !c.auth.is_empty() && !std.crypto.ct_eq(
+        std.bytes.of_str(fields.get("authorization") ?? ""), std.bytes.of_str("Bearer ${c.auth}")) {
+        fail Error { code: 401, message: "authentication required" }
+    }
+    if fields.contains("transfer-encoding") { fail bad("transfer encoding unsupported") }
+    let length = std.num.parse_u64(fields.get("content-length") ?? "0") ?? fail bad("invalid content length")
+    if length > 67108864 { fail Error { code: 413, message: "request too large" } }
+    let total = end + 4 + length
+    if buf.len() > total { fail bad("unexpected extra bytes") }
+    if fields.contains("expect") { std.sys.Net.send(fd,"HTTP/1.1 100 Continue\r\n\r\n")? }
+    while buf.len() < total {
+        let chunk = std.num.min(total-buf.len(),65536)
+        if std.sys.Net.recv_upto(fd,mut buf,chunk)? == 0 { fail bad("incomplete body") }
+    }
+    route(Client { fd, head_only },queue,c,line[0],line[1],fields.get("content-type") ?? "",buf.view_of()[end+4..])?
+}
+
+fn refuse(client: Client, code: u64, message: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let text = std.json.encode(message)
+    let extra = if code == 401 { "WWW-Authenticate: Bearer\r\n" } else { "" }
+    reply(client,code,"${JSON}$extra",std.bytes.of_str("{\"error\":$text}"))?
+}
+
+fn request(fd: std.os.Fd, queue: Queue, c: Config) needs { Status, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let head_only = false
+    try { exchange(fd,queue,c,mut head_only)? } catch {
+        Error { code, message } => refuse(Client { fd, head_only },code,message)?,
+        std.sys.IoError { .. } => refuse(Client { fd, head_only },500,"I/O failure")?
+    }
+}
+
+fn clients(listener: std.os.Fd, queue: Queue, c: Config) needs { Status, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    while true {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        try {
+            with_timeout(std.time.Duration { ns: 300000000000 }) { request(fd,queue,c)? }
+        } catch {
+            std.sys.IoError { .. } => continue,
+            std.tasks.Timeout { .. } => continue
+        }
+    }
+}
+
+fn accept(listener: std.os.Fd, queue: Queue, c: Config) needs { Status, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    defer std.sync.Channel.close(queue.ready)
+    race { clients(listener,queue,c)?, clients(listener,queue,c)?, clients(listener,queue,c)? }
+}
+
+fn serve(c: Config, move listener: std.os.Fd, resident: bool) needs { Generate, Status, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Fs.make_dir_all(c.jobs)?
+    let board = std.sync.Mutex.new(Board { jobs: [] })
+    defer discard(move board)
+    let ready = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move ready)
+    let queue = Queue { board, ready }
+    scope {
+        let http = fork { accept(listener,queue,c)? }
+        worker(std.tasks.scope_token(),queue,c.idle,resident)
+        std.tasks.Task.join(move http)?
+    }
+}
+
+fn discard(move board: std.sync.Mutex<Board>) {
+    let _ = std.sync.Mutex.into_inner(move board)
+}
+
+/// Serves with the caller's [[Generate]] layer until the listener fails or the scope is cancelled.
+/// Clients see what that layer reports through [[Status]].
+pub fn run_resident(args: [str]) needs { Generate, Status, std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let c = config(args)?
+    serve(c,std.sys.Net.listen(c.address,std.sys.ListenOptions {})?,true)?
+}
+
+/// Serves by starting `executable` for each job.
+pub fn run(args: [str], executable: str) needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let c = config(args)?
+    std.sys.Process.ignore_sigpipe()
+    let listener = std.sys.Net.listen(c.address,std.sys.ListenOptions {})?
+    provide { Status.Live, Spawn(executable) } { serve(c,move listener,false)? }
+}

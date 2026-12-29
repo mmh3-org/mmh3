@@ -1,0 +1,85 @@
+namespace h3server
+
+test "idle timeout follows the Rust number syntax" {
+    provide { std.sys.Env.Test } {
+        assert config([])?.idle == 0
+        for (text, want) in [("0", 0u64), ("300", 300), ("1_000", 1000), ("+5", 5), ("18446744073709551615", std.u64.MAX)] {
+            assert config(["--idle-unload", text.clone()])?.idle == want
+        }
+        for text in ["", "_", "-1", "++1", "1.5", " 1", "18446744073709551616"] {
+            assert (try config(["--idle-unload", text.clone()])).is_err()
+        }
+        assert (try config(["--idle-unload"])).is_err()
+    }
+    assert idle_timeout_ns(0).is_none()
+    assert idle_timeout_ns(std.u64.MAX).is_none()
+    assert idle_timeout_ns(2) == .Some(2000000000)
+}
+
+fn pause(seconds: i64) needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.Duration { ns: seconds * 1000000000 }) ?? return
+}
+
+layer Timed(trace: std.sync.Mutex<Vec<str>>): Generate needs { Status, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    fn render(args: [str]) -> Option<str> {
+        let name = args[0].clone()
+        trace.with { mut t => t.push("$name ${std.sys.Clock.now() / 1000000000}") }
+        let before = Status.report()
+        if before.progress.is_some() || before.models.is_some() { return .Some("stale report") }
+        Status.progress(.Some(Progress { step: 1, steps: 1 }))
+        Status.models(.Some([.Dit]))
+        Status.memory(.Some(Memory { free: 1, total: 2 }))
+        pause(120)
+        if name == "bad" { return .Some("no such scene") }
+        std.sys.Fs.write(args[1], std.bytes.of_str("output")) ?? return .Some("could not write")
+        .None
+    }
+    fn unload() {
+        let before = Status.report()
+        let stale = if before.models.is_some() || before.memory.is_some() { "stale " } else { "" }
+        trace.with { mut t => t.push("${stale}unload ${std.sys.Clock.now() / 1000000000}") }
+    }
+}
+
+fn queued(name: str) -> Job {
+    Job {
+        info: Description { id: name.clone(), state: "queued", queued: 0 }, output: name.clone(),
+        image: false, args: [name.clone(), name.clone()]
+    }
+}
+
+fn timed(trace: std.sync.Mutex<Vec<str>>, queue: Queue) needs { Status, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    provide { Timed(trace) } {
+        scope {
+            let client = fork {
+                pause(200)
+                queue.push(queued("a"))
+                queue.push(queued("bad"))
+                queue.push(queued("b"))
+                pause(1000)
+                queue.push(queued("c"))
+                pause(130)
+                std.sync.Channel.close(queue.ready)
+            }
+            worker(std.tasks.scope_token(), queue, 60, true)
+            std.tasks.Task.join_ok(move client)
+        }
+    }
+}
+
+test "the worker unloads once after each quiet period and recovers from failures" {
+    provide { Status.Live, std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.MemFs } {
+        let trace = std.sync.Mutex.new(Vec.new<str>())
+        let board = std.sync.Mutex.new(Board { jobs: [] })
+        let ready = std.sync.Channel.new<bool>(1)
+        let queue = Queue { board, ready }
+        timed(trace, queue)
+        let states = board.with { mut b => b.jobs.map { j => "${j.info.state} ${j.info.error ?? "-"}" } }
+        assert states == ["done -", "failed no such scene", "done -", "done -"]
+        assert !board.with { mut b => b.held }
+        let calls = std.sync.Mutex.into_inner(move trace)
+        assert calls == ["a 200", "bad 320", "b 440", "unload 620", "c 1200", "unload 1330"]
+        discard(move board)
+        std.sync.Channel.release(move ready)
+    }
+}

@@ -1,0 +1,125 @@
+namespace h3graph
+
+pub struct Schedule {
+    release: Vec<Vec<u64>>
+    scratch: Vec<bool>
+    peak: u64
+    reads: u64
+    traffic: u64
+}
+
+pub fn working_set(total: u64, used: u64, cached: u64, budget: u64) -> u64 {
+    // Device usage already includes this cache. Only other allocations compete with the new plan.
+    let outside = used - std.num.min(used, cached)
+    let available = total - std.num.min(total, outside)
+    let recommended = std.num.min(total / 4 * 3, available)
+    if budget == 0 { recommended } else { std.num.min(budget, recommended) }
+}
+
+pub fn Schedule.cache_limit(plan: Schedule, total: u64, used: u64, cached: u64, budget: u64) -> u64 {
+    let limit = working_set(total, used, cached, budget)
+    limit - std.num.min(limit, plan.peak)
+}
+
+pub fn Graph.schedule(g: Graph, outputs: [Buffer]) -> Schedule fails { Problem } {
+    let end = g.ops.len()
+    let last = g.last.clone()
+    for b in outputs {
+        if b.id >= last.len() || b.bytes != 4 * b.len() { fail Problem { message: "invalid output $b" } }
+        last[b.id] = end
+    }
+    let release = Vec.filled<Vec<u64>>(end + 1, [])
+    for i in 0..last.len() {
+        if last[i] > end { fail Problem { message: "invalid lifetime" } }
+        release[last[i]].push(i)
+    }
+    let active = Vec.filled<u64>(last.len(), 0)
+    // Host writes must wait for queued reads. Uploads, exchange destinations
+    // and exported buffers also need exact lengths for native access.
+    let scratch = Vec.filled<bool>(last.len(), false)
+    let peak: u64 = 0
+    let total: u64 = 0
+    let traffic: u64 = 0
+    let reads: u64 = 0
+    let next: u64 = 0
+    for i in 0..end {
+        match g.ops[i] {
+            .Bind { buf, source } => {
+                if buf.id != next || next >= last.len() { fail Problem { message: "out-of-order binding" } }
+                active[next] = buf.bytes
+                if source is .Empty { scratch[next] = last[next] != end }
+                next += 1
+                total += buf.bytes
+                if total > peak { peak = total }
+                if source is .Checkpoint { .. } { reads += 1; traffic += buf.bytes }
+            }
+            .Kernel { args, .. } => {
+                for arg in args {
+                    if arg.id >= next || active[arg.id] != arg.bytes { fail Problem { message: "invalid kernel input $arg" } }
+                }
+            }
+            .Gather { x,scales,values,factors } => {
+                for b in [x,scales,values,factors] {
+                    if b.id >= next || active[b.id] != b.bytes { fail Problem { message: "invalid gather buffer $b" } }
+                }
+                scratch[values.id] = false
+                scratch[factors.id] = false
+            }
+            .Scatter { sent,received } => {
+                for b in [sent,received] {
+                    if b.id >= next || active[b.id] != b.bytes { fail Problem { message: "invalid scatter buffer $b" } }
+                }
+                scratch[received.id] = false
+            }
+            .Product { x, w, out, .. } => {
+                for b in [x,w,out] {
+                    if b.id >= next || active[b.id] != b.bytes { fail Problem { message: "invalid product input $b" } }
+                }
+            }
+        }
+        for id in release[i] {
+            if active[id] == 0 { fail Problem { message: "release of an inactive allocation" } }
+            total -= active[id]
+            active[id] = 0
+        }
+    }
+    if next != last.len() { fail Problem { message: "missing binding" } }
+    for b in outputs {
+        if active[b.id] != b.bytes { fail Problem { message: "unavailable output $b" } }
+    }
+    Schedule { release: move release, scratch: move scratch, peak, reads, traffic }
+}
+
+test "result stays live even when last used by another kernel" {
+    let g = Graph.new()
+    let b = g.empty(4, 4)?
+    let x = g.add(b, b)?
+    let y = g.transpose(x)?
+    let s = g.schedule([b, y])?
+    assert s.peak == 192
+    assert s.scratch == [false,true,false]
+    assert s.release[g.ops.len()] == [b.id, y.id]
+    assert s.release[g.ops.len() - 1] == [x.id]
+}
+
+test "a stale allocation is rejected before the first device side effect" {
+    let g = Graph.new()
+    let b = g.empty(4, 4)?
+    let x = g.transpose(b)?
+    g.last[b.id] = 0
+    assert (try g.schedule([x])) is .Err(_)
+}
+
+test "the cache leaves headroom for other models and the live graph" {
+    let graph = Graph.new()
+    let output = graph.empty(4,4)?
+    let plan = graph.schedule([output])?
+    assert plan.peak == 64
+    assert plan.cache_limit(1024,0,0,0) == 704
+    assert plan.cache_limit(1024,704,704,0) == 704
+    assert plan.cache_limit(1024,768,256,0) == 448
+    assert plan.cache_limit(1024,768,256,192) == 128
+    assert plan.cache_limit(1024,960,0,0) == 0
+    assert plan.cache_limit(1024,std.u64.MAX,0,0) == 0
+    assert plan.cache_limit(1024,0,512,0) == 704
+}

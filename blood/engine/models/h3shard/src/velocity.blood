@@ -1,0 +1,144 @@
+namespace h3shard
+
+pub struct VelocityRows {
+    first: u64
+    end: u64
+    video: Vec<f32>
+    audio: Vec<f32>
+}
+
+pub struct Velocity { video: Vec<f32>, audio: Vec<f32> }
+
+pub fn VelocityRows.descriptor(part: VelocityRows) -> h3wire.VelocityPart fails { std.Malformed } {
+    check(part.first < part.end && part.end <= std.u32.MAX.to_u64())?
+    h3wire.VelocityPart {
+        first_row: part.first.to_u32(), last_row: part.end.to_u32(),
+        video_values: part.video.len(), audio_values: part.audio.len()
+    }
+}
+
+fn read_values(mut reader: std.bytes.Reader, count: u64) -> Vec<f32> fails { std.Malformed } {
+    let values = Vec.with_capacity<f32>(count)
+    for _ in 0..count {
+        let .Some(bits) = reader.u32_le() else { fail std.Malformed { at: reader.pos() } }
+        let value = std.f32.from_bits(bits)
+        check(value.is_finite())?
+        values.push(value)
+    }
+    values
+}
+
+pub fn VelocityRows.decode(span: h3wire.ShardSpan, part: h3wire.VelocityPart, payload: [u8]) -> VelocityRows fails { std.Malformed } {
+    check(part.first_row == span.tokens[0] && part.last_row == span.tokens[1] && part.first_row < part.last_row)?
+    let n = payload.len() / 4
+    check(payload.len() % 4 == 0 && part.video_values <= n && part.audio_values == n - part.video_values)?
+    let reader = std.bytes.Reader.new(payload)
+    let video = read_values(mut reader, part.video_values)?
+    let audio = read_values(mut reader, part.audio_values)?
+    VelocityRows { first: part.first_row.to_u64(), end: part.last_row.to_u64(), video: move video, audio: move audio }
+}
+
+fn overlap(part: VelocityRows, segment: h3layout.Segment) -> u64 {
+    let first = std.num.max(part.first, segment.start)
+    let end = std.num.min(part.end, segment.end)
+    if first < end { end - first } else { 0 }
+}
+
+fn validate_parts(layout: h3layout.PackedLayout, width: u64, channels: u64, parts: [VelocityRows]) fails { std.Malformed } {
+    let video = layout.segment(.Video)
+    let audio = layout.segment(.Audio)
+    let seen = Vec.filled<bool>(layout.len(), false)
+    let covered: u64 = 0
+    for part in parts {
+        check(part.first < part.end && part.end <= layout.len())?
+        check(part.video.len() == product(overlap(part, video), width)?)?
+        check(part.audio.len() == product(overlap(part, audio), channels)?)?
+        for i in part.first..part.end {
+            check(!seen[i])?
+            seen[i] = true
+            covered += 1
+        }
+    }
+    check(covered == layout.len())?
+}
+
+fn order_for(layout: h3layout.PackedLayout, sparse: Option<h3layout.SparseAttention>) -> Vec<u32> {
+    if sparse is .Some(settings) {
+        if layout.len() >= settings.min_tokens {
+            match settings.method {
+                .Vsa { .. } => { return h3layout.VsaPlan.for_layout(layout).video_order },
+                _ => {},
+            }
+        }
+    }
+    []
+}
+
+fn validate_layout(layout: h3layout.PackedLayout, channels: u64) fails { std.Malformed } {
+    let n = layout.segments.len()
+    check(n >= 3 && layout.positions.len() % 3 == 0 && layout.len() <= std.u32.MAX.to_u64())?
+    let end: u64 = 0
+    for i in 0..n {
+        let s = layout.segments[i]
+        check(s.start == end && s.end >= end)?
+        check((s.kind == .Video) == (i == n - 1) && (s.kind == .Audio) == (i == n - 2))?
+        end = s.end
+    }
+    check(end == layout.len() && (channels > 0 || layout.audio_frames == 0))?
+    check(layout.segment(.Audio).len() == product(layout.audio_frames, 2)?)?
+    let h = layout.latent_height
+    let w = layout.latent_width
+    check(h > 0 && w > 0 && h % 2 == 0 && w % 2 == 0 && layout.latent_frames > 0)?
+    check(layout.segment(.Video).len() == product(product(h / 2, w / 2)?, layout.latent_frames)?)?
+}
+
+pub fn assemble_velocity(layout: h3layout.PackedLayout, video_channels: u64, audio_channels: u64,
+                         sparse: Option<h3layout.SparseAttention>, parts: [VelocityRows]) -> Velocity fails { std.Malformed } {
+    validate_layout(layout, audio_channels)?
+    check(video_channels > 0)?
+    let width = product(video_channels, 4)?
+    validate_parts(layout, width, audio_channels, parts)?
+    let order = order_for(layout, sparse)
+    let v = layout.segment(.Video)
+    let a = layout.segment(.Audio)
+    let w = layout.latent_width
+    let stride = v.len() * 4
+    let video = Vec.filled<f32>(product(v.len(), width)?, 0.0)
+    let audio = Vec.filled<f32>(product(a.len(), audio_channels)?, 0.0)
+    for part in parts {
+        for i in 0..overlap(part, v) {
+            let packed = std.num.max(part.first, v.start) - v.start + i
+            let patch = if order.len() == 0 { packed } else { order[packed].to_u64() }
+            let base = patch / (w / 2) * 2 * w + patch % (w / 2) * 2
+            for c in 0..video_channels {
+                for k in 0..4 {
+                    let x = part.video[i * width + c * 4 + k]
+                    check(x.is_finite())?
+                    video[c * stride + base + k / 2 * w + k % 2] = -x
+                }
+            }
+        }
+        for i in 0..overlap(part, a) {
+            let row = std.num.max(part.first, a.start) - a.start + i
+            for c in 0..audio_channels {
+                let x = part.audio[i * audio_channels + c]
+                check(x.is_finite())?
+                audio[c * a.len() + row] = -x
+            }
+        }
+    }
+    Velocity { video: move video, audio: move audio }
+}
+
+pub fn VelocityRows.payload(part: VelocityRows) -> Vec<u8> fails { std.Malformed } {
+    let data = std.bytes.Bytes.new()
+    for x in part.video {
+        check(x.is_finite())?
+        data.push_u32_le(x.to_bits())
+    }
+    for x in part.audio {
+        check(x.is_finite())?
+        data.push_u32_le(x.to_bits())
+    }
+    data.into_vec()
+}

@@ -1,0 +1,58 @@
+namespace h3linear
+
+priv fn subset(mut g: h3graph.Graph, src: str, name: str, total: u64, first: u64, count: u64) fails { h3graph.Problem } {
+    let spec = g.spec(src)?
+    if spec.shape.is_empty() || spec.shape[0] != total || spec.bytes % total != 0 || first > total || count > total-first {
+        fail h3graph.Problem { message: "incompatible head range for $src" }
+    }
+    let stride = spec.bytes/total
+    if spec.offset > std.u64.MAX-spec.bytes { fail h3graph.Problem { message: "invalid tensor range for $src" } }
+    spec.offset += first*stride
+    spec.bytes = count*stride
+    spec.shape[0] = count
+    g.tensors.insert(name.clone(), move spec)
+}
+
+pub fn project_heads(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, tokens: u64,
+    heads: u64, first: u64, count: u64) -> h3graph.Buffer fails { h3graph.Problem } {
+    if heads == 0 || heads > 65536 || first >= heads || count == 0 || count > heads-first {
+        fail h3graph.Problem { message: "invalid attention heads" }
+    }
+    let rotated = rotate(mut g,x)?
+    let p = pack_rows(mut g,rotated,.Int8,.Plain)?
+    let (all,scales) = g.gather(p.values,p.scales,tokens)?
+    let input = Packed { original: .None, values: all, scales, precision: .Int8 }
+    let parts = Vec.new<h3graph.Buffer>()
+    for j in 0..3 {
+        let key = "${name}.heads_$j"
+        let start = (j*heads+first)*128
+        for field in ["weight","weight_scale","bias"] {
+            if field == "bias" && !g.has("${name}.bias") { continue }
+            subset(mut g,"${name}.$field","${key}.$field",3*heads*128,start,count*128)?
+        }
+        if g.has("lora.${name}.down") || g.has("lora.${name}.up") {
+            let down = g.spec("lora.${name}.down")?
+            g.tensors.insert("lora.${key}.down",move down)
+            subset(mut g,"lora.${name}.up","lora.${key}.up",3*heads*128,start,count*128)?
+        }
+        parts.push(prepacked(mut g,input,key,false)?)
+    }
+    g.concat(parts,true)?
+}
+
+test "a rank reads only its columns of the three projections" {
+    let g = h3graph.Graph.new()
+    let n = 3*4*128u64
+    conv(mut g,"qkv",n,256)
+    tensor(mut g,"qkv.bias","F32",n,1)
+    let x = g.empty(5,256)?
+    let y = project_heads(mut g,x,"qkv",9,4,1,2)?
+    let plan = g.schedule([y])?
+    assert y.rows == 9 && y.cols == 3*2*128
+    assert plan.traffic == 3*256*(256+4+4)
+    for j in 0..3 {
+        let spec = g.spec("qkv.heads_$j.weight")?
+        assert spec.offset == (j*4+1)*128*256 && spec.bytes == 256*256
+    }
+    assert (try project_heads(mut g,x,"qkv",9,4,2,3)) is .Err(_)
+}

@@ -1,0 +1,172 @@
+namespace h3layout
+
+// Rust fixtures fold each word in order, preserving the exact bits of floating-point inputs.
+priv fn words(values: [u64]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for v in values { hash = (hash ^ v).wrapping_mul(1099511628211) }
+    hash
+}
+
+priv fn indices(values: [u32]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for v in values { hash = (hash ^ v.to_u64()).wrapping_mul(1099511628211) }
+    hash
+}
+
+priv fn floats(values: [f32]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for v in values { hash = (hash ^ v.to_bits().to_u64()).wrapping_mul(1099511628211) }
+    hash
+}
+
+priv fn check_rust(layout: PackedLayout, sigma: f32, video_shift: f32, audio_shift: f32, expected: [u64]) {
+    let steps = StepTimesteps.for_layout(layout, sigma, video_shift, audio_shift)
+    let plan = VsaPlan.for_layout(layout)
+    let sinks = SparseSinks.for_layout(layout)
+    let freq: Vec<f32> = [1.0, 0.731, 0.01, 0.000123]
+    let table: Vec<f32> = [-1.0, 2.0, 0.35, 1.1, 9.0, -0.3, 4.0, -3.0]
+    let hash: u64 = 0xcbf29ce484222325
+    for v in layout.positions { hash = (hash ^ v.to_bits()).wrapping_mul(1099511628211) }
+    assert hash == expected[0]
+    assert floats(layout.rope_angles(freq)) == expected[1]
+    assert floats(plan.rope_angles(layout, freq)) == expected[2]
+    assert floats(steps.values) == expected[3]
+    assert floats(steps.time_embedding(table, 4, 2)) == expected[4]
+    assert indices(layout.timestep_ids(steps)) == expected[5]
+    assert indices(layout.modulation_rows(steps)) == expected[6]
+    assert indices(plan.tile_starts) == expected[7]
+    assert indices(plan.tile_lengths) == expected[8]
+    assert indices(plan.video_order) == expected[9]
+    assert indices(plan.sequence_order(layout.len())) == expected[10]
+    let (ks, ke) = sinks.key_blocks
+    let (qs, qe) = sinks.query_blocks
+    assert words([layout.len(), plan.video_start, plan.prefix_tiles, plan.kept_video_tiles(FASTH3_SPARSITY),
+                  ks, ke, qs, qe, steps.video, steps.audio]) == expected[11]
+}
+
+test "Rust 640x384 video with 73 frames and 47 text tokens" {
+    let shape = GenerationShape.new(640, 384, 73)?
+    assert shape.video_latent_shape() == [24, 22, 24, 40]
+    assert shape.audio_latent_shape() == [32, 2, 122]
+    let layout = shape.layout(47)
+    assert layout.len() == 5571
+    assert layout.segment(.Video).start == 291
+    check_rust(layout, 0.7, 12.0, 3.0, [
+        0xa37c9af23ac62847, 0x2e237697200ac3ff, 0x1552b82a1f5a589f,
+        0xe31399efe59bff5f, 0x8f9c311c7cf76aaa, 0xbbca1f5434ce434b,
+        0x1e6be4324d7ffbf2, 0xa01416792171e759, 0xc2815bfe9063796a,
+        0xe01975eb1a222705, 0x42c169b99fa23e68, 0xdce0c692171c9c6e,
+    ])
+}
+
+test "Rust 2048 square image with 66 text tokens and an empty audio segment" {
+    let shape = GenerationShape.image(2048, 2048)?
+    assert shape.video_latent_shape() == [24, 1, 128, 128]
+    assert shape.audio_latent_shape() == [0, 2, 0]
+    let layout = shape.layout(66)
+    assert layout.len() == 4162
+    assert layout.segment(.Audio).is_empty()
+    check_rust(layout, 1.0, 1.0, 1.0, [
+        0x44196bfec203283d, 0xddda120b80200e4c, 0x9d6f116c1c597114,
+        0xaf63bd4c8601b7df, 0x0831b645d86b6fed, 0xe319edb4ca145ced,
+        0xe32e67e663918db7, 0x570b7804404cc32d, 0xe40ff1562db592c7,
+        0x97f33163e00b0325, 0xa1ad4bd0d4b588fa, 0x958a76ca58753718,
+    ])
+}
+
+test "Rust vision context, keyframes, sound, picture and clips on independent grids" {
+    let layout = PackedLayout.new(3, 5, 10, 14, 33, [
+        KeyframeShape { frame_index: 0, latent_frames: 1, audio_frames: 2 },
+        KeyframeShape { frame_index: 72, latent_frames: 1, audio_frames: 0 },
+        KeyframeShape { frame_index: 7, latent_frames: 0, audio_frames: 3 },
+    ], [
+        .Picture { latent_height: 4, latent_width: 6 },
+        .Video { latent_frames: 6, latent_height: 6, latent_width: 4, audio_frames: 5 },
+        .Audio { audio_frames: 7 },
+        .Video { latent_frames: 1, latent_height: 2, latent_width: 4, audio_frames: 10 },
+    ])
+    layout.set_text_modalities([.Text, .Video, .Text])
+    assert layout.segment(.ReferenceVideo(1)).start == 99
+    assert layout.segment(.KeyframeAudio(2)).end == 83
+    assert layout.segment(.Audio).start == 171
+    check_rust(layout, 0.7, 3.0, 12.0, [
+        0x70f3c71a3583c9ec, 0xce2b0f07955e9ea5, 0xf9bb5c096647257d,
+        0x9beaa103fdfb5f98, 0x47b6f494c5e117fe, 0xc026293411b008b9,
+        0x58efc5fc743560b1, 0x3de393b602933215, 0x4ea503dad246737f,
+        0x27021945d35df338, 0x2273a1d37d5995e1, 0x22f657e66e219a67,
+    ])
+}
+
+test "Rust aligned prefix and sigma floor" {
+    let layout = PackedLayout.text_to_video(64, 1, 2, 2, 0)
+    check_rust(layout, 0.0, 12.0, 3.0, [
+        0x431fb684a0fb14b7, 0x65eca011282840e0, 0x65eca011282840e0,
+        0x84c3697f701c85a6, 0x0d17499d64178db6, 0x86e995069ff4d6df,
+        0x5681424af8f95b9f, 0x08324807b4eb032d, 0x090c0707b5a4387a,
+        0xaf63bd4c8601b7df, 0xe34f3f08399bd25f, 0x6ee6cce5300efcd4,
+    ])
+}
+
+test "Rust late conditional step merges video timesteps" {
+    let layout = PackedLayout.new(0, 1, 2, 4, 0, [], [.Audio { audio_frames: 1 }])
+    check_rust(layout, 0.0005, 12.0, 3.0, [
+        0x87827cdcdf820955, 0x15a88d84c1aff3d9, 0x15a88d84c1aff3d9,
+        0xa57dcc23e26c5d54, 0x29adc50db4b85f66, 0x9e6dc49054098a6d,
+        0x9246aec276bbedd5, 0x08328607b4eb6c87, 0x08395607b4f139a5,
+        0x08328707b4eb6e3a, 0x4475327f98e05411, 0x82bc2459b8fd9592,
+    ])
+}
+
+test "generation snaps up to 17n plus five and rejects malformed sizes" {
+    let shape = GenerationShape.new(1344, 768, 120)?
+    assert shape.frames == 124
+    assert shape.video_latent_shape() == [24, 37, 48, 84]
+    assert shape.audio_latent_shape() == [32, 2, 207]
+    assert GenerationShape.new(448, 256, 22)?.audio_frames == 37
+    assert GenerationShape.new(32, 32, 0)?.frames == 5
+    assert GenerationShape.new(32, 32, 6)?.frames == 22
+    let bad = try {
+        let _ = GenerationShape.new(1000, 768, 124)?
+        false
+    } catch { std.Malformed { .. } => true }
+    assert bad
+    let overflow = try {
+        let _ = GenerationShape.new(32, 32, std.u64.MAX)?
+        false
+    } catch { std.Malformed { .. } => true }
+    assert overflow
+}
+
+test "Sol tiles cross segment boundaries and VSA tiles stop at them" {
+    let layout = PackedLayout.text_to_video(65, 1, 2, 8, 1)
+    let sol = SolPlan.for_layout(layout)
+    assert sol.tile_starts == [0, 64]
+    assert sol.tile_lengths == [64, 7]
+    let vsa = VsaPlan.for_layout(layout)
+    assert vsa.tile_starts == [0, 64, 65, 67]
+    assert vsa.tile_lengths == [64, 1, 2, 4]
+    assert !SparseAttention.default().applies_to_step(3, 20)
+    assert SparseAttention.default().applies_to_step(4, 20)
+    assert SparseAttention.vsa(0.9).applies_to_step(0, 4)
+}
+
+test "VSA edge cubes preserve every column on a round trip" {
+    let layout = PackedLayout.text_to_video(0, 5, 10, 14, 0)
+    let plan = VsaPlan.for_layout(layout)
+    let rows = Vec.new<f32>()
+    for i in 0..layout.len() * 3 { rows.push(i.to_f32()) }
+    let reordered = plan.reorder_video(rows, 3)
+    assert reordered != rows
+    assert plan.restore_video(reordered, 3) == rows
+    assert plan.kept_video_tiles(1.0) == 1
+    assert plan.kept_video_tiles(0.0) == 8
+    assert plan.kept_video_tiles(0.5) == 4
+}
+
+test "VSA prefix queries attend all tiles and tied scores favour lower indices" {
+    let scores: Vec<f32> = [0.0, 0.0, 3.0, 1.0, 5.0, 1.0]
+    assert select_tiles(scores, 3, 2, 2) == [0, 1, 2, 4]
+    assert select_tiles(scores, 3, 2, 3) == [0, 1, 2, 3, 4]
+    assert select_tiles(scores, 1, 2, 1) == [0, 1, 2, 3, 4, 5]
+    assert select_tiles([-0.0, 0.0, -1.0], 0, 0, 1) == [1]
+}

@@ -1,0 +1,127 @@
+namespace h3tools
+
+fn line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+fn layer_pattern(name: str) -> str {
+    let s = ""
+    for part in name.split(".") {
+        if !s.is_empty() { s.push(".") }
+        let numeric = true
+        for c in part.chars() { if c < 48 || c > 57 { numeric = false } }
+        if numeric { s.push("N") } else { s.push(part) }
+    }
+    s
+}
+
+fn describe(text: str) -> str fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(text, .Reject)
+    p.enter_object()?
+    let s = ""
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        let start = p.offset()
+        p.skip_value()?
+        let value = text[start..p.offset()].trim()
+        if !s.is_empty() { s.push(" ") }
+        s.push("$key=")
+        if value.starts_with("\"") { s.push(std.json.decode<str>(value)?) }
+        else { s.push(value) }
+    }
+    if !p.at_end() { return text.clone() }
+    s
+}
+
+struct Group {
+    pattern: str, dtype: str, shape: str, count: u64 = 0, elements: u64 = 0
+}
+
+fn accumulate(mut groups: Vec<Group>, mut positions: Map<str,u64>, t: h3file.Tensor) {
+    let key = layer_pattern(t.name)
+    let pos = positions.get_cloned_str(key) ?? groups.len()
+    let shape = format_shape(t.shape)
+    if pos == groups.len() {
+        positions.insert(key.clone(), pos)
+        groups.push(Group { pattern: move key, dtype: t.dtype.clone(), shape: shape.clone() })
+    }
+    if groups[pos].dtype != t.dtype { groups[pos].dtype = "mixed" }
+    if groups[pos].shape != shape { groups[pos].shape = "(varies)" }
+    let elements: u64 = 1
+    for n in t.shape { elements *= n }
+    groups[pos].elements += elements
+    groups[pos].count += 1
+}
+
+struct Total { label: str, value: u64 }
+
+fn add(mut totals: Vec<Total>, label: str, value: u64) {
+    for i in 0..totals.len() {
+        if totals[i].label == label { totals[i].value += value; return }
+    }
+    totals.push(Total { label: label.clone(), value })
+}
+
+fn summary(fd: std.os.Fd, tensors: [h3file.Tensor]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let groups = Vec.new<Group>()
+    let positions = Map.new<str,u64>()
+    let quant = Vec.new<Total>()
+    let bytes = Vec.new<Total>()
+    for t in tensors {
+        accumulate(mut groups, mut positions, t)
+        add(mut bytes, t.dtype, t.length)
+        if t.dtype == "U8" && t.name.ends_with(".comfy_quant") {
+            let data = std.bytes.Bytes.new()
+            if t.length > 100000000 || std.sys.Fs.read_at(fd, t.offset, t.length, mut data)? != t.length {
+                fail std.Malformed { at: t.offset }
+            }
+            let text = data.to_str()?
+            add(mut quant, describe(text) ?? text.clone(), 1)
+        }
+    }
+    line("count  dtype    shape                     elements  pattern")?
+    for g in groups {
+        let count = pad("${g.count}", 5, true)
+        line("$count  ${pad(g.dtype,8,false)} ${pad(g.shape,24,false)} ${pad(format_elements(g.elements),9,true)}  ${g.pattern}")?
+    }
+    if !quant.is_empty() {
+        line("\nquantization (comfy_quant)")?
+        for q in quant {
+            let count = pad("${q.value}", 5, true)
+            line("$count  ${q.label}")?
+        }
+    }
+    line("\nbytes by dtype")?
+    bytes.sort_by(|a,b| std.Ord.cmp(b.value,a.value))
+    for b in bytes { line("${pad(b.label,8,true)}  ${format_bytes(b.value)}")? }
+}
+
+fn inspect(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    let path = ""
+    let all = false
+    for arg in args {
+        if arg == "--all" { all = true }
+        else if path.is_empty() && !arg.starts_with("--") { path = arg.clone() }
+        else { fail h3graph.Problem { message: "unexpected inspect argument $arg" } }
+    }
+    if path.is_empty() { fail h3graph.Problem { message: "inspect requires a safetensors path" } }
+    let fd = std.sys.Fs.open(path, .Read) ?? fail h3graph.Problem { message: "cannot open $path" }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let size = std.sys.Fs.size(fd)?
+    let buf = std.bytes.Bytes.new()
+    if size < 8 || std.sys.Fs.read_at(fd, 0, 8, mut buf)? != 8 { fail std.Malformed { at: 0 } }
+    let n = std.bytes.load_u64_le(buf.view_of(), 0)
+    if n > size - 8 || n > 100000000 { fail std.Malformed { at: 0 } }
+    buf.clear()
+    if std.sys.Fs.read_at(fd, 8, n, mut buf)? != n { fail std.Malformed { at: 8 } }
+    let file = h3file.parse(buf.to_str()?, 8+n, size)?
+    line("file      $path")?
+    line("size      ${format_count(size)} bytes (${format_bytes(size)})")?
+    line("header    ${format_count(n)} bytes")?
+    line("tensors   ${format_count(file.tensors.len())}")?
+    for (key, value) in file.metadata { line("metadata  $key: ${truncate(value,160)}")? }
+    line("")?
+    if all {
+        for t in file.tensors { line("${pad(t.dtype,8,false)} ${pad(format_shape(t.shape),24,false)} ${t.name}")? }
+    } else { summary(fd, file.tensors)? }
+}

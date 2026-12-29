@@ -1,0 +1,924 @@
+namespace h3net
+
+priv fn fixture_checkpoint() -> h3wire.Checkpoint {
+    h3wire.Checkpoint { role: "fixture", digest: 77 }
+}
+
+priv fn fixture_session() -> h3wire.OpenSession {
+    h3wire.OpenSession {
+        checkpoint: fixture_checkpoint(), ranks: 1, rank: 0, video_shape: [1, 1, 1, 1],
+        audio_shape: [0, 0, 0], context_shape: [1, 1], shift_video: 1.0, shift_audio: 1.0,
+        steps: 1, sparse: h3wire.SparseSettings { method: 0, tau: 0.0, vsa_sparsity: 0.0, start_fraction: 0.0, min_tokens: 0 },
+        precision: 0, conditions: [], adapters: [], shard: [], run: 1, processes: [0],
+    }
+}
+
+priv fn fixture_region(kind: u32, bytes: u64) -> h3wire.RemoteRegion {
+    h3wire.RemoteRegion { owner: 0, kind, peer: 0, address: 0, bytes, keys: [] }
+}
+
+priv fn fixture_offer() -> h3wire.SessionReady {
+    h3wire.SessionReady { listen_port: 40123, regions: [fixture_region(6, 56), fixture_region(7, 28)] }
+}
+
+priv fn fixture_table() -> h3wire.SessionTable {
+    h3wire.SessionTable { listens: [h3wire.PeerListen { rank: 0, address: "127.0.0.1:40123" }], regions: fixture_offer().regions }
+}
+
+priv layer Fixture(closes: std.sync.Channel<bool>, card: u32, cards: u32): Model {
+    fn select(device: u32, consistent: bool) -> h3wire.Welcome fails { Remote } {
+        if device != card || !consistent { fail Remote { message: "invalid selection" } }
+        h3wire.Welcome {
+            backend: h3wire.BACKEND_METAL, device: "fixture", memory_bytes: 0,
+            capabilities: 15, transports: h3wire.TRANSPORT_TCP | h3wire.TRANSPORT_RDMA, speed: .None,
+            checkpoints: [fixture_checkpoint()], rdma: [], protocol: h3wire.PROTOCOL,
+            devices: cards, card, process: 0,
+        }
+    }
+    fn prepare(checkpoint: h3wire.Checkpoint) { assert checkpoint.digest == 77 }
+    fn encode_text(request: h3wire.EncodeText) -> Output<h3wire.TextStates> fails { Remote } {
+        if request.ids.len() == 0 { fail Remote { message: "empty prompt" } }
+        Output { value: h3wire.TextStates { tokens: 1, hidden: 1 }, payload: [0, 0, 128, 63] }
+    }
+    fn decode_audio(request: h3wire.DecodeAudio, latent: [u8]) -> Output<h3wire.Samples> {
+        assert request.checkpoint.digest == 77 && latent[2] == 128
+        Output { value: h3wire.Samples { shape: [1] }, payload: [0, 0, 0, 64] }
+    }
+    fn decode_video(request: h3wire.DecodeVideo, latent: [u8]) -> Vec<u8> {
+        if request.chunk == 8 { return [1,2,3,4,5,6,7] }
+        if request.chunk == 9 { return [] }
+        if request.chunk == 10 { return Vec.zeroed_u8(1024) }
+        assert request.chunk == 7 && latent[3] == 63
+        [7, 8, 9]
+    }
+    fn decode_whole(request: h3wire.DecodeVideo, latent: [u8]) -> Output<h3wire.Frames> {
+        assert request.chunk == 7 && latent[3] == 63
+        Output { value: h3wire.Frames { frames: 1, height: 2, width: 2 }, payload: [1, 2, 3, 4, 5, 6] }
+    }
+    fn open(request: h3wire.OpenSession, context: [u8]) -> Vec<h3wire.PeerLink> {
+        assert request.rank == 0 && context[4] == 1
+        if request.ranks == 2 { return [h3wire.PeerLink { peer: 1, addresses: [[10;26],[11;26]] }] }
+        []
+    }
+    fn connect(peers: [h3wire.PeerLink]) -> h3wire.SessionReady fails { Remote } {
+        let offer = fixture_offer()
+        if peers.is_empty() { return offer }
+        assert peers.len() == 1 && peers[0].peer == 1 && peers[0].addresses.len() == 2
+        assert peers[0].addresses[1][0] == 32
+        match peers[0].addresses[0][0] {
+            30 => fail Remote { message: "fixture refused link" }
+            31 => return offer
+            33 => {
+                for i in 0..offer.regions.len() {
+                    offer.regions[i].address = 4096*(i+1)
+                    offer.regions[i].keys = [101,102]
+                }
+            }
+            _ => fail Remote { message: "unexpected link" }
+        }
+        offer
+    }
+    fn join(table: h3wire.SessionTable) fails { Remote } {
+        let got = h3wire.encode_session_table(table) ?? fail Remote { message: "bad table" }
+        let sent = h3wire.encode_session_table(fixture_table()) ?? fail Remote { message: "bad table" }
+        assert got == sent
+    }
+    fn step(request: h3wire.StepShard, latents: [u8]) -> Output<h3wire.VelocityPart> {
+        assert request.step == 0 && latents[3] == 63
+        Output {
+            value: h3wire.VelocityPart { first_row: 0, last_row: 1, video_values: 1, audio_values: 0 },
+            payload: [0, 0, 0, 64],
+        }
+    }
+    fn close() { assert closes.try_send(true).is_ok() }
+}
+
+priv fn local(port: u16) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+}
+
+priv fn greeting(token: str) -> h3wire.Hello {
+    h3wire.Hello { leader: "test", token: token.clone(), rdma: [], protocol: h3wire.PROTOCOL, consistent: true, device: 0 }
+}
+
+priv fn exercise(address: std.sys.SocketAddr) needs { Requests, std.sys.Net, std.sys.Clock } fails { Remote, std.Malformed, std.sys.IoError } {
+    let w = connect(address, greeting("test"), 16777216)?
+    defer disconnect(move w)?
+    assert w.welcome.device == "fixture"
+    let _ = ping(mut w)?
+    assert bandwidth(mut w, 4194305)? > 0.0
+    prepare(mut w, fixture_checkpoint())?
+    let refused = try {
+        let _ = encode_text(mut w, h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [] })?
+        false
+    } catch {
+        Remote { message } => message == "empty prompt",
+        _ => ?,
+    }
+    assert refused
+    let text = encode_text(mut w, h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [42] })?
+    let latent = text.body[text.position..]
+    let audio = decode_audio(mut w, h3wire.DecodeAudio { checkpoint: fixture_checkpoint(), shape: [1, 1, 1] }, latent)?
+    assert audio.body[audio.position + 3] == 64
+    let video = h3wire.DecodeVideo {
+        checkpoint: fixture_checkpoint(), chunk: 7, tile_size: 0, tile_overlap: 0, shape: [1, 1, 1, 1], hand_over: false,
+    }
+    let canvas = decode_video(mut w, video, latent)?
+    assert canvas.body[canvas.position] == 7
+    let frames = decode_whole(mut w, video, latent)?
+    assert frames.body[frames.position + 5] == 6
+    let open = fixture_session()
+    open_session(mut w, open, [0, 0, 128, 63, 1])?
+    exchange_links(mut w)?
+    assert h3wire.encode_session_ready(ready(mut w)?)? == h3wire.encode_session_ready(fixture_offer())?
+    send_table(mut w, fixture_table())?
+    step_shard(mut w, h3wire.StepShard { step: 0, sigma: 1.0 }, latent)?
+    let part = velocity(mut w)?
+    assert part.body[part.position + 3] == 64
+    close_session(mut w)?
+    let _ = ping(mut w)?
+}
+
+test "TCP leader and worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Timed(HANDSHAKE_NS,OPERATION_NS) } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let address = local(std.sys.Net.local_port(listener)?)
+        scope {
+            let client = fork { let ok: Option<()> = try exercise(address); ok.is_some() }
+            let closes = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move closes)
+            provide { h3rdma.Native, Fixture(closes,0,1) } {
+                let served: Option<()> = try serve_one(listener, "test", 16777216)
+                assert served.is_some()
+            }
+            assert std.tasks.Task.join_ok(move client)
+        }
+    }
+}
+
+test "TCP peer join and writes" {
+    provide { std.sys.Host } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let sender = dial_peer(local(std.sys.Net.local_port(listener)?), 0, "test")?
+        defer std.sys.Net.close(move sender)?
+        let receiver = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move receiver)?
+        assert identify_peer(receiver, 1, "test")? == 0
+        let write = h3wire.ShardWrite { to: 1, kind: 3, peer: 0, offset: 7, bytes: 2, last: 1 }
+        send_write(sender, write, [11, 22], 100)?
+        let got = receive_write(receiver, 1, 100)?
+        assert got.value.offset == 7 && got.body[got.position + 1] == 22
+    }
+}
+
+priv fn stream_rows(address: std.sys.SocketAddr, write: h3wire.ShardWrite)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(address, .None)?
+    defer std.sys.Net.close(move fd)?
+    let data = Vec.zeroed_u8(write.bytes)
+    data[0] = 13
+    data[data.len()-1] = 29
+    send_write(fd, write, data, BODY_LIMIT)?
+    send(fd, .Ready, 0, [], [], CONTROL_LIMIT)?
+}
+
+priv fn accept_rows(listener: std.os.Fd, write: h3wire.ShardWrite)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, Remote } {
+    let receiver = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close(move receiver)?
+    let out = std.bytes.Bytes.with_capacity(write.offset + write.bytes)
+    out.push_bytes([7,8,9])
+    receive_write_into(receiver,write,mut out)?
+    let rows = out.into_vec()
+    assert rows.len() == 3 + write.bytes
+    assert rows[0] == 7 && rows[2] == 9 && rows[3] == 13 && rows[rows.len()-1] == 29
+    assert expect(receiver, .Ready, 0, 0)?.is_empty()
+}
+
+test "a planned write appends past one read chunk and stops before the next frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let address = local(std.sys.Net.local_port(listener)?)
+        let write = h3wire.ShardWrite { to: 2, kind: 6, peer: 0, offset: 3, bytes: 4194307, last: 0 }
+        scope {
+            let client = fork { let ok: Option<()> = try stream_rows(address,write); ok.is_some() }
+            let received: Option<()> = try accept_rows(listener,write)
+            assert std.tasks.Task.join_ok(move client)
+            assert received.is_some()
+        }
+    }
+}
+
+test "packed writes preserve wire offsets across registered rows" {
+    provide { std.sys.Host } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let sender = std.sys.Net.connect(local(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close(move sender)?
+        let receiver = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move receiver)?
+        let wanted = h3wire.ShardWrite { to: 2, kind: 6, peer: 0, offset: 13, bytes: 2, last: 0 }
+        send_write(sender,wanted,[8,9],100)?
+        std.sys.Net.shutdown_write(sender)?
+        let out = std.bytes.Bytes.new()
+        out.push_bytes([5,6,7])
+        for skipped in [0u64,9,11,14,std.u64.MAX] {
+            let wrong: Option<()> = try receive_write_after(receiver,wanted,skipped,mut out)
+            assert wrong.is_none()
+        }
+        receive_write_after(receiver,wanted,10,mut out)?
+        assert out.into_vec() == [5,6,7,8,9]
+    }
+}
+
+test "a mismatched write leaves the destination and payload untouched" {
+    provide { std.sys.Host } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let sender = std.sys.Net.connect(local(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close(move sender)?
+        let receiver = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move receiver)?
+        let wanted = h3wire.ShardWrite { to: 2, kind: 6, peer: 0, offset: 2, bytes: 2, last: 0 }
+        let other = wanted
+        other.kind = 7
+        send_write(sender, other, [11,22], 100)?
+        std.sys.Net.shutdown_write(sender)?
+        let out = std.bytes.Bytes.new()
+        out.push_bytes([88,99])
+        let invalid = wanted
+        invalid.last = 2
+        let ignored: Option<()> = try receive_write_into(receiver,invalid,mut out)
+        assert ignored.is_none()
+        let rejected = try {
+            receive_write_into(receiver,wanted,mut out)?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        assert out.into_vec() == [88,99]
+        assert read_bytes(receiver,2,false)? == [11,22]
+    }
+}
+
+test "TCP refuses wrong token, wrong protocol and unauthenticated ping" {
+    let closes = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move closes)
+    provide { h3rdma.Native, std.sys.Host, Fixture(closes,0,1) } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        for i in 0..3 {
+            let client = std.sys.Net.connect(local(std.sys.Net.local_port(listener)?), .None)?
+            defer std.sys.Net.close(move client)?
+            if i == 2 {
+                send(client, .Ping, 45, [], [], 100)?
+            } else {
+                let hello = greeting(if i == 0 { "wrong" } else { "test" })
+                if i == 1 { hello.protocol = 4 }
+                send(client, .Hello, 45, h3wire.encode_hello(hello)?, [], 100)?
+            }
+            serve_one(listener, "test", 100)?
+            let rejected = try {
+                let _ = expect(client, .Welcome, 45, 100)?
+                false
+            } catch {
+                Remote { message } => message.len() > 0,
+                _ => ?,
+            }
+            assert rejected
+        }
+    }
+}
+
+test "TCP rejects mismatched replies, oversized headers and short bodies" {
+    provide { std.sys.Host } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        for i in 0..3 {
+            let client = std.sys.Net.connect(local(std.sys.Net.local_port(listener)?), .None)?
+            defer std.sys.Net.close(move client)?
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close(move peer)?
+            let header = h3wire.Header { kind: .Pong, request: if i == 0 { 3 } else { 2 }, length: if i == 1 { 1000 } else { 2 } }
+            let bytes = h3wire.encode_header(header)
+            std.sys.Net.send(peer, bytes[..5])?
+            std.sys.Net.send(peer, bytes[5..])?
+            std.sys.Net.send(peer, [1])?
+            if i != 2 { std.sys.Net.send(peer, [2])? }
+            std.sys.Net.shutdown_write(peer)?
+            let rejected = try {
+                let _ = expect(client, .Pong, 2, 10)?
+                false
+            } catch {
+                std.Malformed { at } => at == if i == 2 { 1 } else { 0 },
+                _ => ?,
+            }
+            assert rejected
+        }
+    }
+}
+
+test "a TCP rank offers its own regions without remote memory" {
+    check_offer(fixture_offer(), 0, 0)?
+    assert (try check_offer(fixture_offer(), 1, 0)).is_err()
+    for i in 0..3 {
+        let offer = fixture_offer()
+        match i {
+            0 => { offer.listen_port = 65536 }
+            1 => { offer.regions[1].address = 4096 }
+            _ => { offer.regions[1].keys.push(7) }
+        }
+        assert (try check_offer(offer, 0, 0)).is_err()
+    }
+}
+
+test "only reciprocal paths may advertise registered regions" {
+    let peer = h3wire.PeerLink { peer: 1, addresses: [[0;26],[1;26]] }
+    let counts = path_counts([peer.clone()],0,3)?
+    assert counts == [0,2,0]
+    assert paired_paths(counts,[0,2,1])? == 2
+    assert paired_paths(counts,[0,0,1])? == 0
+    assert (try paired_paths(counts,[0,1,0])).is_err()
+    assert (try path_counts([peer.clone(),peer.clone()],0,3)).is_err()
+    assert (try path_counts([peer.clone()],1,3)).is_err()
+    assert (try path_counts([peer.clone()],0,1)).is_err()
+    let offer = fixture_offer()
+    for i in 0..offer.regions.len() {
+        offer.regions[i].address = 4096*(i+1)
+        offer.regions[i].keys = [40,41]
+    }
+    check_offer(offer,0,2)?
+    assert (try check_offer(offer,0,0)).is_err()
+    assert (try check_offer(offer,0,1)).is_err()
+    offer.regions[0].address = std.u64.MAX
+    assert (try check_offer(offer,0,2)).is_err()
+}
+
+test "tensor lengths cannot wrap" {
+    let states = h3wire.TextStates { tokens: std.u64.MAX, hidden: 2 }
+    assert (try states_size(states)) is .Err(_)
+    let frames = h3wire.Frames { frames: std.u32.MAX, height: 65536, width: 65536 }
+    assert (try frames_size(frames)) is .Err(_)
+    let part = h3wire.VelocityPart { first_row: 0, last_row: 1, video_values: std.u64.MAX, audio_values: 1 }
+    assert (try velocity_size(part)) is .Err(_)
+}
+
+priv fn rejection(fd: std.os.Fd, id: u64) -> str needs { Requests } fails { std.sys.IoError, std.Malformed } {
+    try {
+        let _ = Requests.read(fd, .Error, id, CONTROL_LIMIT)?
+        ""
+    } catch {
+        Remote { message } => message,
+        _ => ?,
+    }
+}
+
+priv fn peer_offers(address: std.sys.SocketAddr, closes: std.sync.Channel<bool>)
+    needs { Requests, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Remote, std.Malformed, std.sys.IoError } {
+    let session = fixture_session()
+    session.ranks = 2
+    session.processes = [1,2]
+    // Each failure must release the slot before the next client opens it.
+    for variant in [29u8,30,31,32,33] {
+        let w = connect(address,greeting("test"),16777216)?
+        defer disconnect(move w)?
+        open_session(mut w,session,[0,0,128,63,1])?
+        let links = receive_links(mut w)?
+        assert links.len() == 1 && links[0].peer == 1
+        assert links[0].addresses == [[10;26],[11;26]]
+        let reply = h3wire.PeerLink { peer: 1, addresses: [[variant;26],[32;26]] }
+        if variant == 29 { reply.addresses = [[29;26]] }
+        send_links(mut w,if variant == 32 { [] } else { [reply] })?
+        if variant <= 31 {
+            if variant == 30 { assert rejection(w.fd,0)? == "fixture refused link" }
+            wait_socket(w.fd,.Readable,expires(HANDSHAKE_NS))?
+            assert read_bytes(w.fd,1,true)?.is_empty()
+        } else {
+            let offer = ready(mut w)?
+            assert offer.regions.len() == 2
+            for r in offer.regions {
+                if variant == 32 { assert r.address == 0 && r.keys.is_empty() }
+                else { assert r.address != 0 && r.keys == [101,102] }
+            }
+            send_table(mut w,fixture_table())?
+            close_session(mut w)?
+            let _ = ping(mut w)?
+        }
+        assert closes.try_recv().is_ok()
+        assert closes.try_recv().is_err()
+    }
+}
+
+priv fn multiplex(address: std.sys.SocketAddr, cancel: std.tasks.CancelToken, closes: std.sync.Channel<bool>) needs { Requests, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Remote, std.Malformed, std.sys.IoError } {
+    let idle = connect(address, greeting("test"), 16777216)?
+    defer disconnect(move idle)?
+    let bad = std.sys.Net.connect(address, .None)?
+    defer std.sys.Net.close(move bad)?
+    std.sys.Net.set_nonblocking(bad,true)?
+    Requests.write(bad, .Hello, 1, h3wire.encode_hello(greeting("wrong"))?, [], CONTROL_LIMIT)?
+    assert rejection(bad, 1)? == "the token does not match"
+    exercise(address)?
+    assert closes.try_recv().is_ok()
+    peer_offers(address,closes)?
+    let other = connect(address, greeting("test"), 16777216)?
+    defer disconnect(move other)?
+    let prompt = h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [42] }
+    let empty = h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [] }
+    Requests.write(idle.fd, .EncodeText, 2, h3wire.encode_encode_text(prompt)?, [], CONTROL_LIMIT)?
+    Requests.write(other.fd, .EncodeText, 2, h3wire.encode_encode_text(empty)?, [], CONTROL_LIMIT)?
+    assert rejection(other.fd, 2)? == "empty prompt"
+    let states = Requests.read(idle.fd, .TextStates, 2, CONTROL_LIMIT)?
+    assert h3wire.decode_text_states(states)?.value.tokens == 1
+    for i in 0..2 {
+        let owner = connect(address, greeting("test"), 16777216)?
+        defer disconnect(move owner)?
+        open_session(mut owner, fixture_session(), [0, 0, 128, 63, 1])?
+        exchange_links(mut owner)?
+        let _ = ready(mut owner)?
+        if i == 0 {
+            open_session(mut other, fixture_session(), [0, 0, 128, 63, 1])?
+            assert rejection(other.fd, 0)? == "shard session already active"
+            assert closes.try_recv().is_err()
+            Requests.write(owner.fd, .Ping, 0, [], [], CONTROL_LIMIT)?
+        } else {
+            std.sys.Net.shutdown_write(owner.fd)?
+        }
+        wait_socket(owner.fd,.Readable,expires(HANDSHAKE_NS))?
+        assert read_bytes(owner.fd, 1, true)?.is_empty()
+        assert closes.try_recv().is_ok()
+    }
+    open_session(mut idle, fixture_session(), [0, 0, 128, 63, 1])?
+    exchange_links(mut idle)?
+    let _ = ready(mut idle)?
+    cancel.cancel()
+}
+
+test "TCP multiplexes idle clients and closes only the owning session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Timed(HANDSHAKE_NS,OPERATION_NS) } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let address = local(std.sys.Net.local_port(listener)?)
+        let closes = std.sync.Channel.new<bool>(4)
+        defer std.sync.Channel.release(move closes)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let client = fork {
+                defer cancel.cancel()
+                let ok: Option<()> = try multiplex(address, cancel, closes)
+                ok.is_some()
+            }
+            provide { h3rdma.Native, Fixture(closes,0,1) } {
+                let served: Option<()> = try serve_many(listener, "test", 16777216)
+                assert served.is_none()
+            }
+            assert std.tasks.Task.join_ok(move client)
+            assert closes.try_recv().is_ok()
+            assert closes.try_recv().is_err()
+        }
+    }
+}
+
+priv fn advance(seconds: i64) needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.Duration { ns: seconds * 1000000000 }) ?? return
+}
+
+priv fn timed_requests() needs { Model, std.tasks.Tasks } fails { Remote } {
+    let prompt = h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [42] }
+    advance(100)
+    let _ = Model.encode_text(prompt)?
+    advance(20)
+    let _ = Model.select(0, true)?
+    advance(10)
+    Model.prepare(fixture_checkpoint())
+    advance(10)
+    let empty = h3wire.EncodeText { checkpoint: fixture_checkpoint(), ids: [] }
+    assert (try Model.encode_text(empty)).is_err()
+    advance(30)
+    let _ = Model.encode_text(prompt)?
+    advance(5)
+    let _ = Model.open(fixture_session(), [0, 0, 128, 63, 1])?
+    advance(120)
+    Model.close()
+    advance(40)
+    let _ = Model.encode_text(prompt)?
+    advance(200)
+}
+
+priv layer ObserveExpiry(events: std.sync.Channel<u64>, start: u64): Residency needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn unload() { assert events.try_send((std.sys.Clock.now() - start) / 1000000000).is_ok() }
+}
+
+test "idle expiry ignores probes and waits for shard ownership to end" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        for timeout in [0u64, 60] {
+            let calls = std.sync.Channel.new<Call>(6)
+            defer std.sync.Channel.close_drain(move calls) { move call => abandon(move call) }
+            let closes = std.sync.Channel.new<bool>(2)
+            defer std.sync.Channel.release(move closes)
+            let events = std.sync.Channel.new<u64>(2)
+            defer std.sync.Channel.release(move events)
+            scope {
+                let cancel = std.tasks.scope_token()
+                let client = fork {
+                    defer std.sync.Channel.close(calls)
+                    provide { Proxy(calls, 1) } { (try timed_requests()).is_ok() }
+                }
+                let start = std.sys.Clock.now()
+                provide { Fixture(closes,0,1), ObserveExpiry(events,start) } {
+                    serve_calls(calls, cancel, timeout * 1000000000)
+                }
+                assert std.tasks.Task.join_ok(move client)
+            }
+            assert closes.try_recv().is_ok() && closes.try_recv().is_err()
+            if timeout != 0 {
+                assert events.try_recv() is .Ok(160)
+                assert events.try_recv() is .Ok(395)
+            }
+            assert events.try_recv().is_err()
+        }
+    }
+}
+
+priv fn test_link(peer: u32, mark: u8) -> h3wire.PeerLink {
+    h3wire.PeerLink { peer, addresses: [[mark;26],[mark+1;26]] }
+}
+
+test "a link has one distinct destination in the session" {
+    let inbox = Vec.filled<Vec<h3wire.PeerLink>>(3, [])
+    let empty = h3wire.PeerLink { peer: 2, addresses: [] }
+    assert (try route_links(mut inbox, 1, [empty])).is_err()
+    assert (try route_links(mut inbox, 0, [test_link(3,1)])).is_err()
+    assert (try route_links(mut inbox, 1, [test_link(1,1)])).is_err()
+    assert (try route_links(mut inbox, 0, [test_link(1,1),test_link(1,2)])).is_err()
+}
+
+test "links retain sender order independently of destination order" {
+    let inbox = Vec.filled<Vec<h3wire.PeerLink>>(4, [])
+    route_links(mut inbox,0,[test_link(3,12),test_link(1,2)])?
+    route_links(mut inbox,1,[])?
+    route_links(mut inbox,2,[test_link(0,4),test_link(3,8)])?
+    assert h3wire.encode_peer_links(inbox[3])? == h3wire.encode_peer_links([test_link(0,12),test_link(2,8)])?
+    assert inbox[2].is_empty()
+    assert (try route_links(mut inbox,3,[test_link(0,1),test_link(1,2),test_link(0,3)])).is_err()
+}
+
+layer LocalRoute: Route {
+    fn local_address(fd: std.os.Fd) -> std.sys.SocketAddr { local(0) }
+}
+
+priv fn relay_worker(move fd: std.os.Fd, addr: std.sys.SocketAddr, phase: Phase) -> Worker {
+    Worker {
+        fd: move fd, address: addr, phase, request: 1, limit: 1024, step_bytes: 4,
+        welcome: h3wire.Welcome {
+            backend: h3wire.BACKEND_CUDA, device: "fixture", memory_bytes: 0,
+            capabilities: 15, transports: h3wire.TRANSPORT_TCP, speed: .None,
+            checkpoints: [], rdma: [], protocol: h3wire.PROTOCOL,
+            devices: 1, card: 0, process: 0,
+        }
+    }
+}
+
+test "a TCP leader relays address lists between workers and preserves the empty offer" {
+    provide { std.sys.Host, LocalRoute, std.tasks.PoolTasks, Timed(HANDSHAKE_NS,OPERATION_NS) } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let addr = local(std.sys.Net.local_port(listener)?)
+        let workers = Vec.new_linear<Worker>()
+        defer workers.drain_with({ move w => disconnect(move w) ?? () })
+        let remote = Vec.new_linear<std.os.Fd>()
+        defer remote.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+        for _ in 0..3 {
+            let fd = std.sys.Net.connect(addr, .None)?
+            workers.push_linear(relay_worker(move fd,addr,.Links))
+            remote.push_linear(std.sys.Net.accept(listener)?)
+        }
+        let mine: Vec<Vec<h3wire.PeerLink>> = [[test_link(2,7)],[],[test_link(0,9),test_link(1,13)]]
+        for i in 0..3 {
+            send(remote[i], .SessionLinks, 0, h3wire.encode_peer_links(mine[i])?, [], CONTROL_LIMIT)?
+        }
+        relay_links(mut workers)?
+        let expected = [test_link(2,9),test_link(2,13),test_link(0,7)]
+        for i in 0..3 {
+            assert workers[i].phase == .Ready
+            let received = expect(remote[i], .SessionLinks, 0, CONTROL_LIMIT)?
+            assert received == h3wire.encode_peer_links([expected[i].clone()])?
+            let item = h3wire.RemoteRegion { owner: i.to_u32(), kind: 1, peer: 0, address: 4096, bytes: 32, keys: [3,4] }
+            let info = h3wire.SessionReady { listen_port: 8000 + i.to_u32(), regions: [item] }
+            send(remote[i], .SessionReady, 0, h3wire.encode_session_ready(info)?, [], CONTROL_LIMIT)?
+        }
+        relay_regions(mut workers)?
+        for i in 0..3 {
+            let reply = expect(remote[i], .SessionReady, 0, CONTROL_LIMIT)?
+            let table = h3wire.decode_session_table(reply)?
+            assert table.value.listens.len() == 2 && table.position == reply.len()
+            assert table.value.regions.len() == 3 && reply == h3wire.encode_session_table(table.value)?
+            for j in 0..3 {
+                assert table.value.regions[j].owner.to_u64() == j
+                assert table.value.regions[j].keys == [3,4]
+            }
+            for item in table.value.listens {
+                let port = 8000 + item.rank
+                assert item.rank.to_u64() != i && item.address == "127.0.0.1:$port"
+            }
+        }
+    }
+}
+
+test "loopback listeners are named from each recipient's network" {
+    let workers = [std.sys.SocketAddr.parse("127.1.2.3:1000")?,std.sys.SocketAddr.parse("192.0.2.20:2000")?,local(0)]
+    let first = peer_listens(workers,0,local(100))
+    assert first.len() == 1 && first[0].address == "192.0.2.20:2000"
+    let source = std.sys.SocketAddr.parse("192.0.2.12:100")?
+    let second = peer_listens(workers,1,source)
+    assert second.len() == 1 && second[0].address == "192.0.2.20:2000"
+    let caller = peer_listens([workers[1],workers[0]],0,source)
+    assert caller.len() == 2 && caller[1].address == "192.0.2.12:1000"
+    let v6 = peer_listens([std.sys.SocketAddr.parse("[2001:db8::8]:0")?,std.sys.SocketAddr.localhost_v6(12)],0,std.sys.SocketAddr.parse("[2001:db8::7]:100")?)
+    assert v6.len() == 1 && v6[0].address == "[2001:db8::7]:12"
+}
+
+test "another loopback rank dials the listener's own address" {
+    let peers = [std.sys.SocketAddr.parse("127.0.0.2:9090")?,std.sys.SocketAddr.localhost_v6(8080),local(0)]
+    let out = peer_listens(peers,2,local(123))
+    assert out.len() == 2
+    assert out[0].address == "127.0.0.2:9090"
+    assert out[1].address == "[::1]:8080"
+    assert canonical(std.sys.SocketAddr.parse("[::ffff:7f00:1]:12")?) == local(12)
+    assert !loopback(canonical(std.sys.SocketAddr.parse("[::ffff:c000:201]:12")?))
+}
+
+test "the remote rank only needs the address family of listeners it dials" {
+    let v4 = std.sys.SocketAddr.parse("192.0.2.5:987")?
+    let v6 = std.sys.SocketAddr.parse("[2001:db8::7]:123")?
+    let peers = [std.sys.SocketAddr.localhost_v6(100),v4,local(123)]
+    let flags = [listener_flags(peers[0]),0u32,listener_flags(std.sys.SocketAddr.unspecified(0))]
+    check_route(peers,flags,1,v4)?
+    assert (try check_route(peers,flags,1,v6)).is_err()
+    check_route(peers,flags,2,v6)?
+    assert (try check_route([v6,peers[0]],[0,listener_flags(peers[0])],0,v6)).is_err()
+    assert (try check_route([v4,peers[2]],[0,listener_flags(peers[2])],0,v4)).is_err()
+}
+
+test "the leader refuses unrepresentable ports and regions belonging to another rank" {
+    provide { std.sys.Host, LocalRoute, std.tasks.PoolTasks, Timed(HANDSHAKE_NS,OPERATION_NS) } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = local(std.sys.Net.local_port(listener)?)
+        for port in [65536u32,8123u32] {
+            let workers = Vec.new_linear<Worker>()
+            defer workers.drain_with({ move w => disconnect(move w) ?? () })
+            let fd = std.sys.Net.connect(addr,.None)?
+            workers.push_linear(relay_worker(move fd,addr,.Ready))
+            let remote = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move remote)
+            let info = fixture_offer()
+            info.listen_port = port
+            if port == 8123 { info.regions[0].owner = 1 }
+            send(remote,.SessionReady,0,h3wire.encode_session_ready(info)?,[],CONTROL_LIMIT)?
+            let rejected = try {
+                relay_regions(mut workers)?
+                false
+            } catch {
+                std.Malformed { .. } => true
+                _ => ?
+            }
+            assert rejected
+        }
+    }
+}
+
+test "a remote caller cannot receive a table pointing at a loopback-only listener" {
+    provide { std.sys.Host, LocalRoute, std.tasks.PoolTasks, Timed(HANDSHAKE_NS,OPERATION_NS) } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = local(std.sys.Net.local_port(listener)?)
+        let workers = Vec.new_linear<Worker>()
+        defer workers.drain_with({ move w => disconnect(move w) ?? () })
+        let sockets = Vec.new_linear<std.os.Fd>()
+        defer sockets.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+        for endpoint in [std.sys.SocketAddr.parse("192.0.2.20:7833")?,addr] {
+            let fd = std.sys.Net.connect(addr,.None)?
+            let w = relay_worker(move fd,endpoint,.Ready)
+            w.welcome.capabilities = w.welcome.capabilities | listener_flags(endpoint)
+            workers.push_linear(move w)
+            let peer = std.sys.Net.accept(listener)?
+            errdefer std.sys.Net.close_quiet(move peer)
+            let info = h3wire.SessionReady { listen_port: 8123, regions: [] }
+            send(peer,.SessionReady,0,h3wire.encode_session_ready(info)?,[],CONTROL_LIMIT)?
+            sockets.push_linear(move peer)
+        }
+        let refused = try {
+            relay_regions(mut workers)?
+            false
+        } catch {
+            Remote { message } => message.contains("loopback-only rank 1")
+            _ => ?
+        }
+        assert refused
+        assert workers[0].phase == .Table && workers[1].phase == .Table
+    }
+}
+
+test "device topology routes interleaved calls and resets a reused connection" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let d = Dispatchers.new(2)
+        defer Dispatchers.release(move d)
+        let incoming = std.sync.Channel.new<Call>(6)
+        defer std.sync.Channel.close_drain(move incoming) { move call => abandon(move call) }
+        let replies = std.sync.Channel.new<Answer>(1)
+        defer std.sync.Channel.release(move replies)
+        for (slot,op) in [(1u64,Operation.Select { device: 1, consistent: false }),
+            (2,.Select { device: 0, consistent: true }), (1,.Close), (2,.Close),
+            (1,.Select { device: 0, consistent: false }), (3,.Select { device: 2, consistent: false })] {
+            let call = Call { slot,op: op.clone(),reply: replies.sink() }
+            if incoming.send(move call) is .Err(e) {
+                match move e { .Closed { item } => abandon(move item), .Full { item } => abandon(move item) }
+                assert false
+            }
+        }
+        std.sync.Channel.close(incoming)
+        route_calls(d,incoming)
+        assert replies.recv()? is .Error(_)
+        for (i,expected) in [(0u64,2u64),(1,1)] {
+            let first = d.queues[i].recv()?
+            defer abandon(move first)
+            assert first.slot == expected && first.op is .Select { .. }
+            let second = d.queues[i].recv()?
+            defer abandon(move second)
+            assert second.slot == expected && second.op is .Close
+        }
+        let reused = d.queues[0].recv()?
+        defer abandon(move reused)
+        assert reused.slot == 1 && reused.op is .Select { .. }
+    }
+}
+
+priv fn slots_in_use(address: std.sys.SocketAddr, cancel: std.tasks.CancelToken)
+    needs { Requests, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Remote } {
+    let peers = Vec.new_linear<Worker>()
+    defer peers.drain_with({ move peer => disconnect(move peer) ?? () })
+    for i in 0..CONNECTIONS {
+        let hello = greeting("test")
+        hello.device = (i%2).to_u32()
+        let w = connect(address,hello,16777216)?
+        errdefer disconnect(move w) ?? ()
+        assert w.welcome.card == hello.device && w.welcome.devices == 2
+        if i < 2 {
+            open_session(mut w,fixture_session(),[0,0,128,63,1])?
+            exchange_links(mut w)?
+            let _ = ready(mut w)?
+        }
+        peers.push_linear(move w)
+    }
+    // Waiting for a handler here would leave two leaders holding incomplete rank sets.
+    let extra = std.sys.Net.connect(address,.None)?
+    defer std.sys.Net.close_quiet(move extra)
+    assert read_bytes(extra,1,true)?.is_empty()
+    let _ = ping(mut peers[2])?
+    cancel.cancel()
+}
+
+test "a full worker declines more clients and cancels both active slots" {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, Timed(HANDSHAKE_NS,OPERATION_NS) } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = local(std.sys.Net.local_port(listener)?)
+        let d = Dispatchers.new(2)
+        defer Dispatchers.release(move d)
+        let a = std.sync.Channel.new<bool>(2)
+        defer std.sync.Channel.release(move a)
+        let b = std.sync.Channel.new<bool>(2)
+        defer std.sync.Channel.release(move b)
+        scope {
+            let cancel = std.tasks.scope_token()
+            let zero = d.at(0)
+            let one = d.at(1)
+            let slot_a = fork { provide { Fixture(a,0,2), Transient } { zero.run(0,cancel) } }
+            let slot_b = fork { provide { Fixture(b,1,2), Transient } { one.run(0,cancel) } }
+            let client = fork {
+                defer cancel.cancel()
+                let ok: Option<()> = try slots_in_use(address,cancel)
+                ok.is_some()
+            }
+            let served: Option<()> = try d.listen(listener,"test",16777216)
+            assert served.is_none()
+            assert std.tasks.Task.join_ok(move client)
+            std.tasks.Task.join_ok(move slot_a)
+            std.tasks.Task.join_ok(move slot_b)
+        }
+        assert a.try_recv().is_ok() && a.try_recv().is_err()
+        assert b.try_recv().is_ok() && b.try_recv().is_err()
+    }
+}
+
+test "rejecting a dispatch limit wakes every slot" {
+    provide { h3rdma.Native, std.sys.Host, std.tasks.PoolTasks, Timed(HANDSHAKE_NS,OPERATION_NS) } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let d = Dispatchers.new(2)
+        defer Dispatchers.release(move d)
+        let ok: Option<()> = try d.listen(listener,"test",0)
+        assert ok.is_none()
+        for i in 0..2 {
+            match move d.queues[i].try_recv() {
+                .Err(.Closed) => (),
+                .Err(_) => assert false,
+                .Ok(call) => { abandon(move call); assert false }
+            }
+        }
+    }
+}
+
+test "an empty body cannot complete an expired request" {
+    provide { std.sys.Host } {
+        let fd = listen(local(0))?
+        defer std.sys.Net.close(move fd)?
+        let deadline = expires(0)
+        let read_expired = try {
+            let _ = read_before(fd,0,deadline)?
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => true
+            _ => ?
+        }
+        let write_expired = try {
+            write_before(fd,[],deadline)?
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => true
+            _ => ?
+        }
+        assert read_expired && write_expired
+    }
+}
+
+test "the receive deadline also covers the body after a valid header" {
+    provide { std.sys.Host, Timed(HANDSHAKE_NS,50000000) } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let address = local(std.sys.Net.local_port(listener)?)
+        let fd = std.sys.Net.connect(address,.None)?
+        defer std.sys.Net.close(move fd)?
+        std.sys.Net.set_nonblocking(fd,true)?
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move server)?
+        std.sys.Net.send(server,h3wire.encode_header(h3wire.Header { kind: .BandwidthDone, request: 3, length: 2 }))?
+        std.sys.Net.send(server,[1])?
+        let expired = try {
+            let _ = Requests.read(fd,.BandwidthDone,3,2)?
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => true
+            _ => ?
+        }
+        assert expired
+    }
+}
+
+test "reply lengths include exactly the declared states, stereo samples and YUV planes" {
+    provide { std.sys.Host, Timed(HANDSHAKE_NS,OPERATION_NS) } {
+        let listener = listen(local(0))?
+        defer std.sys.Net.close(move listener)?
+        let address = local(std.sys.Net.local_port(listener)?)
+        let closes = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move closes)
+        for extra in [false,true] {
+            let welcome = provide { Fixture(closes,0,1) } { Model.select(0,true)? }
+            let fd = std.sys.Net.connect(address,.None)?
+            let w = Worker { fd, address, welcome, request: 1, limit: 65536, phase: .Idle, step_bytes: 0 }
+            defer disconnect(move w) ?? ()
+            std.sys.Net.set_nonblocking(w.fd,true)?
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close(move peer)?
+            let bias = if extra { 2u64 } else { 0u64 }
+            let checkpoint = fixture_checkpoint()
+            send(peer,.TextStates,2,h3wire.encode_text_states(h3wire.TextStates { tokens: 1, hidden: 1 }),Vec.zeroed_u8(3+bias),65536)?
+            let t = try { let _ = encode_text(mut w,h3wire.EncodeText { checkpoint: checkpoint.clone(), ids: [7] })?; false } catch {
+                std.Malformed { .. } => true
+                _ => ?
+            }
+            assert t
+            send(peer,.Samples,3,h3wire.encode_samples(h3wire.Samples { shape: [2,1] })?,Vec.zeroed_u8(7+bias),65536)?
+            let a = try { let _ = decode_audio(mut w,h3wire.DecodeAudio { checkpoint: checkpoint.clone(), shape: [1,1,1] },[0,0,0,0])?; false } catch {
+                std.Malformed { .. } => true
+                _ => ?
+            }
+            assert a
+            let request = h3wire.DecodeVideo {
+                checkpoint, chunk: 7, tile_size: 0, tile_overlap: 0, shape: [1,1,1,1], hand_over: false
+            }
+            send(peer,.Frames,4,h3wire.encode_frames(h3wire.Frames { frames: 1, height: 2, width: 2 }),Vec.zeroed_u8(5+bias),65536)?
+            let v = try { let _ = decode_whole(mut w,request,[0,0,0,0])?; false } catch {
+                std.Malformed { .. } => true
+                _ => ?
+            }
+            assert v
+        }
+    }
+}

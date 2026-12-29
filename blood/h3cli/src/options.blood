@@ -1,0 +1,185 @@
+namespace h3cli
+
+@derive(std.Show)
+pub struct Error { pub message: str }
+
+priv fn bad(message: str) -> Error { Error { message: message.clone() } }
+
+pub struct Machine {
+    pub local: bool,
+    pub address: str,
+    pub units: u32 = 15,
+}
+
+pub struct Options {
+    pub command: str,
+    pub out: str,
+    pub prompt: str = "",
+    pub prompt_file: str = "",
+    pub context: str = "",
+    pub save_context: str = "",
+    pub save_latent: str = "",
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub canvas_width: u64 = 0,
+    pub canvas_height: u64 = 0,
+    pub min_generation_area: u64 = 0,
+    pub frames: u64 = 0,
+    pub steps: u64 = 0,
+    pub draft_steps: u64 = 0,
+    pub seed: u64 = 0,
+    pub seeds: Vec<u64> = [],
+    pub batch_size: u64 = 0,
+    pub schedule: str = "",
+    pub sampler: str = "euler",
+    pub shift: f32 = 12.0,
+    pub shift_video: f32 = 12.0,
+    pub shift_audio: f32 = 3.0,
+    pub renoise_sigma: f32 = 0.0,
+    pub consistent: bool = false,
+    pub attention: str = "",
+    pub attention_precision: str = "",
+    pub linear_precision: str = "",
+    pub sparse_tau: f32 = 1.3,
+    pub sparse_start: f32 = 0.0,
+    pub vsa_sparsity: f64 = 0.9,
+    pub veda_sparsity: f64 = 0.9,
+    pub veda_reference_sparsity: f64 = 0.9,
+    pub vram_budget: f32 = 0.0,
+    pub lora_strength: f32 = 1.0,
+    pub lora_mode: str = "adapter",
+    pub references: Vec<str> = [],
+    pub reference_audio: Vec<str> = [],
+    pub reference_video: Vec<str> = [],
+    pub first_frame: str = "",
+    pub last_frame: str = "",
+    pub workers: Vec<Machine> = [],
+    pub devices: Vec<u64> = [],
+    pub token_file: str = "",
+    pub use_ffmpeg: bool = false,
+    pub ffmpeg: Vec<str> = [],
+    pub models: str = "",
+    pub dit: str = "",
+    pub text_encoder: str = "",
+    pub vae: str = "",
+    pub video_vae: str = "",
+    pub audio_vae: str = "",
+    pub patch: str = "",
+    pub dwd: str = "",
+    pub lora: str = "",
+    pub latent_upscaler: str = "",
+    pub veda_predictor: str = "",
+    pub raw: Map<str,str> = Map.new<str,str>(),
+}
+
+priv fn allowed(name: str, image: bool) -> bool {
+    match name {
+        "prompt" | "prompt-file" | "context" | "reference" | "out" | "models" |
+        "width" | "height" | "steps" | "seed" | "seeds" | "batch-size" | "dit" |
+        "text-encoder" | "attention-precision" | "linear-precision" | "vram-budget" | "devices" |
+        "attention" | "sparse-tau" | "sparse-start" | "draft-steps" | "latent-upscaler" |
+        "patch" | "lora" | "lora-strength" | "lora-mode" | "consistent" => true,
+        "min-generation-area" | "vae" | "save-latent" | "save-context" |
+        "renoise-sigma" | "shift" => image,
+        "frames" | "first-frame" | "last-frame" | "reference-audio" | "reference-video" |
+        "schedule" | "sampler" | "shift-video" | "shift-audio" | "video-vae" | "audio-vae" |
+        "dwd" | "worker" | "worker-units" | "local-worker" | "token" |
+        "vsa-sparsity" | "veda-predictor" | "veda-sparsity" | "veda-reference-sparsity" => !image,
+        _ => false,
+    }
+}
+
+priv fn units(value: str) -> u32 fails { Error } {
+    let bits = 0u32
+    for part in value.split(",") {
+        let bit: u32 = match part.trim() {
+            "prompt" => 1, "video" => 2, "audio" => 4, "steps" => 8,
+            _ => fail bad("--worker-units takes prompt, video, audio or steps"),
+        }
+        bits = bits | bit
+    }
+    bits
+}
+
+priv fn scan(command: str, args: [str]) -> Options fails { Error } {
+    let image = command == "image"
+    if !image && command != "generate" { fail bad("expected image or generate") }
+    let o = Options { command: command.clone(), out: "" }
+    let i = 0u64
+    let can_assign = false
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !image && arg == "--ffmpeg" {
+            o.use_ffmpeg = true
+            for a in args[i..] { o.ffmpeg.push(a.clone()) }
+            break
+        }
+        if !arg.starts_with("--") || !allowed(arg[2..], image) { fail bad("unexpected argument $arg") }
+        let name = arg[2..]
+        if name == "local-worker" || name == "consistent" {
+            if name == "local-worker" {
+                if o.raw.contains(name) { fail bad("give --local-worker once") }
+                o.workers.push(Machine { local: true, address: "" })
+                can_assign = true
+            }
+            o.raw.insert(name.clone(), "")
+            continue
+        }
+        if i == args.len() || args[i].starts_with("--") { fail bad("$arg needs a value") }
+        let v = args[i]
+        i += 1
+        match name {
+            "reference" => o.references.push(v.clone()),
+            "reference-audio" => o.reference_audio.push(v.clone()),
+            "reference-video" => o.reference_video.push(v.clone()),
+            "worker" => {
+                o.workers.push(Machine { local: false, address: v.clone() })
+                can_assign = true
+            },
+            "worker-units" => {
+                if !can_assign { fail bad("give --worker-units once after a worker") }
+                let last = o.workers.len() - 1
+                o.workers[last].units = units(v)?
+                can_assign = false
+            },
+            _ => {},
+        }
+        o.raw.insert(name.clone(), v.clone())
+    }
+    o
+}
+
+priv fn integer(text: str, name: str) -> u64 fails { Error } {
+    let digits = if text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    if digits.is_empty() { fail bad("--$name needs an integer") }
+    for c in digits.chars() {
+        if c < 48 || c > 57 { fail bad("--$name needs an unsigned integer") }
+    }
+    std.num.parse_u64(digits) ?? fail bad("--$name exceeds u64")
+}
+
+priv fn number(m: Map<str,str>, name: str, fallback: u64) -> u64 fails { Error } {
+    let v = m.get(name) ?? return fallback
+    integer(v.replace("_", ""), name)?
+}
+
+priv fn real(m: Map<str,str>, name: str, fallback: f32) -> f32 fails { Error } {
+    let v = m.get(name) ?? return fallback
+    let n = std.num.parse_f64(v) ?? fail bad("--$name needs a number")
+    if !n.to_f32().is_finite() { fail bad("--$name needs a finite number") }
+    n.to_f32()
+}
+
+priv fn fraction(m: Map<str,str>, name: str) -> f64 fails { Error } {
+    let v = m.get(name) ?? return 0.9
+    let n = std.num.parse_f64(v) ?? fail bad("--$name needs a number")
+    if !(n >= 0.0 && n < 1.0) { fail bad("--$name must be at least 0 and below 1") }
+    n
+}
+
+priv fn choice(m: Map<str,str>, name: str, fallback: str, values: [str]) -> str fails { Error } {
+    let v = m.get(name) ?? return fallback.clone()
+    for item in values { if item == v { return v.clone() } }
+    fail bad("invalid --$name value $v")
+}

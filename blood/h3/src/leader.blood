@@ -1,0 +1,8 @@
+namespace h3
+
+fn soundtrack(d: h3gpu.Device, mut media: MediaCache, o: h3cli.Options, frames: u64, audio: Vec<f32>) -> Vec<f32>
+    needs { std.sys.Dns, h3net.Requests, std.sys.Net, std.sys.Fs, std.sys.Stdio, h3gpu.Reader, h3gpu.Gpu, h3gpu.Disk, h3numeric.HostMath }
+    fails { std.sys.IoError, std.Malformed, h3graph.Problem } {
+    if h3lead.remote_audio(.Configured,o,frames,audio)? is .Some(samples) { return samples }
+    media.decode_audio(d,o.audio_vae,.None,frames,audio)?
+}

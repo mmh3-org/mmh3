@@ -1,0 +1,84 @@
+namespace h3net
+
+pub const HANDSHAKE_NS: u64 = 10000000000
+pub const OPERATION_NS: u64 = 1800000000000
+
+pub shareable service Requests {
+    fn write(fd: std.os.Fd, kind: h3wire.Kind, request: u64, descriptor: [u8], payload: [u8], limit: u64)
+        fails { std.sys.IoError, std.Malformed }
+    fn read(fd: std.os.Fd, kind: h3wire.Kind, request: u64, limit: u64) -> Vec<u8>
+        fails { std.sys.IoError, std.Malformed, Remote }
+}
+
+fn expires(ns: u64) -> u64 {
+    let now = std.sync.wait_clock_ns()
+    now + std.num.min(ns,std.u64.MAX-now)
+}
+
+fn timeout() -> std.sys.IoError { std.sys.IoError { kind: .TimedOut, path: "worker response" } }
+
+fn wait_socket(fd: std.os.Fd, flag: std.sys.InterestFlag, deadline: u64)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let slot = std.sync.IoSlot.new()
+    defer std.sync.IoSlot.close(move slot) ?? ()
+    let source = slot.io(fd.borrow(),std.sys.Interest.of(flag))?
+    try {
+        if std.sync.wait_any(mut slot,[source],.Some(deadline))? is .None { fail timeout() }
+    } catch {
+        std.tasks.Cancelled { .. } => fail std.sys.IoError { kind: .Other { code: std.os.EINTR }, path: "worker cancelled" }
+        _ => ?
+    }
+}
+
+fn write_before(fd: std.os.Fd, data: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let start = 0u64
+    loop {
+        if std.sync.wait_clock_ns() >= deadline { fail timeout() }
+        if start == data.len() { return }
+        let sent = try {
+            std.sys.Net.send_vectored2(fd,data[start..],[])?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { wait_socket(fd,.Writable,deadline)?; continue }
+            _ => ?
+        }
+        if sent == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "worker request" } }
+        start += sent
+    }
+}
+
+fn read_before(fd: std.os.Fd, size: u64, deadline: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let data = std.bytes.Bytes.new()
+    loop {
+        if std.sync.wait_clock_ns() >= deadline { fail timeout() }
+        if data.len() == size { return data.into_vec() }
+        let count = try {
+            std.sys.Net.recv_upto(fd,mut data,std.num.min(4194304,size-data.len()))?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { wait_socket(fd,.Readable,deadline)?; continue }
+            _ => ?
+        }
+        if count == 0 { fail std.Malformed { at: data.len() } }
+    }
+}
+
+pub layer Timed(hello_ns: u64, operation_ns: u64): Requests needs { std.sys.Net, std.sys.Poll } {
+    fn write(fd: std.os.Fd, kind: h3wire.Kind, request: u64, descriptor: [u8], payload: [u8], limit: u64)
+        fails { std.sys.IoError, std.Malformed } {
+        let deadline = expires(if kind == .Hello { hello_ns } else { operation_ns })
+        let head = envelope(kind,request,descriptor,payload,limit)?
+        write_before(fd,head,deadline)?
+        write_before(fd,descriptor,deadline)?
+        write_before(fd,payload,deadline)?
+    }
+
+    fn read(fd: std.os.Fd, kind: h3wire.Kind, request: u64, limit: u64) -> Vec<u8>
+        fails { std.sys.IoError, std.Malformed, Remote } {
+        let deadline = expires(if kind == .Welcome { hello_ns } else { operation_ns })
+        let header = response(read_before(fd,h3wire.HEADER_BYTES,deadline)?,kind,request,limit)?
+        let body = read_before(fd,header.length,deadline)?
+        if header.kind == .Error { fail Remote { message: std.bytes.to_str(body)? } }
+        move body
+    }
+}

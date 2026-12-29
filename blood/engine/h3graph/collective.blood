@@ -1,0 +1,53 @@
+namespace h3graph
+
+pub fn Graph.gather(mut g: Graph, x: Buffer, scales: Buffer, tokens: u64) -> (Buffer,Buffer) fails { Problem } {
+    if x.bytes != x.len() || scales.bytes != 4*x.rows || scales.rows != x.rows || scales.cols != 1 ||
+        tokens < x.rows || tokens > 4294967295 / x.cols {
+        fail Problem { message: "expected one INT8 row and one scale per token" }
+    }
+    let values = g.bind(tokens,x.cols,tokens*x.cols,.Empty)?
+    let factors = g.empty(tokens,1)?
+    for b in [x,scales,values,factors] { g.touch(b)? }
+    g.ops.push(.Gather { x,scales,values,factors })
+    (values,factors)
+}
+
+pub fn Graph.scatter(mut g: Graph, attended: Buffer, row: u64, count: u64, col: u64, width: u64) -> Buffer fails { Problem } {
+    if attended.bytes != 4*attended.len() || count == 0 || row > attended.rows || count > attended.rows-row ||
+        col > width || attended.cols > width-col || width > 4294967295/count {
+        fail Problem { message: "invalid share of the attention result" }
+    }
+    let sent = g.to_bf16(attended)?
+    let received = g.bind(count,width,count*width*2,.Empty)?
+    g.touch(sent)?
+    g.touch(received)?
+    g.ops.push(.Scatter { sent,received })
+    let out = g.from_bf16(received)?
+    // Only neighbouring ranks round to BF16. Our own columns stay in FP32.
+    let own = g.slice(attended,row,count,0,attended.cols)?
+    g.run("copy_rows",[own,out],[own.len().to_u32(),own.cols.to_u32(),width.to_u32(),0,col.to_u32()],own.len(),false)?
+    out
+}
+
+test "the exchange retains the local attention result until the final copy" {
+    let g = Graph.new()
+    let bytes = g.bind(3,256,768,.Empty)?
+    let scales = g.empty(3,1)?
+    let (full,factors) = g.gather(bytes,scales,9)?
+    assert full.bytes == 2304 && factors.bytes == 36
+    assert (try g.gather(bytes,scales,2)) is .Err(_)
+    let a = g.empty(9,128)?
+    let y = g.scatter(a,6,3,256,384)?
+    let plan = g.schedule([y])?
+    assert y.rows == 3 && y.cols == 384
+    assert g.last[a.index()] == g.ops.len()-2
+    assert plan.release[g.ops.len()] == [y.index()]
+    assert !plan.scratch[full.index()] && !plan.scratch[factors.index()] && !plan.scratch[y.index()]
+    for op in g.ops {
+        if op is .Scatter { sent, received } {
+            assert plan.scratch[sent.index()] && !plan.scratch[received.index()]
+        }
+    }
+    assert (try g.scatter(a,7,3,256,384)) is .Err(_)
+    assert (try g.scatter(a,6,3,257,384)) is .Err(_)
+}
