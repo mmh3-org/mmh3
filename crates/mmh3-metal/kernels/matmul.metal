@@ -864,8 +864,11 @@ void qkv_product(device int8_t *a, device int8_t *b, device const float *scales,
         _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
             acc[m][n] = 0;
     device const int8_t *left = a + max(row, 0) * K, *right = b + col * K;
+    // Each SIMD group owns its sums. Pacing independent loads for cache reuse slows
+    // planar QKV on consecutive fragments. The first shared data is head_tile below.
     for (int depth = 0; depth < K; depth += PRODUCT_DEPTH) {
-        threadgroup_barrier(mem_flags::mem_none);
+        if constexpr (PER_HEAD || FRAGMENT_PAIRS)
+            threadgroup_barrier(mem_flags::mem_none);
         product_whole_depth<false>(acc, left + depth, right + depth, K, at, FRAGMENT, rows);
     }
 
