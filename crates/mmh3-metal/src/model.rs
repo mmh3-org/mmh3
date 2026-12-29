@@ -337,7 +337,8 @@ impl Weights {
                     + rotated.as_ref().map_or(0, PackedRows::allocated_bytes)
             }
         });
-        weights.chain(adapters).sum()
+        let packed = self.int4.values().map(Int4::allocated_bytes);
+        weights.chain(adapters).chain(packed).sum()
     }
 
     pub fn load(file: &SafeTensors, prefix: &str) -> Result<Self> {
