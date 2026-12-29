@@ -1,10 +1,9 @@
 //! Application-level selection and validation of the Metal backend.
 use crate::{
     cli::option_float,
-    models::{model_file, option_path},
+    models::{DitFiles, option_path},
 };
 use mmh3_core::dit::veda::{VEDA_PREDICTOR_FILE, VedaPredictor};
-use mmh3_core::safetensors::SafeTensors;
 use mmh3_metal::{AttentionPrecision, LinearPrecision, dit::MetalDit};
 use std::{collections::HashMap, error::Error, path::Path};
 
@@ -130,27 +129,33 @@ pub fn load_dit(
     name: &str,
     default_file: &str,
 ) -> Result<MetalDit, Box<dyn Error>> {
+    load_dit_from(options, &DitFiles::open(options, name, default_file)?)
+}
+
+pub(crate) fn load_dit_from(
+    options: &HashMap<&str, &str>,
+    files: &DitFiles,
+) -> Result<MetalDit, Box<dyn Error>> {
     let (precision, attention) = step_precision(options)?;
-    let path = option_path(options, name, default_file)?;
+    let path = files.base.path().display();
     let started = std::time::Instant::now();
-    let checkpoint = SafeTensors::open(Path::new(&path))?;
     let mut dit = if options.get("dit-weights") == Some(&"int4") {
         let before = mmh3_metal::allocated_bytes();
-        let dit = MetalDit::load_int4(&checkpoint, "")?;
+        let dit = MetalDit::load_int4(&files.base, "")?;
         let bytes = mmh3_metal::allocated_bytes().saturating_sub(before);
         println!("resident DiT with INT4 blocks: {bytes} bytes before adapters");
         dit
     } else {
-        MetalDit::load_fitting(&checkpoint, "")?
+        MetalDit::load_fitting(&files.base, "")?
     };
-    drop(checkpoint);
     dit.set_linear_precision(precision)?;
     dit.set_attention_precision(attention)?;
     println!("Metal DiT INT8-weight products: {precision:?}, attention: {attention:?}");
     // NOTE: a patch is a LoRA file whose other tensors replace or add checkpoint tensors, and it
     // applies as adapters at full strength.
-    if let Some(patch) = model_file(options, "patch", &["patches", "loras"])? {
-        let count = dit.add_lora(&SafeTensors::open(Path::new(&patch))?, 1.0)?;
+    if let Some(file) = &files.patch {
+        let patch = file.path().display();
+        let count = dit.add_lora(file, 1.0)?;
         println!("applied {patch} to {count} layers and tensors");
     }
     if options.get("attention") == Some(&"veda") {
@@ -162,11 +167,9 @@ pub fn load_dit(
             predictor.keep_ratio
         );
     }
-    if let Some(path) = model_file(options, "lora", &["loras"])? {
-        let count = dit.add_lora(
-            &SafeTensors::open(Path::new(&path))?,
-            option_float(options, "lora-strength", 1.0)?,
-        )?;
+    if let Some(file) = &files.lora {
+        let path = file.path().display();
+        let count = dit.add_lora(file, option_float(options, "lora-strength", 1.0)?)?;
         println!("added {count} LoRA adapters from {path}");
     }
 

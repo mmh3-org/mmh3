@@ -66,7 +66,7 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
     use std::time::Instant;
 
     let (arguments, ffmpeg_arguments) = split_ffmpeg_arguments(arguments);
-    let mut options = command_options(arguments, usage)?;
+    let options = command_options(arguments, usage)?;
     #[cfg(feature = "cuda")]
     {
         mmh3_cuda::check_device()?;
@@ -91,7 +91,6 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
             return Err("--dwd needs an adapter converted with tools/models/pih3_patch.py".into());
         }
         DwdDecoder::validate(&file)?;
-        options.insert("patch", path);
         Some(file)
     } else {
         None
@@ -142,6 +141,7 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
     sample_videos(
         &options,
         &settings,
+        dwd_file.as_ref(),
         #[cfg(feature = "metal")]
         batch.as_ref(),
         |seed, video, audio| {

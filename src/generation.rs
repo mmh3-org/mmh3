@@ -7,12 +7,12 @@ mod checkpoint;
 use crate::audio::load_audio;
 use crate::cli::{option_float, option_number, option_values};
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::models::load_dit;
+use crate::models::load_dit_from;
 #[cfg(feature = "cuda")]
 use crate::models::save_algorithm_cache;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::models::{AUDIO_VAE_FILE, video_vae_path};
-use crate::models::{DIT_FILE, REFERENCE_DIT_FILE, sparse_attention};
+use crate::models::{DIT_FILE, DitFiles, REFERENCE_DIT_FILE, sparse_attention};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::models::{TEXT_ENCODER_FILE, option_path};
 use crate::pictures::load_picture;
@@ -715,6 +715,7 @@ pub fn sample(
     sample_videos(
         options,
         settings,
+        None,
         #[cfg(feature = "metal")]
         None,
         |_, video, audio| {
@@ -733,6 +734,7 @@ pub fn sample(
 pub(crate) fn sample_videos(
     options: &HashMap<&str, &str>,
     settings: &Settings,
+    dwd_file: Option<&SafeTensors>,
     #[cfg(feature = "metal")] batch: Option<&crate::seeds::Batch>,
     mut finish: impl FnMut(u64, SampledVideo, Tensor) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
@@ -795,7 +797,7 @@ pub(crate) fn sample_videos(
     let has_references = !(settings.references.is_empty()
         && settings.sounds.is_empty()
         && settings.clips.is_empty());
-    let dwd = options.contains_key("dwd");
+    let dwd = dwd_file.is_some();
     if dwd
         && (has_references
             || settings.sampler != Sampler::Euler
@@ -811,12 +813,13 @@ pub(crate) fn sample_videos(
     } else {
         DIT_FILE
     };
+    let files = DitFiles::open_with_dwd(options, "dit", dit_file, dwd_file)?;
     // A prompt of plain text goes to a worker, which reads nothing ahead for it.
     let prompt_on_worker =
         prompt.is_some() && options.get("context").is_none() && prompt_references.is_empty();
     #[allow(unused_mut)]
     let (mut prepared_workers, encoding_slots) =
-        prepare_workers(settings, options, dit_file, prompt_on_worker);
+        prepare_workers(settings, &files, prompt_on_worker);
 
     let encode_context = || -> Result<(Tensor, Vec<mmh3_core::dit::timestep::Modality>), String> {
         #[allow(unused_mut)]
@@ -893,7 +896,7 @@ pub(crate) fn sample_videos(
     };
     // A run that hands every step to its workers needs the DiT's shape and none of the weights
     // behind it. Opening a checkpoint maps the file, so this costs the header pages and nothing.
-    let (config, gated) = dit_shape(options, dit_file)?;
+    let (config, gated) = dit_shape(&files)?;
     #[cfg(any(feature = "cuda", feature = "metal"))]
     let hands_out = !prepared_workers.is_empty();
     // The prompt is encoded before the DiT is read, so the text encoder is gone by the time the
@@ -901,7 +904,7 @@ pub(crate) fn sample_videos(
     // encode in between, so that a DiT that does not fit keeps back what they leave free.
     let (context, context_modalities, resume) = if let Some(path) = options.get("resume-draft") {
         let (context, draft) =
-            checkpoint::Draft::load(Path::new(path), options, settings, config.text_dim)?;
+            checkpoint::Draft::load(Path::new(path), options, settings, &files, config.text_dim)?;
         println!("resuming {path} after {} draft steps", settings.draft_steps);
         (context, Vec::new(), Some(draft))
     } else {
@@ -927,7 +930,8 @@ pub(crate) fn sample_videos(
             sparse: sparse_attention(options, gated)?,
             dwd,
         };
-        let dit = load_dit(options, "dit", dit_file)?;
+        let dit = load_dit_from(options, &files)?;
+        drop(files);
         return batch.sample(&dit, &context, sampling, |seed, video, audio, features| {
             let video = match features {
                 Some(features) => SampledVideo::Dwd(features),
@@ -972,11 +976,11 @@ pub(crate) fn sample_videos(
                 && options.get("dit-weights") != Some(&"int4") =>
         {
             let mut table = crate::resident::Table::new(crate::resident::current_device());
-            let (model, key) = table.local_dit(options, dit_file)?;
+            let (model, key) = table.local_dit(options, &files)?;
             held = Some((table, key));
             Some(model)
         }
-        false => Some(load_dit(options, "dit", dit_file)?),
+        false => Some(load_dit_from(options, &files)?),
     };
     // A build with no backend never holds a DiT. `Infallible` says so in the type: there is no
     // value this could be, which is what makes every arm that would use one unreachable here.
@@ -1052,7 +1056,7 @@ pub(crate) fn sample_videos(
 
     let sparse = sparse_attention(options, gated)?;
     let schedule = &settings.schedule;
-    prepare_after_prompt(&mut prepared_workers, &encoding_slots, options, dit_file);
+    prepare_after_prompt(&mut prepared_workers, &encoding_slots, &files);
     // A run with draft steps opens one session for them and another for the steps at full size,
     // since a session holds one shape. The connections to the workers carry over between them.
     let draft_steps = settings.draft_steps;
@@ -1068,6 +1072,7 @@ pub(crate) fn sample_videos(
         let mut target = shard_target(
             settings,
             options,
+            &files,
             config.heads,
             sparse.as_ref(),
             &context,
@@ -1098,7 +1103,7 @@ pub(crate) fn sample_videos(
         // the fallback everything else a worker does already has. It pays the load it had skipped.
         #[cfg(any(feature = "cuda", feature = "metal"))]
         if dit.is_none() && !matches!(sharing, Some(Sharing::With(_))) {
-            dit = Some(load_dit(options, "dit", dit_file)?);
+            dit = Some(load_dit_from(options, &files)?);
         }
         #[cfg(feature = "metal")]
         let prepared = match &dit {
@@ -1180,7 +1185,7 @@ pub(crate) fn sample_videos(
                     audio_velocity: velocity.audio,
                     noise,
                 };
-                draft.save(Path::new(path), options, settings, &context)?;
+                draft.save(Path::new(path), options, settings, &files, &context)?;
                 println!("saved the draft at step {}/{steps} to {path}", step + 1);
                 (video, audio) = draft.preview(settings);
                 break 'phases;
@@ -1224,6 +1229,7 @@ pub(crate) fn sample_videos(
             .borrow()
             .keep_dit(key, dit.take().expect("a local DiT is present"));
     }
+    drop(files);
     // A single run can fit the transformer and the decoder in turn even if
     // they cannot share the device. The callback may load either decoder.
     #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -1564,7 +1570,8 @@ fn encode_pictures(
     }
     let started = Instant::now();
     let path = video_vae_path(options)?;
-    let posteriors = crate::resident::picture_posteriors(Path::new(&path), pictures)?;
+    let file = SafeTensors::open(Path::new(&path))?;
+    let posteriors = crate::resident::picture_posteriors(&file, pictures)?;
     let mut noise = NormalSampler::new(seed ^ KEYFRAME_NOISE_STREAM);
     let latents: Vec<_> = posteriors
         .iter()
@@ -1601,25 +1608,18 @@ fn whole_velocity(outputs: &crate::worker::DitStep) -> mmh3_core::shard::Velocit
 /// may add the gates, so the patch's header is read beside the DiT's: the shape a leader hands out
 /// has to be the shape its workers will load, adapters and all.
 fn dit_shape(
-    options: &HashMap<&str, &str>,
-    dit_file: &str,
+    files: &DitFiles,
 ) -> Result<(mmh3_core::dit::config::DitConfig, bool), Box<dyn Error>> {
     use mmh3_core::dit::config::DitConfig;
-    use mmh3_core::safetensors::SafeTensors;
-
-    let path = crate::models::option_path(options, "dit", dit_file)?;
-    let file = SafeTensors::open(std::path::Path::new(&path))?;
-    let config = DitConfig::of(&file, "").map_err(|error| format!("reading {path}: {error}"))?;
-    let mut gated = DitConfig::gated(&file, "");
-    for name in ["patch", "lora"] {
-        if let Some(path) = crate::models::model_file(options, name, &["patches", "loras"])?
-            && let Ok(file) = SafeTensors::open(std::path::Path::new(&path))
-        {
-            // A patch names the DiT's tensors under the prefix the backends strip as they apply
-            // one, so its gates are only there.
-            gated = gated || DitConfig::gated(&file, "diffusion_model.");
-        }
-    }
+    let file = &files.base;
+    let config = DitConfig::of(file, "")
+        .map_err(|error| format!("reading {}: {error}", file.path().display()))?;
+    let gated = DitConfig::gated(file, "")
+        || files
+            .patch
+            .iter()
+            .chain(&files.lora)
+            .any(|adapter| DitConfig::gated(adapter, "diffusion_model."));
     Ok((config, gated))
 }
 
@@ -1641,8 +1641,7 @@ struct ShardTarget {
 /// the steps. Those slots come back as indices, for `prepare_after_prompt`.
 fn prepare_workers(
     settings: &Settings,
-    options: &HashMap<&str, &str>,
-    dit_file: &str,
+    files: &DitFiles,
     prompt_on_worker: bool,
 ) -> (Vec<crate::worker::Worker>, Vec<usize>) {
     use crate::worker::{TEXT_ENCODER_ROLE, Worker};
@@ -1652,9 +1651,7 @@ fn prepare_workers(
     if ranks.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let Some(checkpoint) = dit_checkpoint(options, dit_file) else {
-        return (Vec::new(), Vec::new());
-    };
+    let checkpoint = files.checkpoint();
     // The machine `encode_on_worker` asks first, which is the one that encodes.
     let encoder = prompt_on_worker
         .then(|| {
@@ -1701,24 +1698,6 @@ fn prepare_workers(
     (workers, encoding)
 }
 
-/// The DiT a run shares, as the workers name it.
-fn dit_checkpoint(
-    options: &HashMap<&str, &str>,
-    dit_file: &str,
-) -> Option<mmh3_core::worker::Checkpoint> {
-    let path = crate::models::option_path(options, "dit", dit_file).ok()?;
-    match mmh3_core::safetensors::SafeTensors::open(std::path::Path::new(&path)) {
-        Ok(file) => Some(mmh3_core::worker::Checkpoint {
-            role: "dit.h3".to_owned(),
-            digest: crate::worker::digest(&file),
-        }),
-        Err(error) => {
-            eprintln!("warning: reading {path}: {error}");
-            None
-        }
-    }
-}
-
 /// Tells the slots on the card that encoded the prompt to read the DiT, now that the prompt is
 /// done. A slot whose process has another card that read it ahead copies it from that card, and
 /// this waits for the copy, since the other card's session would otherwise take its DiT out of
@@ -1726,15 +1705,12 @@ fn dit_checkpoint(
 fn prepare_after_prompt(
     workers: &mut [crate::worker::Worker],
     encoding: &[usize],
-    options: &HashMap<&str, &str>,
-    dit_file: &str,
+    files: &DitFiles,
 ) {
     if encoding.is_empty() {
         return;
     }
-    let Some(checkpoint) = dit_checkpoint(options, dit_file) else {
-        return;
-    };
+    let checkpoint = files.checkpoint();
     for &index in encoding {
         let (process, card) = (workers[index].welcome.process, workers[index].welcome.card);
         let read_ahead = workers.iter().enumerate().any(|(other, worker)| {
@@ -1777,6 +1753,7 @@ fn keep_prompt_together(shard: &mut mmh3_core::shard::Shard, text: usize) -> Opt
 fn shard_target(
     settings: &Settings,
     options: &HashMap<&str, &str>,
+    files: &DitFiles,
     heads: usize,
     sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
     context: &Tensor,
@@ -1787,11 +1764,11 @@ fn shard_target(
     references: &[mmh3_core::dit::inputs::Reference],
     workers: Vec<crate::worker::Worker>,
 ) -> Option<ShardTarget> {
-    use crate::worker::{digest, session_conditions, session_payload};
+    use crate::worker::{session_conditions, session_payload};
     use mmh3_core::dit::inputs::DitInputs;
     use mmh3_core::dit::layout::PackedLayout;
     use mmh3_core::shard::Shard;
-    use mmh3_core::worker::{CAPABILITY_DIT_SHARD, Checkpoint, OpenSession};
+    use mmh3_core::worker::{CAPABILITY_DIT_SHARD, OpenSession};
 
     // A machine that only encodes the prompt and decodes some chunks is worth 9% of a run, which
     // is not worth a second machine. Sharing every step is worth 35%, so a machine named with no
@@ -1804,27 +1781,16 @@ fn shard_target(
         eprintln!("note: Veda runs every step on this machine, since workers do not run it yet");
         return None;
     }
-    let file = if references.is_empty() {
-        crate::models::DIT_FILE
-    } else {
-        crate::models::REFERENCE_DIT_FILE
-    };
-    let path = crate::models::option_path(options, "dit", file).ok()?;
     // The LoRAs and patches this run added, in the order `load_dit` adds them. A worker that
     // cannot find one refuses the session rather than running a different DiT.
-    let adapters = match session_adapters(options) {
+    let adapters = match files.session_adapters(options) {
         Ok(adapters) => adapters,
         Err(error) => {
             eprintln!("warning: naming the adapters for a worker: {error}");
             return None;
         }
     };
-    let file = mmh3_core::safetensors::SafeTensors::open(std::path::Path::new(&path)).ok()?;
-    let checkpoint = Checkpoint {
-        role: "dit.h3".to_owned(),
-        digest: digest(&file),
-    };
-    drop(file);
+    let checkpoint = files.checkpoint();
 
     // The workers `prepare_workers` reached, which are already reading this DiT.
     let mut workers = workers;
@@ -1991,45 +1957,6 @@ fn shard_target(
     })
 }
 
-/// The LoRAs and patches of `--patch` and `--lora`, as a session names them: by the digest of the
-/// file, since the machines name the files differently.
-fn session_adapters(
-    options: &HashMap<&str, &str>,
-) -> Result<Vec<mmh3_core::worker::Adapter>, Box<dyn Error>> {
-    use crate::models::model_file;
-    use mmh3_core::worker::Adapter;
-
-    let mut adapters = Vec::new();
-    // A patch applies as adapters at full strength, before the LoRA.
-    let wanted = [
-        (
-            model_file(options, "patch", &["patches", "loras"])?,
-            1.0,
-            "adapter",
-        ),
-        (
-            model_file(options, "lora", &["loras"])?,
-            option_float(options, "lora-strength", 1.0)?,
-            options.get("lora-mode").copied().unwrap_or("adapter"),
-        ),
-    ];
-    for (path, strength, mode) in wanted {
-        let Some(path) = path else {
-            continue;
-        };
-        adapters.push(Adapter {
-            digest: crate::worker::digest(&SafeTensors::open(Path::new(&path))?),
-            strength,
-            mode: if mode == "merge" {
-                Adapter::MERGE
-            } else {
-                Adapter::ADAPTER
-            },
-        });
-    }
-    Ok(adapters)
-}
-
 /// How a step is shared out. There is one way now: every step goes to the workers, and this
 /// machine puts the parts back together.
 enum Sharing<'a> {
@@ -2176,6 +2103,7 @@ mod sampling_tests {
             shard_target(
                 &settings,
                 &options,
+                &crate::models::DitFiles::open(&options, "dit", "").unwrap(),
                 4,
                 None,
                 &Tensor::new(vec![1, 1], vec![1.0]),

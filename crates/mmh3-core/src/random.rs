@@ -74,7 +74,10 @@ impl NormalSampler {
             Some(word) => Some(f64::from_bits(word.parse().ok()?)),
             None => None,
         };
-        if state == [0; 4] || spare.is_some_and(|v| !v.is_finite()) || words.next().is_some() {
+        if state == [0; 4]
+            || spare.is_some_and(|v| !(v as f32).is_finite())
+            || words.next().is_some()
+        {
             return None;
         }
         Some(Self { state, spare })
@@ -97,6 +100,7 @@ mod tests {
             "1 2 3",
             "0 0 0 0",
             "1 2 3 4 5 6",
+            "1 2 3 4 9218868437227405311",
             "1 2 3 4 9223372036854775807",
         ] {
             assert!(NormalSampler::restore(invalid).is_none());

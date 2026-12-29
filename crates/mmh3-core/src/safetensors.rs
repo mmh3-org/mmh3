@@ -283,6 +283,18 @@ impl SafeTensors {
         self.inner.file.identity()
     }
 
+    /// A path can be replaced while its old mapping is still in use.
+    pub fn check_version(&self) -> Result<(), Error> {
+        if crate::mapped_file::identity_of(&self.path().metadata()?) != self.local_identity() {
+            return Err(io::Error::other(format!(
+                "checkpoint changed during generation: {}",
+                self.path().display()
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn file_size(&self) -> usize {
         self.inner.file.len()
     }
@@ -295,6 +307,16 @@ impl SafeTensors {
 /// Writes FP32 tensors `(name, shape, values)` and string metadata as a safetensors file.
 pub fn write_f32(
     path: &Path,
+    tensors: &[(&str, &[usize], &[f32])],
+    metadata: &[(&str, &str)],
+) -> io::Result<()> {
+    write_f32_with(|| std::fs::File::create(path), tensors, metadata)
+}
+
+/// Opens the destination after checking tensor shapes, allowing callers to supply
+/// an already-open temporary file without reopening its path.
+pub fn write_f32_with<W: Write>(
+    open: impl FnOnce() -> io::Result<W>,
     tensors: &[(&str, &[usize], &[f32])],
     metadata: &[(&str, &str)],
 ) -> io::Result<()> {
@@ -323,7 +345,7 @@ pub fn write_f32(
     while !header.len().is_multiple_of(8) {
         header.push(' ');
     }
-    let mut writer = io::BufWriter::new(std::fs::File::create(path)?);
+    let mut writer = io::BufWriter::new(open()?);
     writer.write_all(&(header.len() as u64).to_le_bytes())?;
     writer.write_all(header.as_bytes())?;
     for (_, _, values) in tensors {
@@ -424,7 +446,8 @@ mod tests {
         let x = file.get("x").unwrap();
         let id = file.local_identity();
         let copy = file.clone();
-        SafeTensors::open_version(&path, id).unwrap();
+        let selected = SafeTensors::open_version(&path, id).unwrap();
+        selected.check_version().unwrap();
         write_f32(
             &next,
             &[("prefix", &[2], &[3.0, 4.0]), ("x", &[1], &[7.0])],
@@ -445,6 +468,7 @@ mod tests {
         assert_eq!(row, (-2.5f32).to_le_bytes());
         assert_eq!(copy.data(x), row);
         assert!(SafeTensors::open_version(&path, id).is_err());
+        assert!(selected.check_version().is_err());
         let newer = SafeTensors::open(&path).unwrap();
         assert_eq!(newer.read_into(x, &mut out).unwrap(), 7.0f32.to_le_bytes());
         std::fs::remove_file(path).unwrap();
