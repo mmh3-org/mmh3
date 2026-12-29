@@ -176,7 +176,11 @@ impl Draft {
         write_f32(temp.path(), &tensors, &fields)?;
         temp.persist_noclobber(path)?;
         // Case and Unicode aliases may only resolve to the same file once it exists.
-        check_output(options, path)
+        if let Err(error) = check_output(options, path) {
+            std::fs::remove_file(path)?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn load(
@@ -218,7 +222,7 @@ impl Draft {
             .filter(|&n| n > 0)
             .ok_or("missing draft context tokens")?;
         let context = read("context", &[tokens, text_dim])?;
-        let shape = settings.preview_shape();
+        let shape = settings.preview_shape(options)?;
         let draft = Self {
             video: read("video", &shape.video_latent_shape())?,
             audio: read("audio", &shape.audio_latent_shape())?,
@@ -245,7 +249,11 @@ impl Draft {
             audio_velocity,
             mut noise,
         } = self;
-        let update = SamplingStep::new(settings.draft_steps - 1, settings);
+        let update = SamplingStep::new(
+            settings.draft_steps - 1,
+            settings,
+            settings.draft_grid(options, false)?,
+        );
         update.restart(&mut video, &mut noise, options)?;
         update.advance(
             &mut audio,
@@ -288,7 +296,7 @@ mod tests {
                 options.insert("draft-mode", mode);
                 options.insert("sampler", sampler);
                 let settings = Settings::parse(&options, &[]).unwrap();
-                let shape = settings.preview_shape();
+                let shape = settings.preview_shape(&options).unwrap();
                 let expected = if mode == "temporal" {
                     (128, 64, 22)
                 } else {
@@ -300,7 +308,8 @@ mod tests {
                     Tensor::new(shape.clone(), noise.samples(shape.iter().product()))
                 };
                 let context = tensor(vec![3, 4]);
-                let grid = settings.draft.video_shape(&settings.shape);
+                let draft_grid = settings.draft_grid(&options, false).unwrap();
+                let grid = draft_grid.video_shape(&settings.shape);
                 let mut video = tensor(grid.clone());
                 let slope = tensor(grid);
                 let audio = tensor(shape.audio_latent_shape());
@@ -308,7 +317,7 @@ mod tests {
                 let mut reference_video = video.clone();
                 let mut reference_audio = audio.clone();
                 let mut reference_noise = NormalSampler::restore(&noise.checkpoint()).unwrap();
-                let update = SamplingStep::new(settings.draft_steps - 1, &settings);
+                let update = SamplingStep::new(settings.draft_steps - 1, &settings, draft_grid);
                 update
                     .video(
                         &mut reference_video,
@@ -336,6 +345,10 @@ mod tests {
                 assert!(draft.save(&path, &options, &settings, &context).is_err());
                 assert!(!path.exists());
                 draft.audio_velocity[0] = finite;
+                let mut alias = options.clone();
+                alias.insert("out", path.to_str().unwrap());
+                assert!(draft.save(&path, &alias, &settings, &context).is_err());
+                assert!(!path.exists());
                 draft.save(&path, &options, &settings, &context).unwrap();
                 assert!(draft.save(&path, &options, &settings, &context).is_err());
                 let (loaded, restored) = Draft::load(&path, &options, &settings, 4).unwrap();

@@ -289,7 +289,6 @@ pub struct Settings {
     pub sampler: Sampler,
     /// Steps on a smaller video grid before returning to the full grid.
     pub draft_steps: usize,
-    draft: DraftGrid,
     pub steps: usize,
     pub seed: u64,
     pub shift_video: f32,
@@ -304,13 +303,40 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub(crate) fn preview_shape(&self) -> GenerationShape {
+    fn draft_grid(
+        &self,
+        options: &HashMap<&str, &str>,
+        shared_steps: bool,
+    ) -> Result<DraftGrid, Box<dyn Error>> {
+        let draft = DraftGrid::parse(options, &self.shape, self.draft_steps)?;
+        if draft.temporal.is_some() && shared_steps {
+            return Err("temporal drafts need local DiT steps because worker sessions carry no frame times. Use mmh3 generate with local steps or a single-device DWD request".into());
+        }
+        if self.draft_steps > 0 {
+            if self.draft_steps >= self.steps {
+                return Err("--draft-steps must leave at least one step at full size".into());
+            }
+            if !(self.keyframes.is_empty()
+                && self.references.is_empty()
+                && self.sounds.is_empty()
+                && self.clips.is_empty())
+            {
+                return Err("--draft-steps cannot be combined with keyframes or references".into());
+            }
+        }
+        Ok(draft)
+    }
+
+    pub(crate) fn preview_shape(
+        &self,
+        options: &HashMap<&str, &str>,
+    ) -> Result<GenerationShape, Box<dyn Error>> {
         let mut shape = self.shape;
-        if self.draft.spatial {
+        if DraftGrid::parse(options, &shape, self.draft_steps)?.spatial {
             shape.width /= 2;
             shape.height /= 2;
         }
-        shape
+        Ok(shape)
     }
 
     /// The same as `workers_for`, for a caller that keeps the addresses.
@@ -625,14 +651,6 @@ impl Settings {
             })
             .collect();
         let draft_steps = option_number(options, "draft-steps", 0)?;
-        let draft = DraftGrid::parse(options, &shape, draft_steps)?;
-        if draft.temporal.is_some()
-            && machines
-                .iter()
-                .any(|(_, units)| units & mmh3_core::worker::CAPABILITY_DIT_SHARD != 0)
-        {
-            return Err("temporal drafts need local DiT steps because worker sessions carry no frame times. Use mmh3 generate with local steps or a single-device DWD request".into());
-        }
         let mut settings = Settings {
             shape,
             keyframes,
@@ -643,7 +661,6 @@ impl Settings {
             schedule,
             sampler,
             draft_steps,
-            draft,
             seed: option_number(options, "seed", 0)? as u64,
             shift_video,
             shift_audio,
@@ -653,18 +670,12 @@ impl Settings {
         if options.contains_key("latent-upscaler") {
             crate::models::model_file(options, "latent-upscaler", &["latent_upscale_models"])?;
         }
-        if settings.draft_steps > 0 {
-            if settings.draft_steps >= settings.steps {
-                return Err("--draft-steps must leave at least one step at full size".into());
-            }
-            if !(settings.keyframes.is_empty()
-                && settings.references.is_empty()
-                && settings.sounds.is_empty()
-                && settings.clips.is_empty())
-            {
-                return Err("--draft-steps cannot be combined with keyframes or references".into());
-            }
-        }
+        settings.draft_grid(
+            options,
+            machines
+                .iter()
+                .any(|(_, units)| units & mmh3_core::worker::CAPABILITY_DIT_SHARD != 0),
+        )?;
         checkpoint::validate(options, &settings)?;
         let checked = before_lending(&settings)?;
         settings.workers = machines
@@ -732,6 +743,14 @@ pub(crate) fn sample_videos(
     use mmh3_core::vision::{PromptReference, VisionGrid};
     use std::time::Instant;
 
+    let grid = settings.draft_grid(
+        options,
+        settings
+            .workers
+            .iter()
+            .any(|worker| worker.units & mmh3_core::worker::CAPABILITY_DIT_SHARD != 0),
+    )?;
+    checkpoint::validate(options, settings)?;
     let prompt = match (options.get("prompt"), options.get("prompt-file")) {
         (Some(prompt), None) => Some((*prompt).to_owned()),
         (None, Some(path)) => Some(std::fs::read_to_string(path)?),
@@ -904,7 +923,7 @@ pub(crate) fn sample_videos(
             sampler: settings.sampler,
             options,
             draft_steps: settings.draft_steps,
-            draft: settings.draft,
+            draft: grid,
             sparse: sparse_attention(options, gated)?,
             dwd,
         };
@@ -1003,7 +1022,7 @@ pub(crate) fn sample_videos(
     } else {
         // The official pipeline draws video noise before audio noise.
         let mut noise = NormalSampler::new(settings.seed);
-        let video_shape = settings.draft.video_shape(shape);
+        let video_shape = grid.video_shape(shape);
         let audio_shape = shape.audio_latent_shape();
         if settings.draft_steps > 0 {
             println!(
@@ -1140,7 +1159,7 @@ pub(crate) fn sample_videos(
                             video_features = Some(features);
                             outputs
                         } else if step < draft_steps
-                            && let Some(draft) = settings.draft.temporal
+                            && let Some(draft) = grid.temporal
                         {
                             model.forward_temporal_draft(&inputs, step_sparse.as_ref(), draft)?
                         } else {
@@ -1150,7 +1169,7 @@ pub(crate) fn sample_videos(
                     }
                 }
             };
-            let update = SamplingStep::new(step, settings);
+            let update = SamplingStep::new(step, settings, grid);
             if step + 1 == draft_steps
                 && let Some(path) = options.get("save-draft")
             {
@@ -1227,13 +1246,13 @@ pub(crate) struct SamplingStep<'a> {
 }
 
 impl<'a> SamplingStep<'a> {
-    pub fn new(step: usize, settings: &'a Settings) -> Self {
+    pub fn new(step: usize, settings: &'a Settings, grid: DraftGrid) -> Self {
         Self {
             step,
             draft_steps: settings.draft_steps,
             sampler: settings.sampler,
             sigmas: &settings.schedule.video,
-            draft: settings.draft,
+            draft: grid,
         }
     }
 
@@ -2137,7 +2156,6 @@ mod sampling_tests {
             schedule: Schedule::uniform(1, 1.0, 1.0),
             sampler: Sampler::Euler,
             draft_steps: 0,
-            draft: DraftGrid::default(),
             steps: 1,
             seed: 1,
             shift_video: 1.0,
@@ -2264,6 +2282,22 @@ mod sampling_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_the_step_count_recomputes_the_draft_grid() {
+        let options = HashMap::from([("draft-steps", "1"), ("width", "128"), ("height", "64")]);
+        let mut settings = Settings::parse(&options, &[]).unwrap();
+        assert!(settings.draft_grid(&options, false).unwrap().spatial);
+        settings.draft_steps = 0;
+        let grid = settings.draft_grid(&options, false).unwrap();
+        assert_eq!(
+            grid.video_shape(&settings.shape),
+            settings.shape.video_latent_shape()
+        );
+        assert_eq!(settings.preview_shape(&options).unwrap().width, 128);
+        settings.draft_steps = settings.steps;
+        assert!(settings.draft_grid(&options, false).is_err());
+    }
 
     #[test]
     fn drafts_only_reduce_the_selected_axes() {

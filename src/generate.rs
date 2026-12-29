@@ -40,11 +40,11 @@ fn command_options<'a>(
 fn output_shape(
     options: &HashMap<&str, &str>,
     settings: &Settings,
-) -> mmh3_core::generation::GenerationShape {
+) -> Result<mmh3_core::generation::GenerationShape, Box<dyn Error>> {
     if options.contains_key("save-draft") {
-        settings.preview_shape()
+        settings.preview_shape(options)
     } else {
-        settings.shape
+        Ok(settings.shape)
     }
 }
 
@@ -114,7 +114,7 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
                 return Err(format!("a draft preview needs a video VAE at {path}").into());
             }
         }
-        let shape = output_shape(&options, settings);
+        let shape = output_shape(&options, settings)?;
         let spec = MediaSpec {
             width: shape.width,
             height: shape.height,
@@ -398,7 +398,7 @@ pub fn run(arguments: &[String], usage: &'static str) -> Result<(), Box<dyn Erro
     if settings.workers.is_empty() {
         return Err("this build runs nothing of its own: name a worker with --worker".into());
     }
-    let shape = output_shape(&options, &settings);
+    let shape = output_shape(&options, &settings)?;
     let spec = MediaSpec {
         width: shape.width,
         height: shape.height,
@@ -475,7 +475,7 @@ mod tests {
         let dimensions = |args: &[String]| {
             let options = command_options(args, "usage").unwrap();
             let settings = Settings::parse(&options, args).unwrap();
-            let shape = output_shape(&options, &settings);
+            let shape = output_shape(&options, &settings).unwrap();
             (shape.width, shape.height, shape.frames)
         };
         assert_eq!(dimensions(&args), (320, 192, 73));
