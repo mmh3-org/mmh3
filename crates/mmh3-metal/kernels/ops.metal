@@ -928,16 +928,18 @@ float rotated_input(device const uchar *x, uint start, uint i, uint cols, bool g
     return load_value(x, start + i, type);
 }
 
+template <uint SIMD_GROUPS, uint BLOCKS>
 void rotate_pack(device const uchar *x, device uchar *packed, device float *scales, uint row,
                  uint simd, uint lane, uint cols, bool int8, bool gated, uint type,
                  threadgroup float *maxima) {
+    static_assert(SIMD_GROUPS <= 32, "one SIMD group reduces the threadgroup maxima");
     const uint blocks = cols / 256;
     const uint start = row * cols * (gated ? 2 : 1);
-    const bool kept = blocks <= 8 * ROTATE_BLOCKS;
-    float v[ROTATE_BLOCKS][8], maximum = 0;
+    const bool kept = blocks <= SIMD_GROUPS * BLOCKS;
+    float v[BLOCKS][8], maximum = 0;
     if (kept) {
-        _Pragma("clang loop unroll(full)") for (uint k = 0; k < ROTATE_BLOCKS; ++k) {
-            const uint block = simd + k * 8;
+        _Pragma("clang loop unroll(full)") for (uint k = 0; k < BLOCKS; ++k) {
+            const uint block = simd + k * SIMD_GROUPS;
             if (block >= blocks)
                 continue;
             _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j) v[k][j] =
@@ -947,7 +949,7 @@ void rotate_pack(device const uchar *x, device uchar *packed, device float *scal
                 max(maximum, abs(v[k][j]));
         }
     } else {
-        for (uint block = simd; block < blocks; block += 8) {
+        for (uint block = simd; block < blocks; block += SIMD_GROUPS) {
             float w[8];
             for (uint j = 0; j < 8; ++j)
                 w[j] = rotated_input(x, start, block * 256 + j * 32 + lane, cols, gated, type);
@@ -960,20 +962,20 @@ void rotate_pack(device const uchar *x, device uchar *packed, device float *scal
     if (lane == 0)
         maxima[simd] = maximum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    maximum = simd_max(lane < 8 ? maxima[lane] : 0.0f);
+    maximum = simd_max(lane < SIMD_GROUPS ? maxima[lane] : 0.0f);
     const float scale = maximum == 0 ? 1.0f : maximum;
     if (simd == 0 && lane == 0)
         scales[row] = int8 ? scale / 127.0f : scale;
     if (kept) {
-        _Pragma("clang loop unroll(full)") for (uint k = 0; k < ROTATE_BLOCKS; ++k) {
-            const uint block = simd + k * 8;
+        _Pragma("clang loop unroll(full)") for (uint k = 0; k < BLOCKS; ++k) {
+            const uint block = simd + k * SIMD_GROUPS;
             if (block >= blocks)
                 continue;
             _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j)
                 pack_value(packed, row * cols + block * 256 + j * 32 + lane, v[k][j], scale, int8);
         }
     } else {
-        for (uint block = simd; block < blocks; block += 8) {
+        for (uint block = simd; block < blocks; block += SIMD_GROUPS) {
             float w[8];
             for (uint j = 0; j < 8; ++j)
                 w[j] = rotated_input(x, start, block * 256 + j * 32 + lane, cols, gated, type);
@@ -992,8 +994,8 @@ kernel void rotate_pack_linear_input(device const float *x [[buffer(0)]],
                                      uint simd [[simdgroup_index_in_threadgroup]],
                                      uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float maxima[8];
-    rotate_pack((device const uchar *)x, packed, scales, row, simd, lane, p[0], p[1], p[2], 0,
-                maxima);
+    rotate_pack<8, ROTATE_BLOCKS>((device const uchar *)x, packed, scales, row, simd, lane, p[0],
+                                  p[1], p[2], 0, maxima);
 }
 
 // Read checkpoint rows in their stored precision or write a rank's rows directly into the exchange.
@@ -1004,7 +1006,8 @@ kernel void rotate_pack_int8(device const uchar *x [[buffer(0)]],
                              uint simd [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float maxima[8];
-    rotate_pack(x, packed + p[2], scales, row, simd, lane, p[0], true, false, p[1], maxima);
+    rotate_pack<8, ROTATE_BLOCKS>(x, packed + p[2], scales, row, simd, lane, p[0], true, false,
+                                  p[1], maxima);
 }
 
 // The 256-value blocks of a row a SIMD group of add_norm_pack keeps: rows of up to 6,144 values.

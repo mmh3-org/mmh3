@@ -30,7 +30,7 @@ private final class Context {
     let tensorSource: String
     var tensorLibrary: MTLLibrary?
     lazy var fragmentLayout = probeFragments()
-    var pipelines: [String: (state: MTLComputePipelineState, split: GridSplit?)] = [:]
+    var pipelines: [String: (state: MTLComputePipelineState, split: GridSplit?, groupWidth: Int?)] = [:]
     var pending: MTLCommandBuffer?
     var activeEncoder: MTLComputeCommandEncoder?
     var activePipeline: MTLComputePipelineState?
@@ -750,14 +750,33 @@ func metalDispatch(
     autoreleasepool {
         locked(pointer) { ctx in
             do {
-                let key = String(cString: name)
+                let baseKey = String(cString: name)
+                let (key, preferredWidth): (String, Int?) =
+                    if baseKey == "rotate_pack_linear_input" || baseKey == "rotate_pack_int8",
+                    groups, groupSize == 256, bytes >= MemoryLayout<UInt32>.stride {
+                        switch parameters.loadUnaligned(as: UInt32.self) {
+                        case ...2048:
+                            (baseKey == "rotate_pack_linear_input"
+                                ? "rotate_pack_linear_input_narrow"
+                                : "rotate_pack_int8_narrow", 256)
+                        case ...16384:
+                            (baseKey == "rotate_pack_linear_input"
+                                ? "rotate_pack_linear_input_wide"
+                                : "rotate_pack_int8_wide", 512)
+                        default:
+                            (baseKey, nil)
+                        }
+                    } else {
+                        (baseKey, nil)
+                    }
                 let pipeline: MTLComputePipelineState
                 let split: GridSplit?
+                let groupWidth: Int?
                 if let cached = ctx.pipelines[key] {
-                    (pipeline, split) = cached
+                    (pipeline, split, groupWidth) = cached
                 } else {
                     var library = ctx.library
-                    if key.hasPrefix("mpp_") {
+                    if baseKey.hasPrefix("mpp_") {
                         guard #available(macOS 26.0, *), ctx.device.supportsFamily(.apple7) else {
                             throw BridgeError.message("MPP TensorOps requires macOS 26 and an Apple silicon GPU")
                         }
@@ -785,25 +804,43 @@ func metalDispatch(
 
                     // Older libraries only have the original entry points. Keep the grid
                     // selected with the pipeline so both hosts can submit the same logical tiles.
-                    let layout: GridSplit? = switch key {
-                    case "mpp_attention_unmasked_128", "mpp_sparse_attention_128": (2, 128)
-                    case "mpp_int8_inside", "mpp_int8_halves_inside": (4, 256)
-                    case "mpp_int8_qkv_inside": (2, 256)
-                    default: nil
+                    var chosen: (MTLComputePipelineState, GridSplit?, Int?)?
+                    if let preferredWidth, let specialized = library.makeFunction(name: key) {
+                        let candidate = try ctx.device.makeComputePipelineState(function: specialized)
+                        if preferredWidth <= candidate.maxTotalThreadsPerThreadgroup {
+                            chosen = (candidate, nil, preferredWidth)
+                        }
                     }
-                    let canSplit = layout != nil && ctx.fragmentLayout == .consecutive
-                    let partial = canSplit ? library.makeFunction(name: key + "_split") : nil
-                    guard let function = partial ?? library.makeFunction(name: key) else {
-                        throw BridgeError.message("Missing Metal kernel: \(key)")
-                    }
+                    if let chosen {
+                        (pipeline, split, groupWidth) = chosen
+                    } else if key != baseKey, let cachedBase = ctx.pipelines[baseKey] {
+                        (pipeline, split, groupWidth) = cachedBase
+                    } else {
+                        let layout: GridSplit? = switch baseKey {
+                        case "mpp_attention_unmasked_128", "mpp_sparse_attention_128": (2, 128)
+                        case "mpp_int8_inside", "mpp_int8_halves_inside": (4, 256)
+                        case "mpp_int8_short", "mpp_int8_halves_short": (8, 256)
+                        case "mpp_int8_qkv_inside": (2, 256)
+                        default: nil
+                        }
+                        let canSplit = layout != nil && ctx.fragmentLayout == .consecutive
+                        let partial = canSplit ? library.makeFunction(name: baseKey + "_split") : nil
+                        guard let function = partial ?? library.makeFunction(name: baseKey) else {
+                            throw BridgeError.message("Missing Metal kernel: \(baseKey)")
+                        }
 
-                    pipeline = try ctx.device.makeComputePipelineState(function: function)
-                    split = partial != nil ? layout : nil
-                    ctx.pipelines[key] = (pipeline, split)
+                        pipeline = try ctx.device.makeComputePipelineState(function: function)
+                        split = partial != nil ? layout : nil
+                        groupWidth = nil
+                        if key != baseKey {
+                            ctx.pipelines[baseKey] = (pipeline, split, groupWidth)
+                        }
+                    }
+                    ctx.pipelines[key] = (pipeline, split, groupWidth)
                 }
 
                 guard
-                    !(key.hasPrefix("attention_") || key.hasPrefix("mpp_"))
+                    !(baseKey.hasPrefix("attention_") || baseKey.hasPrefix("mpp_") || baseKey.hasPrefix("rotate_pack_"))
                     || pipeline.threadExecutionWidth == 32
                 else {
                     throw BridgeError.message("Tiled attention requires 32-thread SIMD groups")
@@ -813,7 +850,7 @@ func metalDispatch(
                 if let split, !groups || groupSize != split.logicalWidth || threads < 0 || threads > Int(UInt32.max) / parts {
                     throw BridgeError.message("Invalid split Metal grid")
                 }
-                let width = groupSize / parts
+                let width = groupWidth ?? (groupSize / parts)
                 guard width <= pipeline.maxTotalThreadsPerThreadgroup else {
                     throw BridgeError.message("Could not create Metal compute command")
                 }
