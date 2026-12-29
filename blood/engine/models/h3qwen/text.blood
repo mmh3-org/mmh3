@@ -35,10 +35,21 @@ fn embed(mut g: h3graph.Graph, ids: [u32]) -> h3graph.Buffer fails { h3graph.Pro
         fail h3graph.Problem { message: "invalid prompt or embedding table" }
     }
     let width = t.shape[1]
-    let bytes = width * size
-    let rows = Vec.with_capacity<h3graph.Buffer>(ids.len())
+    if ids.len() > 4294967295 / width { fail h3graph.Problem { message: "matrix extent overflow" } }
     for id in ids {
         if id.to_u64() >= t.shape[0] { fail h3graph.Problem { message: "invalid token $id" } }
+    }
+    let bytes = width * size
+    let positions = Map.new<u32, u32>()
+    let order = Vec.with_capacity<u32>(ids.len())
+    let rows = Vec.with_capacity<h3graph.Buffer>(ids.len())
+    for id in ids {
+        if positions.lookup(id) is .Some(index) {
+            order.push(index)
+            continue
+        }
+        positions.insert(id, rows.len().to_u32())
+        order.push(rows.len().to_u32())
         let row = g.bind(1, width, bytes, .Checkpoint { key: name.clone(), file: t.file, offset: t.offset + id.to_u64() * bytes })?
         if code != 0 {
             let out = g.empty(1, width)?
@@ -47,7 +58,12 @@ fn embed(mut g: h3graph.Graph, ids: [u32]) -> h3graph.Buffer fails { h3graph.Pro
         }
         rows.push(row)
     }
-    g.concat(rows, false)?
+    if rows.len() == ids.len() { return g.concat(rows, false)? }
+    let table = if rows.len() == 1 { rows[0] } else { g.concat(rows, false)? }
+    let indices = g.words(move order)?
+    let out = g.empty(ids.len(), width)?
+    g.run("embedding", [table, indices, out], [out.len().to_u32(), width.to_u32(), 0], out.len(), false)?
+    out
 }
 
 fn norm(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {

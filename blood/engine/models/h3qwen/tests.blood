@@ -14,7 +14,60 @@ test "embedding binds ordered BF16 rows including repeated tokens" {
             }
         }
     }
-    assert offsets.len() == 3 && offsets[0] == 156 && offsets[1] == 100 && offsets[2] == 156
+    assert offsets.len() == 2 && offsets[0] == 156 && offsets[1] == 100
+    check_gather(g, x, 2, [0, 1, 0])?
+}
+
+priv fn check_gather(g: h3graph.Graph, x: h3graph.Buffer, rows: u64, order: [u32]) fails { h3graph.Problem } {
+    let plan = g.schedule([x])?
+    assert !plan.scratch[x.index()]
+    let .Kernel { name, args, params, .. } = g.ops[g.ops.len()-1] else { assert false; return }
+    assert name == "embedding" && args[0].rows == rows && args[2] == x
+    assert params == [x.len().to_u32(), x.cols.to_u32(), 0]
+    let index = args[1].index()
+    for op in g.ops {
+        if op is .Bind { buf, source } && buf.index() == index && source is .Words(values) {
+            assert values.len() == order.len()
+            for i in 0..order.len() { assert values[i] == order[i] }
+            return
+        }
+    }
+    assert false
+}
+
+test "repeated picture placeholders share one row in all embedding formats" {
+    for dtype in ["F32", "F16", "BF16"] {
+        let g = h3graph.Graph.new()
+        let bytes: u64 = if dtype == "F32" { 48 } else { 24 }
+        g.tensors.insert("embed_tokens.weight", h3graph.Tensor { shape: [3, 4], dtype: dtype.clone(), offset: 0, bytes })
+        let x = embed(mut g, Vec.filled<u32>(1024, 2))?
+        let reads: u64 = 0
+        for op in g.ops {
+            if op is .Bind { source, .. } && source is .Checkpoint { .. } { reads += 1 }
+        }
+        assert x.rows == 1024 && x.cols == 4 && reads == 1
+        check_gather(g, x, 1, Vec.filled<u32>(1024, 0))?
+    }
+}
+
+test "invalid tokens leave no reads and distinct tokens need no gather" {
+    let g = h3graph.Graph.new()
+    g.tensors.insert("embed_tokens.weight", h3graph.Tensor { shape: [3, 4], dtype: "F32", offset: 0, bytes: 48 })
+    assert (try embed(mut g, [1, 1, 3])).is_err()
+    assert g.ops.len() == 0
+    let _ = embed(mut g, [2, 1, 0])?
+    let .Kernel { name, .. } = g.ops[g.ops.len()-1] else { assert false; return }
+    assert name == "copy_rows"
+    let _ = embed(mut g, [2])?
+    let .Kernel { name: single, .. } = g.ops[g.ops.len()-1] else { assert false; return }
+    assert single == "copy_rows"
+}
+
+test "expanded prompts must fit the gather even if their table fits" {
+    let g = h3graph.Graph.new()
+    g.tensors.insert("embed_tokens.weight", h3graph.Tensor { shape: [1, 2147483648], dtype: "F16", offset: 0, bytes: 4294967296 })
+    assert (try embed(mut g, [0, 0])).is_err()
+    assert g.ops.len() == 0
 }
 
 test "interleaved MRoPE returns to time at frequency sixty" {
