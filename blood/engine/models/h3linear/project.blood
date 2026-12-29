@@ -70,9 +70,7 @@ fn addend(mut g: h3graph.Graph, x: h3graph.Buffer, down: str, up: str, mode: Pre
 }
 
 fn packed_down(mut g: h3graph.Graph, p: Packed, down: str) -> h3graph.Buffer fails { h3graph.Problem } {
-    let d = g.array(down)?
-    let rotated = rotate(mut g, d)?
-    let q = pack_rows(mut g, rotated, .Int8, .Plain)?
+    let q = pack_down(mut g, down)?
     product(mut g, p, q.values, Finish { scales: .Some(q.scales) })?
 }
 

@@ -33,6 +33,32 @@ pub fn pack(mut g: h3graph.Graph, x: h3graph.Buffer, precision: Precision) -> Pa
     pack_rows(mut g, x, precision, .Rotate)?
 }
 
+// A single group per row needs enough rows to fill the GPU. Above seven
+// blocks per SIMD group the kernel would repeat the rotation.
+fn direct_rotation(x: h3graph.Buffer) -> bool {
+    x.rows >= 64 && x.cols % 256 == 0 && x.cols <= 7 * 8 * 256
+}
+
+fn split_rotation(mut g: h3graph.Graph, x: h3graph.Buffer) -> Packed fails { h3graph.Problem } {
+    let rotated = rotate(mut g, x)?
+    pack_rows(mut g, rotated, .Int8, .Plain)?
+}
+
+fn pack_down(mut g: h3graph.Graph, key: str) -> Packed fails { h3graph.Problem } {
+    let x = g.weight(key)?
+    let code = g.value_code(key)?
+    if code > 2 || !direct_rotation(x) {
+        let rows = g.array(key)?
+        return split_rotation(mut g, rows)?
+    }
+    let width: u64 = if code == 0 { 4 } else { 2 }
+    if x.bytes != x.len() * width { fail h3graph.Problem { message: "incompatible storage for $key" } }
+    let values = g.bind(x.rows, x.cols, x.len(), .Empty)?
+    let scales = g.empty(x.rows, 1)?
+    g.run("rotate_pack_int8", [x, values, scales], [x.cols.to_u32(), code, 0], x.rows, true)?
+    Packed { original: .None, values, scales, precision: .Int8 }
+}
+
 struct Finish {
     scales: Option<h3graph.Buffer> = .None
     bias: Option<h3graph.Buffer> = .None

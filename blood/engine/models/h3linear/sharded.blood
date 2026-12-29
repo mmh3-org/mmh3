@@ -30,8 +30,7 @@ pub fn project_heads(mut g: h3graph.Graph, x: h3graph.Buffer, name: str, tokens:
     if heads == 0 || heads > 65536 || first >= heads || count == 0 || count > heads-first {
         fail h3graph.Problem { message: "invalid attention heads" }
     }
-    let rotated = rotate(mut g,x)?
-    let p = pack_rows(mut g,rotated,.Int8,.Plain)?
+    let p = if direct_rotation(x) { pack(mut g,x,.Int8)? } else { split_rotation(mut g,x)? }
     let (all,scales) = g.gather(p.values,p.scales,tokens)?
     let input = Packed { original: .None, values: all, scales, precision: .Int8 }
     let mid: Option<h3graph.Buffer> = .None
@@ -132,6 +131,7 @@ test "a rank shares one adapter product across all three head ranges" {
                 }
             }
             assert uses == 3
+            assert dispatch(g,"rotate_pack_int8",[256,2,0],64,true) == quantised
             assert dispatch(g,"scaled_half_weight",[16384,2,1065353216],16384,false) == !quantised
             assert dispatch(g,"dequantize_rows",[(tokens*256).to_u32(),256],tokens*256,false) == !quantised
         }
@@ -154,6 +154,36 @@ test "two head ranges in one graph bind distinct weight and adapter slices" {
         let lo = g.weight("lora.qkv.heads_0_1_$j.up")?
         let hi = g.weight("lora.qkv.heads_1_1_$j.up")?
         assert lo.index() != hi.index()
+    }
+}
+
+test "a rank packs its own rows before gathering the full sequence" {
+    for (rows,cols) in [(63u64,5376u64),(64u64,5376u64),(64u64,14592u64)] {
+        let g = h3graph.Graph.new()
+        conv(mut g,"qkv",768,cols)
+        let x = g.empty(rows,cols)?
+        let y = project_heads(mut g,x,"qkv",129,2,1,1,false)?
+        assert y.rows == 129 && y.cols == 384
+        let direct = rows == 64 && cols == 5376
+        assert dispatch(g,"hadamard",[0],rows*cols/256,true) == !direct
+        let packed: Option<(h3graph.Buffer,h3graph.Buffer)> = .None
+        let gathered = false
+        for op in g.ops {
+            if op is .Kernel { name, args, params, count, groups } {
+                if name == "rotate_pack_linear_input" || name == "pack_linear_input" {
+                    assert packed is .None && count == rows && groups && params == [cols.to_u32(),1u32,0u32]
+                    assert (name == "rotate_pack_linear_input") == direct
+                    packed = .Some((args[1],args[2]))
+                }
+            }
+            if op is .Gather { x,scales, .. } {
+                assert !gathered && packed == .Some((x,scales))
+                gathered = true
+            }
+        }
+        assert gathered
+        let half = g.bind(rows,cols,rows*cols*2,.Empty)?
+        assert (try project_heads(mut g,half,"qkv",129,2,1,1,false)) is .Err(_)
     }
 }
 

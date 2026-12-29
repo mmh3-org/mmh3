@@ -51,6 +51,39 @@ test "LoRA shares packed rows and fuses the up product" {
     assert dispatch(g, "mpp_int8_halves_short", [3, 64, 256, 27, 8, 4], 1, true)
 }
 
+test "whole LoRA rows pack from checkpoint precision when they fit the register pass" {
+    for dtype in ["F32", "F16", "BF16", "I8"] {
+        for rank in [63u64, 64u64] {
+            for cols in [5376u64, 14336u64, 14592u64] {
+                let g = h3graph.Graph.new()
+                conv(mut g, "q", 128, cols)
+                tensor(mut g, "lora.q.down", dtype, rank, cols)
+                tensor(mut g, "lora.q.up", "F16", 128, rank)
+                let x = g.empty(7, cols)?
+                let _ = linear(mut g, x, "q")?
+                let code = g.value_code("lora.q.down")?
+                let direct = rank == 64 && cols <= 14336 && dtype != "I8"
+                let raw = g.weight("lora.q.down")?
+                let packed = false
+                for op in g.ops {
+                    if op is .Kernel { name, args, params, count, groups } {
+                        if name == "rotate_pack_int8" {
+                            assert !packed && groups && count == rank && params == [cols.to_u32(), code, 0u32]
+                            assert args.len() == 3 && args[0] == raw
+                            assert args[1].bytes == rank*cols && args[2].bytes == rank*4
+                            packed = true
+                        }
+                    }
+                }
+                assert packed == direct
+                assert dispatch(g, "hadamard", [0], rank*cols/256, true) == !direct
+                assert dispatch(g, "pack_linear_input", [cols.to_u32(), 1, 0], rank, true) == !direct
+                assert dispatch(g, "convert_float", [(rank*cols).to_u32(), code, 0], rank*cols, false) == (!direct && code != 0)
+            }
+        }
+    }
+}
+
 test "sharing an input keeps bias and LoRA local to their projection" {
     let g = h3graph.Graph.new()
     conv(mut g, "q", 64, 256)
