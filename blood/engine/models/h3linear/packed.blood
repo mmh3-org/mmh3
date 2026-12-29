@@ -134,13 +134,18 @@ fn product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish) -> h3g
     let out = if f.addend is .Some(a) { a } else { g.empty(m, width)? }
     let kernel = if w.bytes == w.len() { "mpp_fp16" } else { "mpp_fp16_weights" }
     let band: u32 = 4
-    let tile: u64 = 64
+    let tile_rows: u64 = 128
+    let tile_cols: u64 = 64
     if p.precision == .Int8 {
         let whole = n >= 32 && k % 256 == 0
         let short = whole && m < 64
-        tile = if short { 256 } else { 128 }
+        tile_cols = if short { 256 } else { 128 }
         if short {
             kernel = if f.gated { "mpp_int8_halves_short" } else { "mpp_int8_short" }
+        } else if whole && n <= 128 && !f.gated {
+            kernel = "mpp_int8_narrow"
+            tile_rows = 64
+            tile_cols = 32
         } else if f.gated {
             kernel = if whole { "mpp_int8_halves_inside" } else { "mpp_int8_halves" }
         } else {
@@ -150,7 +155,7 @@ fn product(mut g: h3graph.Graph, p: Packed, w: h3graph.Buffer, f: Finish) -> h3g
         band = if n >= 2 * k { 16 } else { 2 }
     }
     g.run(kernel, [x, w, out, p.scales, scales, bias, mid, up],
-        [m.to_u32(), n.to_u32(), k.to_u32(), flags, rank, band], tiles(m, 128) * tiles(n, tile), true)?
+        [m.to_u32(), n.to_u32(), k.to_u32(), flags, rank, band], tiles(m, tile_rows) * tiles(n, tile_cols), true)?
     out
 }
 

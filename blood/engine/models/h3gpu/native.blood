@@ -149,6 +149,7 @@ priv fn room(d: Device, plan: h3graph.Schedule, cached: u64) -> u64 needs { Gpu 
 
 priv fn group_size(name: str) -> u64 {
     match name {
+        "mpp_int8_narrow" => 32
         "mpp_lora" | "mpp_attention_64" | "mpp_attention_unmasked_64" | "mpp_attention_96" | "mpp_attention_128" | "mpp_attention_unmasked_128" |
         "mpp_attention_int8_128" | "mpp_sparse_attention_128" | "mpp_sparse_attention_int8_128" => 128
         _ => 256

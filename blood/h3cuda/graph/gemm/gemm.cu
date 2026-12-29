@@ -171,18 +171,25 @@ cudaError_t launch_gemm(const char *name, void *const *b, size_t n, const uint32
     bool halves =
         is("mpp_int8_halves") || is("mpp_int8_halves_inside") || is("mpp_int8_halves_short");
     bool short_rows = is("mpp_int8_short") || is("mpp_int8_halves_short");
-    bool integer = short_rows || halves || is("mpp_int8") || is("mpp_int8_inside");
+    bool narrow = is("mpp_int8_narrow");
+    bool integer = narrow || short_rows || halves || is("mpp_int8") || is("mpp_int8_inside");
     bool lora = is("mpp_lora");
     bool mixed = is("mpp_fp16");
     if (!integer && !lora && !mixed && !is("mpp_fp16_weights"))
         return cudaErrorNotSupported;
-    if (!blas || !b || !p || !groups || group != (lora ? 128u : 256u) || n != (lora ? 3u : 8u) ||
-        np != (lora ? 3u : 6u) || !b[0] || !b[1] || !b[2])
+    if (!blas || !b || !p || !groups ||
+        group != (narrow ? 32u
+                  : lora ? 128u
+                         : 256u) ||
+        n != (lora ? 3u : 8u) || np != (lora ? 3u : 6u) || !b[0] || !b[1] || !b[2])
         return cudaErrorInvalidValue;
     uint64_t m = p[0], cols = p[1], k = p[2];
     unsigned flags = lora ? 0 : p[3], rank = lora ? 0 : p[4];
     bool gated = flags & Gate;
-    unsigned tm = lora ? 64 : 128, tn = short_rows ? 256 : integer ? 128 : 64;
+    if (narrow && (m < 64 || cols < 32 || cols > 128 || k % 256 || gated))
+        return cudaErrorInvalidValue;
+    unsigned tm = lora || narrow ? 64 : 128;
+    unsigned tn = narrow ? 32 : short_rows ? 256 : integer ? 128 : 64;
     if (!m || !cols || !k || m * k > INT_MAX || cols * k > INT_MAX ||
         m * (gated ? cols / 2 : cols) > INT_MAX ||
         count != ((m + tm - 1) / tm) * ((cols + tn - 1) / tn))

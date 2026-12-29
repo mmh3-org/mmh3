@@ -68,6 +68,26 @@ test "short products use all eight groups across columns before a second row til
     assert dispatch(g, "mpp_int8_halves_inside", [64, 288, 256, 17, 0, 4], 3, true)
 }
 
+test "narrow INT8 projections give each complete or partial 64 by 32 tile its own group" {
+    let g = h3graph.Graph.new()
+    let x = g.input("tokens", 129, 256)?
+    for width in [31u64, 32, 64, 73, 128, 129] {
+        let name = "projection_$width"
+        conv(mut g, name, width, 256)
+        let y = linear(mut g, x, name)?
+        assert y.cols == width && y.rows == 129
+    }
+    assert dispatch(g, "mpp_int8", [129, 31, 256, 1, 0, 4], 2, true)
+    assert dispatch(g, "mpp_int8_narrow", [129, 32, 256, 1, 0, 4], 3, true)
+    assert dispatch(g, "mpp_int8_narrow", [129, 64, 256, 1, 0, 4], 6, true)
+    assert dispatch(g, "mpp_int8_narrow", [129, 73, 256, 1, 0, 4], 9, true)
+    assert dispatch(g, "mpp_int8_narrow", [129, 128, 256, 1, 0, 4], 12, true)
+    assert dispatch(g, "mpp_int8_inside", [129, 129, 256, 1, 0, 4], 4, true)
+    let gated = swiglu(mut g, x, "projection_64")?
+    assert gated.cols == 32
+    assert dispatch(g, "mpp_int8_halves_inside", [129, 64, 256, 17, 0, 4], 2, true)
+}
+
 test "scale and convert directly from checkpoint storage" {
     let g = h3graph.Graph.new()
     tensor(mut g, "up", "BF16", 16, 32)
