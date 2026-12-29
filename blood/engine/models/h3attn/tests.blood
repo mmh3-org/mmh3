@@ -100,6 +100,42 @@ test "VSA gated float with non-contiguous prefix and odd head count" {
     assert a[5] == b[0] && b[6] == c[8] && c[10] == gate && c[3] == out
 }
 
+test "only large, full-width, unmasked float grids share keys across queries" {
+    let g = h3graph.Graph.new()
+    let q = g.empty(65, 32 * 128)?
+    let k = g.empty(17, 4 * 128)?
+    let out = attention(mut g, q, k, k, 32, 4, false, false)?
+    let shared = kernel(g, "attention_unmasked_128", [17, 32, 4, 128, 0, 65], 96, true)
+    assert shared[3] == out
+    let masked = attention(mut g, q, q, q, 32, 32, true, false)?
+    let causal = kernel(g, "attention_128", [65, 32, 32, 128, 1, 65], 288, true)
+    assert causal[3] == masked
+
+    let windows = h3graph.Graph.new()
+    let qkv = windows.empty(130, 16 * 384)?
+    let norm = windows.empty(1, 128)?
+    let split = fused(mut windows, qkv, 16, norm, norm, 1e-5, .None, false, false, false, 2)?
+    let grouped = kernel(windows, "attention_unmasked_128", [65, 16, 16, 128, 0, 65], 96, true)
+    assert grouped[3] == split
+}
+
+test "float key sharing leaves small grids, padded heads and half precision alone" {
+    for (rows, heads, dim, half, name, blocks) in [
+        (63u64, 64u64, 128u64, false, "attention_128", 8u64),
+        (64, 31, 128, false, "attention_128", 8),
+        (64, 32, 127, false, "attention_128", 8),
+        (64, 32, 128, true, "mpp_attention_unmasked_128", 1),
+        (64, 32, 128, false, "attention_unmasked_128", 2)
+    ] {
+        let g = h3graph.Graph.new()
+        let q = g.empty(rows, heads * dim)?
+        let k = g.empty(17, dim)?
+        let out = attention(mut g, q, k, k, heads, 1, false, half)?
+        let args = kernel(g, name, [17, heads.to_u32(), 1, dim.to_u32(), 0, rows.to_u32()], blocks * heads, true)
+        assert args[3] == out
+    }
+}
+
 test "dense windows stay separate in float and unmasked half" {
     let g = h3graph.Graph.new()
     let qkv = g.empty(27, 384)?

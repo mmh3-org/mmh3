@@ -32,6 +32,7 @@ DIMENSIONS = {
     "audio_pool_heads": (1, 2, 3), "video_unpatch": (1, 2, 3, 4),
     "video_blend_tile": (7, 8), "video_write_frames": (1, 5),
     "swiglu": (1,), "swiglu_interleaved": (1,), "interleave_swiglu_rows": (1,),
+    "attention_unmasked_128": (0, 1, 2, 3, 5),
     "attention_inputs": (0, 4), "pad_heads_to_half": (1, 2), "unpad_heads": (1, 2),
     "finish_linear": (1,), "shard_pack": (1, 2, 3), "shard_unpack": (1, 2),
     "dequantize_rows": (1,), "veda_gather": (2, 3), "veda_scatter": (2,),

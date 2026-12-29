@@ -1724,8 +1724,15 @@ fn float_attention(
     causal: bool,
 ) -> Result<Array> {
     let out = Array::empty(device, queries * windows, heads * dim)?;
+    // Sharing K/V across four queries leaves too few independent SIMD groups on small grids.
+    let (kernel, tile) =
+        if dim == 128 && !causal && queries >= 64 && queries * heads * windows >= 2048 {
+            ("attention_unmasked_128".to_owned(), 32)
+        } else {
+            (format!("attention_{}", dim.next_power_of_two().max(32)), 8)
+        };
     device.run(
-        &format!("attention_{}", dim.next_power_of_two().max(32)),
+        &kernel,
         &[q, k, v, &out.buffer],
         &[
             keys as u32,
@@ -1735,7 +1742,7 @@ fn float_attention(
             causal as u32,
             queries as u32,
         ],
-        queries.div_ceil(8) * heads * windows,
+        queries.div_ceil(tile) * heads * windows,
         true,
     )?;
     Ok(out)
@@ -2333,14 +2340,50 @@ mod tests {
     }
 
     #[test]
+    fn shared_float_keys_keep_every_output_bit_across_heads_and_tail_queries() {
+        let device = Device::shared().unwrap();
+        let (heads, kv_heads, keys, dim) = (32, 4, 17, 128);
+        let input = |rows: usize, cols: usize, salt: usize| {
+            let data = (0..rows * cols)
+                .map(|i| ((i * 29 + salt) % 197) as f32 / 37.0 - 2.0)
+                .collect::<Vec<_>>();
+            Array::from_f32(&device, rows, cols, &data).unwrap()
+        };
+        let k = input(keys, kv_heads * dim, 3);
+        let v = input(keys, kv_heads * dim, 7);
+        for rows in [64usize, 65, 95] {
+            let q = input(rows, heads * dim, 5);
+            let reference = Array::empty(&device, rows, heads * dim).unwrap();
+            device
+                .run(
+                    "attention_128",
+                    &[&q.buffer, &k.buffer, &v.buffer, &reference.buffer],
+                    &[
+                        keys as u32,
+                        heads as u32,
+                        kv_heads as u32,
+                        dim as u32,
+                        0,
+                        rows as u32,
+                    ],
+                    rows.div_ceil(8) * heads,
+                    true,
+                )
+                .unwrap();
+            let output = q.attention(&k, &v, heads, kv_heads, false).unwrap();
+            assert!(output.buffer.to_bytes().unwrap() == reference.buffer.to_bytes().unwrap());
+        }
+    }
+
+    #[test]
     fn rectangular_attention_windows_stay_independent() {
         let device = Device::shared().unwrap();
-        let (rows, heads) = (130, 2);
+        let (rows, heads) = (130, 16);
         let query_order: Vec<_> = (0..rows).rev().collect();
         let key_order: Vec<_> = (0..67).chain(63..130).collect();
         let queries = RowMap::new(&device, &query_order).unwrap();
         let keys = RowMap::new(&device, &key_order).unwrap();
-        for (dim, half) in [(64, false), (64, true), (128, true)] {
+        for (dim, half) in [(64, false), (128, false), (64, true), (128, true)] {
             if half && !device.supports_tensor_ops() {
                 continue;
             }

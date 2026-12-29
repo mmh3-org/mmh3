@@ -444,6 +444,65 @@ ATTENTION(64)
 ATTENTION(128)
 ATTENTION(256)
 #undef ATTENTION
+
+// Each SIMD group streams the keys in order for four independent queries.
+// Keep neighbouring groups on one head so they can reuse the same cache lines.
+kernel void attention_unmasked_128(device const float *q [[buffer(0)]],
+                                   device const float *k [[buffer(1)]],
+                                   device const float *v [[buffer(2)]],
+                                   device float *o [[buffer(3)]], constant uint *p [[buffer(4)]],
+                                   uint group [[threadgroup_position_in_grid]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint simd [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint ROWS = 4, LANES = 32, D = 128, COLS = D / LANES;
+    const uint heads = p[1], kv_heads = p[2], queries = p[5];
+    const uint blocks = (queries - 1) / (8 * ROWS) + 1;
+    const uint row = ((group % blocks) * 8 + simd) * ROWS;
+    if (row >= queries)
+        return;
+
+    const uint window = group / blocks / heads, head = (group / blocks) % heads;
+    const uint kh = head / (heads / kv_heads);
+    const size_t first = ((size_t(window) * queries + row) * heads + head) * D + lane;
+    const size_t start = (size_t(window) * p[0] * kv_heads + kh) * D + lane;
+    const float scale = rsqrt(float(p[3]));
+    float query[ROWS][COLS], acc[ROWS][COLS], maximum[ROWS], total[ROWS];
+    for (uint i = 0; i < ROWS; ++i) {
+        for (uint c = 0; c < COLS; ++c) {
+            query[i][c] = row + i < queries ? q[first + i * heads * D + c * LANES] : 0;
+            acc[i][c] = 0;
+        }
+        maximum[i] = -INFINITY;
+        total[i] = 0;
+    }
+
+    for (uint t = 0; t < p[0]; ++t) {
+        float key[COLS], value[COLS], scores[ROWS];
+        for (uint c = 0; c < COLS; ++c) {
+            const size_t offset = start + size_t(t) * kv_heads * D + c * LANES;
+            key[c] = k[offset];
+            value[c] = v[offset];
+        }
+        for (uint i = 0; i < ROWS; ++i) {
+            float dot = 0;
+            for (uint c = 0; c < COLS; ++c)
+                dot += query[i][c] * key[c];
+            scores[i] = simd_sum(dot) * scale;
+        }
+        for (uint i = 0; i < ROWS; ++i) {
+            float next = max(maximum[i], scores[i]), correction = exp(maximum[i] - next);
+            float probability = exp(scores[i] - next);
+            for (uint c = 0; c < COLS; ++c)
+                acc[i][c] = acc[i][c] * correction + probability * value[c];
+            total[i] = total[i] * correction + probability;
+            maximum[i] = next;
+        }
+    }
+    for (uint i = 0; i < ROWS && row + i < queries; ++i) {
+        for (uint c = 0; c < COLS; ++c)
+            o[first + i * heads * D + c * LANES] = acc[i][c] / total[i];
+    }
+}
 // im2col rows of sequences of p[1] samples, p[2] channels each, for a kernel of p[3] taps p[4]
 // apart that steps p[5] samples a row over p[6] samples of zero padding, giving p[7] rows a
 // sequence. The rows start at output row p[8], so that a long signal's go a slice at a time.

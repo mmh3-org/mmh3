@@ -1,4 +1,5 @@
 #include "ops.cu"
+#include <array>
 #include <cassert>
 #include <cstdio>
 
@@ -30,6 +31,12 @@ static void check(const char *name, const void *fn, size_t n, size_t np, bool gr
     }
     if (strncmp(name, "attention_", 10) == 0 || !strcmp(name, "rotary"))
         p[3] = 16;
+    if (!strcmp(name, "attention_unmasked_128")) {
+        p[1] = p[2] = 1;
+        p[3] = 128;
+        p[4] = 0;
+        p[5] = 257 * 32;
+    }
     if (!strcmp(name, "attention_inputs"))
         p[1] = 64;
     const auto stream = &data;
@@ -78,7 +85,21 @@ int main() {
     invalid("fill_zero", 1, 1, UINT32_MAX, 1);
     invalid("hadamard", 2, 1, UINT32_MAX, 256, true);
     invalid("binary_op", 3, 3, 3, 256);
+    for (auto words : {std::array<uint, 6>{17, 32, 4, 127, 0, 65},
+                       {17, 32, 4, 128, 1, 65},
+                       {17, 32, 3, 128, 0, 65},
+                       {17, 32, 0, 128, 0, 65},
+                       {17, 32, 4, 128, 0, 0},
+                       {17, UINT32_MAX, 1, 128, 0, 65},
+                       {UINT32_MAX, 32, 4, 128, 0, 65}}) {
+        assert(launch_ops("attention_unmasked_128", b, 4, words.data(), 6, 96, 256, true,
+                          nullptr) == cudaErrorInvalidValue);
+    }
     invalid("add_norm_pack", 10, 11, 1, 256, true);
+    uint rows[6] = {17, 32, 4, 128, 0, 65};
+    for (uint blocks : {95u, 97u, 96u * 16132})
+        assert(launch_ops("attention_unmasked_128", b, 4, rows, 6, blocks, 256, true, nullptr) ==
+               cudaErrorInvalidValue);
     assert(launch_ops("fill_zero", nullptr, 1, p, 1, 1, 1, false, nullptr) ==
            cudaErrorInvalidValue);
     assert(launch_ops("fill_zero", b, 1, nullptr, 1, 1, 1, false, nullptr) ==

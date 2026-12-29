@@ -62,9 +62,12 @@ priv fn pack(mut g: h3graph.Graph, x: h3graph.Buffer, dim: u64, padded: u64, sca
 
 priv fn dispatch(mut g: h3graph.Graph, q: h3graph.Buffer, k: h3graph.Buffer, v: h3graph.Buffer, heads: u64, kv_heads: u64, dim: u64, causal: bool, half: bool, windows: u64) -> h3graph.Buffer fails { h3graph.Problem } {
     let rows = q.rows / windows
-    let tile: u64 = if half { 64 } else { 8 }
+    let shared = !half && !causal && dim == 128 && rows >= 64 && q.rows * heads >= 2048
+    let tile: u64 = if half { 64 } else if shared { 32 } else { 8 }
     let kernel = if half {
         if !causal && (dim == 128 || dim == 64) { "mpp_attention_unmasked_$dim" } else { "mpp_attention_$dim" }
+    } else if shared {
+        "attention_unmasked_128"
     } else {
         let width: u64 = 32
         while width < dim { width *= 2 }

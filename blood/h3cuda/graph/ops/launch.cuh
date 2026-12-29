@@ -8,7 +8,7 @@ struct Operation {
 
 const Operation operations[] = {MMH3_GENERATED_OPERATIONS};
 
-bool valid_shape(const Operation &op, const uint *p) {
+bool valid_shape(const Operation &op, const uint *p, uint64_t count) {
     for (unsigned i = 0; i < op.words; ++i)
         if ((op.dimensions & (1u << i)) && !p[i])
             return false;
@@ -36,6 +36,13 @@ bool valid_shape(const Operation &op, const uint *p) {
         return p[1] <= p[2];
     if (k == (const void *)op_attention_sparse_128)
         return p[0] <= UINT32_MAX / 8;
+    if (k == (const void *)op_attention_unmasked_128) {
+        const uint64_t per_window = ((uint64_t(p[5]) + 31) / 32) * p[1];
+        const uint64_t windows = count / per_window;
+        return p[3] == 128 && !p[4] && p[1] % p[2] == 0 && windows && count % per_window == 0 &&
+               uint64_t(p[5]) * p[1] <= UINT32_MAX / 128 / windows &&
+               uint64_t(p[0]) * p[2] <= UINT32_MAX / 128 / windows;
+    }
     unsigned width = k == (const void *)op_attention_32    ? 32
                      : k == (const void *)op_attention_64  ? 64
                      : k == (const void *)op_attention_128 ? 128
@@ -59,7 +66,7 @@ cudaError_t launch_ops(const char *name, void *const *b, size_t n, const uint32_
     for (const auto &op : operations) {
         if (strcmp(name, op.name) != 0)
             continue;
-        if (groups != op.grouped || n != op.buffers || np != op.words || !valid_shape(op, p))
+        if (groups != op.grouped || n != op.buffers || np != op.words || !valid_shape(op, p, count))
             return cudaErrorInvalidValue;
         Arguments args{};
         for (size_t i = 0; i < n; ++i) {
