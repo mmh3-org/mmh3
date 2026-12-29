@@ -50,7 +50,14 @@ sparse-host-test: | $(OUT)
 	$(CXX) -DMMH3_FP8_SM=89 -std=c++17 -Wall -Wextra -Werror -I$(CUDA)/ops/tests -I$(CUDA_KERNELS) $(CUDA)/tests/sparse.cpp -o $(OUT)/sparse-fp8-test
 	$(OUT)/sparse-fp8-test
 
-host-test: sparse-host-test | $(OUT)
+.PHONY: ops-host-test
+ops-host-test: | $(OUT)
+	mkdir -p $(OUT)/host-ops
+	$(PYTHON) $(CUDA)/ops/generate.py $(OUT)/host-ops/ops.cu
+	$(CXX) -std=c++17 -I$(CUDA)/ops/tests -I$(OUT)/host-ops $(CUDA)/ops/tests/host.cpp -o $(OUT)/ops-test
+	$(OUT)/ops-test
+
+host-test: sparse-host-test ops-host-test | $(OUT)
 	$(CXX) -std=c++17 -Wall -Wextra -Werror $(CUDA)/tests/bf16.cpp -o $(OUT)/bf16-test
 	$(OUT)/bf16-test
 	$(CXX) -DMMH3_FP8_SM=89 -std=c++17 -Wall -Wextra -Werror -I$(CUDA)/ops/tests -I$(CUDA_KERNELS) $(CUDA)/tests/quantized.cpp -o $(OUT)/quantized-test
@@ -62,10 +69,6 @@ host-test: sparse-host-test | $(OUT)
 	$(MAKE) -C engine/models/h3codec test-abi test-native
 	$(CXX) -std=c++17 -Wall -Wextra -Werror $(CUDA)/tests/video.cpp -o $(OUT)/video-test
 	$(OUT)/video-test
-	mkdir -p $(OUT)/host-ops
-	$(PYTHON) $(CUDA)/ops/generate.py $(OUT)/host-ops/ops.cu
-	$(CXX) -std=c++17 -I$(CUDA)/ops/tests -I$(OUT)/host-ops $(CUDA)/ops/tests/host.cpp -o $(OUT)/ops-test
-	$(OUT)/ops-test
 	BLOOD="$(BLOOD)" bash h3cuda/test-host.sh
 	BLOOD="$(BLOOD)" bash h3rdma/test-host.sh
 

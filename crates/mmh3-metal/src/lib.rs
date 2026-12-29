@@ -398,6 +398,8 @@ impl Device {
         let source = CString::new(concat!(
             include_str!("../kernels/ops.metal"),
             "\n",
+            include_str!("../kernels/int4.metal"),
+            "\n",
             include_str!("../kernels/yuv420.metal")
         ))
         .unwrap();
