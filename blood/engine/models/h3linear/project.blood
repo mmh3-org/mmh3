@@ -211,6 +211,21 @@ pub fn linear(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buf
     project(mut g, x, name, .Int8, false)?
 }
 
+/// Projections of the same rows share the INT8 rotation and row scales.
+pub fn linear_many(mut g: h3graph.Graph, x: h3graph.Buffer, names: [str]) -> Vec<h3graph.Buffer> fails { h3graph.Problem } {
+    let packed: Option<Packed> = .None
+    let outputs = Vec.with_capacity<h3graph.Buffer>(names.len())
+    for name in names {
+        if !can_stack_rows(g, name, x.rows)? {
+            outputs.push(linear(mut g, x, name)?)
+            continue
+        }
+        if packed.is_none() { packed = .Some(pack(mut g, x, .Int8)?) }
+        if packed is .Some(p) { outputs.push(prepacked(mut g, p, name, false)?) }
+    }
+    move outputs
+}
+
 pub fn swiglu(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
     project(mut g, x, name, .Int8, true)?
 }

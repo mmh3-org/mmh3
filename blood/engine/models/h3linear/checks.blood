@@ -51,6 +51,24 @@ test "LoRA shares packed rows and fuses the up product" {
     assert dispatch(g, "mpp_int8_halves_short", [3, 64, 256, 27, 8, 4], 1, true)
 }
 
+test "sharing an input keeps bias and LoRA local to their projection" {
+    let g = h3graph.Graph.new()
+    conv(mut g, "q", 64, 256)
+    tensor(mut g, "q.bias", "BF16", 1, 64)
+    tensor(mut g, "lora.q.down", "BF16", 8, 256)
+    tensor(mut g, "lora.q.up", "BF16", 64, 8)
+    conv(mut g, "v", 128, 256)
+    let x = g.input("tokens", 3, 256)?
+    let out = linear_many(mut g, x, ["q", "v"])?
+    assert out.len() == 2 && out[0].cols == 64 && out[1].cols == 128
+    assert dispatch(g, "mpp_int8_short", [3, 64, 256, 11, 8, 4], 1, true)
+    assert dispatch(g, "mpp_int8_short", [3, 128, 256, 1, 0, 4], 1, true)
+    let plan = g.schedule(out)?
+    assert !plan.scratch[out[0].index()] && !plan.scratch[out[1].index()]
+    conv(mut g, "bad", 128, 512)
+    assert (try linear_many(mut g, x, ["q", "bad"])).is_err()
+}
+
 test "short products use all eight groups across columns before a second row tile fits" {
     let g = h3graph.Graph.new()
     conv(mut g, "wide", 288, 256)

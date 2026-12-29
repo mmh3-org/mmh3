@@ -88,11 +88,10 @@ fn block(mut g: h3graph.Graph, x: h3graph.Buffer, rope: h3graph.Buffer, layer: u
     let p = "layers.$layer"
     let a = "${p}.self_attn"
     let y = norm(mut g, x, "${p}.input_layernorm")?
-    let q = h3linear.linear(mut g, y, "${a}.q_proj")?
-    let k = h3linear.linear(mut g, y, "${a}.k_proj")?
-    let v = h3linear.linear(mut g, y, "${a}.v_proj")?
-    q = rotate(mut g, q, "${a}.q_norm", rope)?
-    k = rotate(mut g, k, "${a}.k_norm", rope)?
+    let qkv = h3linear.linear_many(mut g, y, ["${a}.q_proj", "${a}.k_proj", "${a}.v_proj"])?
+    let q = rotate(mut g, qkv[0], "${a}.q_norm", rope)?
+    let k = rotate(mut g, qkv[1], "${a}.k_norm", rope)?
+    let v = qkv[2]
     let attended = match prefix {
         .Some(pass) => h3attn.prefix_attention(mut g, q, k, v, pass, layer)?
         .None => h3attn.attention(mut g, q, k, v, q.cols / 128, k.cols / 128, true, half)?
@@ -100,10 +99,9 @@ fn block(mut g: h3graph.Graph, x: h3graph.Buffer, rope: h3graph.Buffer, layer: u
     let projected = h3linear.linear(mut g, attended, "${a}.o_proj")?
     let hidden = g.add(x, projected)?
     let z = norm(mut g, hidden, "${p}.post_attention_layernorm")?
-    let gate = h3linear.linear(mut g, z, "${p}.mlp.gate_proj")?
-    let up = h3linear.linear(mut g, z, "${p}.mlp.up_proj")?
-    let activated = g.unary(gate, 1, 1.0)?
-    let gated = g.mul(activated, up)?
+    let pair = h3linear.linear_many(mut g, z, ["${p}.mlp.gate_proj", "${p}.mlp.up_proj"])?
+    let activated = g.unary(pair[0], 1, 1.0)?
+    let gated = g.mul(activated, pair[1])?
     let down = h3linear.linear(mut g, gated, "${p}.mlp.down_proj")?
     g.add(hidden, down)?
 }

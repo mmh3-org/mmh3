@@ -153,6 +153,38 @@ priv fn prefix_fixture(layers: u64) -> h3graph.Graph {
     move g
 }
 
+test "the text block shares packed rows for QKV and gate and up" {
+    for mixed in [false, true] {
+        let g = prefix_fixture(1)
+        for part in ["k_proj", "v_proj"] {
+            let key = "layers.0.self_attn.$part"
+            g.tensors.insert("${key}.weight", h3graph.Tensor { shape: [128,256], dtype: "I8", bytes: 32768, offset: 0 })
+            g.tensors.insert("${key}.weight_scale", h3graph.Tensor { shape: [128], dtype: "F32", bytes: 512, offset: 0 })
+        }
+        if mixed {
+            g.tensors.insert("layers.0.self_attn.k_proj.weight", h3graph.Tensor { shape: [128,256], dtype: "F32", bytes: 131072, offset: 0 })
+        }
+        let x = g.input("hidden", 3, 256)?
+        let rope = g.input("angles", 3, 64)?
+        let y = block(mut g, x, rope, 0, true, .None)?
+        let _ = g.schedule([y])?
+        let packs = Vec.new<u64>()
+        let inputs = Vec.new<u64>()
+        for op in g.ops {
+            if op is .Kernel { name, args, .. } {
+                if name == "rotate_pack_linear_input" { packs.push(args[1].index()) }
+                if name == "mpp_int8_short" { inputs.push(args[0].index()) }
+            }
+        }
+        assert packs.len() == 4
+        if mixed {
+            assert inputs == [packs[0], packs[0], packs[1], packs[2], packs[2], packs[3]]
+        } else {
+            assert inputs == [packs[0], packs[0], packs[0], packs[1], packs[2], packs[2], packs[3]]
+        }
+    }
+}
+
 test "a floating point projection anywhere in the text stack excludes a prefix" {
     let g = prefix_fixture(2)
     assert prefix_bytes(g, 3, 4)? is .Some(_)
