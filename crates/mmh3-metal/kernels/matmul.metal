@@ -304,11 +304,12 @@ template <int D> struct AttentionState {
     // each of the lane's rows.
     template <bool CHECK, typename Scores, typename Seen>
     void attend(thread const Scores &scores, int rows, device const half *values, int kv_stride,
-                int length, float scale_log2, thread const float *offset, Seen seen, short2 at) {
+                int length, float scale_log2, thread const float *offset, Seen seen, short2 at,
+                bool pace = true) {
         constexpr int PARTS = D / FRAGMENT;
-        // The SIMD groups take each block together, so that its keys and values are read into
-        // the cache once for all four.
-        threadgroup_barrier(mem_flags::mem_none);
+        // Keep the groups close enough to reuse cached keys and values. No sums are shared.
+        if (pace)
+            threadgroup_barrier(mem_flags::mem_none);
         fragment_float s[2] = {0, 0};
         scores.template score<CHECK>(s, rows, length, at);
 
@@ -366,9 +367,9 @@ template <int D> struct AttentionState {
     }
 };
 
-// Dense attention for heads of D, grouped heads and a causal mask included: a threadgroup of four
-// SIMD groups takes 64 queries of one head.
-template <int D, bool INT8, bool UNMASKED = false>
+// A block holds 64 queries of one head. SPLIT assigns each half to a separate threadgroup
+// so that two SIMD groups can share cached keys without waiting for two more.
+template <int D, bool INT8, bool UNMASKED = false, bool SPLIT = false>
 void flash_attention(device half *q, device half *k, device half *v, device float *o,
                      device const int8_t *q8, device const int8_t *k8, device const float *scales,
                      constant uint *p, uint g, uint simd, uint lane) {
@@ -379,6 +380,9 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
     // together instead is far slower.
     const int blocks = (rows + ATTENTION_QUERIES - 1) / ATTENTION_QUERIES;
     const uint groups_per_window = blocks * heads;
+    const int start = SPLIT ? (g % 2) * (ATTENTION_QUERIES / 2) : 0;
+    if constexpr (SPLIT)
+        g /= 2;
     const uint window = g / groups_per_window;
     const size_t query_offset = size_t(window) * rows * heads;
     const size_t key_offset = size_t(window) * count * kv_heads;
@@ -392,8 +396,11 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
     }
     g %= groups_per_window;
     const int head = g / blocks, kv_head = head / (heads / kv_heads), block = g % blocks;
-    const int first = block * ATTENTION_QUERIES + simd * FRAGMENT;
-    // A group past the last query still takes every block, since the four take them together.
+    const int row = block * ATTENTION_QUERIES + start;
+    if (row >= rows)
+        return;
+    // A single SIMD group past the end must still meet its neighbours at every barrier.
+    const int first = row + simd * FRAGMENT;
     const int mine = rows - first;
     const short2 at = fragment_coord(lane);
     const float scale_log2 = rsqrt(float(D)) * M_LOG2E_F, offset[2] = {0, 0};
@@ -414,12 +421,14 @@ void flash_attention(device half *q, device half *k, device half *v, device floa
         const int length = min(ATTENTION_KEYS, count - base);
         auto seen = [&](int row, int key) { return !causal || base + key <= prefix + first + row; };
         auto attend = [&](thread const auto &scores) {
-            if (length == ATTENTION_KEYS && mine >= FRAGMENT)
+            const bool pace = !SPLIT || base % (2 * ATTENTION_KEYS) == 0;
+            // Saved queries already include zero padding, even in a partial query fragment.
+            if (length == ATTENTION_KEYS && (SPLIT || mine >= FRAGMENT))
                 state.template attend<false>(scores, mine, values, kv_stride, length, scale_log2,
-                                             offset, seen, at);
+                                             offset, seen, at, pace);
             else
                 state.template attend<true>(scores, mine, values, kv_stride, length, scale_log2,
-                                            offset, seen, at);
+                                            offset, seen, at, pace);
         };
         if constexpr (INT8)
             attend(Int8Scores<D>{
@@ -458,6 +467,17 @@ ATTENTION(128, 128, false)
 ATTENTION(unmasked_64, 64, !FRAGMENT_PAIRS)
 ATTENTION(unmasked_128, 128, !FRAGMENT_PAIRS)
 #undef ATTENTION
+
+#if !FRAGMENT_PAIRS
+[[kernel, max_total_threads_per_threadgroup(64)]] void mpp_attention_unmasked_128_split(
+    device half *q [[buffer(0)]], device half *k [[buffer(1)]], device half *v [[buffer(2)]],
+    device float *o [[buffer(3)]], constant uint *p [[buffer(4)]],
+    uint g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    flash_attention<128, false, true, true>(q, k, v, o, nullptr, nullptr, nullptr, p, g, simd,
+                                            lane);
+}
+#endif
 
 // mpp_attention_128 with the scores of INT8 queries and keys, one scale a token and head.
 [[kernel, max_total_threads_per_threadgroup(128)]] void mpp_attention_int8_128(

@@ -69,7 +69,7 @@ fn depth_fits(cols: usize, precision: LinearPrecision) -> bool {
     precision != LinearPrecision::Int8 || cols <= i32::MAX as usize / (127 * 128)
 }
 
-/// Queries one threadgroup of `flash_attention` answers.
+/// Queries per dense attention block, which Metal may split across threadgroups.
 pub(crate) const TENSOR_ATTENTION_QUERIES: usize = 64;
 
 /// Output rows and columns one threadgroup of `mpp_int8` or `mpp_fp16` answers.
@@ -2501,6 +2501,8 @@ mod tests {
             (150, 200, 4, 2, false, 0.0),
             (150, 150, 4, 2, true, 0.0),
             (1, 70, 2, 2, false, 0.0),
+            (33, 96, 4, 2, false, 0.0),
+            (96, 65, 4, 1, false, 0.0),
             (64, 64, 1, 1, true, 0.0),
             (130, 300, 2, 1, false, 0.1),
             (200, 200, 2, 2, true, 0.1),
