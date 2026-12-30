@@ -1,6 +1,6 @@
 # H3 layout
 
-Use Blood 0.0.25 in a workspace containing both h3layout and h3sampler. The latter supplies the shared sigma shift. All dimensions and segment offsets are u64. Pixel constructors fail with std.Malformed on an invalid canvas or unrepresentable frame count.
+Use the [workspace compiler](../README.md#build-and-run) in a workspace containing both h3layout and h3sampler. The latter supplies the shared sigma shift. All dimensions and segment offsets are u64. Pixel constructors fail with std.Malformed on an invalid canvas or unrepresentable frame count.
 
 ```blood
 let shape = h3layout.GenerationShape.new(640, 384, 73)?
@@ -30,7 +30,7 @@ From a workspace containing both packages, run `blood check h3layout`, `blood li
 
 ```sh
 export BLOOD_JOBS=1
-compiler="$PWD/target/tenx/blood/blood"
+compiler="${BLOOD:-blood}"
 mkdir -p target/tenx/layout-work
 work=$(mktemp -d "$PWD/target/tenx/layout-work/test.XXXXXX")
 cp -R blood/h3layout blood/h3sampler "$work/"

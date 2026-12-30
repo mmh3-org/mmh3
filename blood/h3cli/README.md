@@ -1,6 +1,6 @@
 # h3cli
 
-Standalone Blood 0.0.25 library for the mmh3 image and video command lines. The namespace is `h3cli`. It has no package dependencies, executable, GPU calls or model loading.
+Standalone Blood library for the mmh3 image and video command lines. The namespace is `h3cli`. It has no package dependencies, executable, GPU calls or model loading.
 
 ## Calling the parser
 

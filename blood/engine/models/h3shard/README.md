@@ -1,6 +1,6 @@
 # H3 shard planning
 
-Blood 0.0.25 library for a workspace with `h3wire`, `h3layout` and its dependency `h3sampler`. All ranges are half-open. Invalid inputs fail with `std.Malformed`.
+Blood library for a workspace with `h3wire`, `h3layout` and its dependency `h3sampler`. All ranges are half-open. Invalid inputs fail with `std.Malformed`.
 
 ## Session
 
