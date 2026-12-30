@@ -30,7 +30,7 @@ private final class Context {
     let tensorSource: String
     var tensorLibrary: MTLLibrary?
     lazy var fragmentLayout = probeFragments()
-    var pipelines: [String: (state: MTLComputePipelineState, split: GridSplit?)] = [:]
+    var pipelines: [String: (state: MTLComputePipelineState, split: GridSplit?, groupWidth: Int?)] = [:]
     var optionalPipelines: [String: MTLComputePipelineState?] = [:]
     var pending: MTLCommandBuffer?
     var activeEncoder: MTLComputeCommandEncoder?
@@ -235,6 +235,7 @@ private final class Context {
         let layout: GridSplit? = switch key {
         case "mpp_attention_unmasked_128", "mpp_attention_unmasked_64", "mpp_sparse_attention_128": (2, 128)
         case "mpp_int8_inside", "mpp_int8_halves_inside", "mpp_int8_qkv_per_head_64", "mpp_video_convolution": (4, 256)
+        case "mpp_int8_short", "mpp_int8_halves_short": (8, 256)
         case "mpp_int8_qkv_inside": (2, 256)
         default: nil
         }
@@ -608,8 +609,26 @@ private func locked<T>(_ pointer: UnsafeMutableRawPointer, _ body: (Context) -> 
     return body(ctx)
 }
 
-private func buffer(_ pointer: UnsafeMutableRawPointer) -> MTLBuffer {
-    Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue() as! MTLBuffer
+/// A read-only byte range inside a shared `MTLBuffer`, such as one tensor inside a memory-mapped
+/// checkpoint. Retains its parent `MTLBuffer` until the slice and every command reading it finish.
+private final class SubBuffer {
+    let buffer: MTLBuffer
+    let offset: Int
+    let length: Int
+
+    init(buffer: MTLBuffer, offset: Int, length: Int) {
+        self.buffer = buffer
+        self.offset = offset
+        self.length = length
+    }
+}
+
+private func resolveBuffer(_ pointer: UnsafeMutableRawPointer) -> (MTLBuffer, Int) {
+    let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+    if let sub = object as? SubBuffer {
+        return (sub.buffer, sub.offset)
+    }
+    return (object as! MTLBuffer, 0)
 }
 
 private func complete(_ command: MTLCommandBuffer) throws {
@@ -850,15 +869,50 @@ func metalWrap(
 @_cdecl("mmh3_metal_free")
 func metalFree(_ ctx: UnsafeMutableRawPointer, _ pointer: UnsafeMutableRawPointer) {
     autoreleasepool {
-        let allocation = Unmanaged<AnyObject>.fromOpaque(pointer).takeRetainedValue() as! MTLBuffer
-        locked(ctx) { $0.recycle(allocation) }
+        let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeRetainedValue()
+        if let allocation = object as? MTLBuffer {
+            locked(ctx) { $0.recycle(allocation) }
+        }
+    }
+}
+
+@_cdecl("mmh3_metal_max_buffer_length")
+func metalMaxBufferLength(_ pointer: UnsafeMutableRawPointer) -> UInt64 {
+    UInt64(context(pointer).device.maxBufferLength)
+}
+
+@_cdecl("mmh3_metal_slice")
+func metalSlice(
+    _ pointer: UnsafeMutableRawPointer, _ offset: Int, _ bytes: Int
+) -> UnsafeMutableRawPointer? {
+    autoreleasepool {
+        let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+        let base: MTLBuffer
+        let baseOffset: Int
+        let parentLength: Int
+        if let sub = object as? SubBuffer {
+            base = sub.buffer
+            baseOffset = sub.offset
+            parentLength = sub.length
+        } else {
+            base = object as! MTLBuffer
+            baseOffset = 0
+            parentLength = base.length
+        }
+        guard offset >= 0, bytes > 0, offset <= parentLength, bytes <= parentLength - offset else {
+            _ = fail(BridgeError.message("Invalid Metal buffer slice (\(bytes) bytes at \(offset))"))
+            return nil
+        }
+        let sub = SubBuffer(buffer: base, offset: baseOffset + offset, length: bytes)
+        return Unmanaged.passRetained(sub as AnyObject).toOpaque()
     }
 }
 
 @_cdecl("mmh3_metal_read")
 func metalRead(_ pointer: UnsafeMutableRawPointer, _ output: UnsafeMutableRawPointer, _ bytes: Int) {
     autoreleasepool {
-        output.copyMemory(from: buffer(pointer).contents(), byteCount: bytes)
+        let (buf, offset) = resolveBuffer(pointer)
+        output.copyMemory(from: buf.contents().advanced(by: offset), byteCount: bytes)
     }
 }
 
@@ -871,12 +925,30 @@ func metalDispatch(
     autoreleasepool {
         locked(pointer) { ctx in
             do {
-                let key = String(cString: name)
+                let baseKey = String(cString: name)
+                let (key, preferredWidth): (String, Int?) =
+                    if baseKey == "rotate_pack_linear_input" || baseKey == "rotate_pack_int8",
+                    groups, groupSize == 256, bytes >= MemoryLayout<UInt32>.stride {
+                        switch parameters.loadUnaligned(as: UInt32.self) {
+                        case ...2048:
+                            (baseKey == "rotate_pack_linear_input"
+                                ? "rotate_pack_linear_input_narrow"
+                                : "rotate_pack_int8_narrow", 256)
+                        case ...16384:
+                            (baseKey == "rotate_pack_linear_input"
+                                ? "rotate_pack_linear_input_wide"
+                                : "rotate_pack_int8_wide", 512)
+                        default:
+                            (baseKey, nil)
+                        }
+                    } else {
+                        (baseKey, nil)
+                    }
                 let pipeline: MTLComputePipelineState
                 let gridThreads: Int
                 let width: Int
                 if let specialized = ctx.specializedDispatch(
-                    key: key, parameters: parameters, bytes: bytes,
+                    key: baseKey, parameters: parameters, bytes: bytes,
                     threads: threads, groupSize: groupSize, groups: groups
                 ) {
                     pipeline = specialized.pipeline
@@ -884,11 +956,12 @@ func metalDispatch(
                     width = specialized.groupWidth
                 } else {
                     let split: GridSplit?
+                    let groupWidth: Int?
                     if let cached = ctx.pipelines[key] {
-                        (pipeline, split) = cached
+                        (pipeline, split, groupWidth) = cached
                     } else {
                         var library = ctx.library
-                        if key.hasPrefix("mpp_") {
+                        if baseKey.hasPrefix("mpp_") {
                             guard #available(macOS 26.0, *), ctx.device.supportsFamily(.apple7) else {
                                 throw BridgeError.message("MPP TensorOps requires macOS 26 and an Apple silicon GPU")
                             }
@@ -914,15 +987,27 @@ func metalDispatch(
                             library = ctx.tensorLibrary!
                         }
 
-                        (pipeline, split) = try ctx.makePipeline(key: key, in: library)
-                        ctx.pipelines[key] = (pipeline, split)
+                        if let preferredWidth,
+                           let candidate = ctx.optionalSIMDPipeline(key, in: library, width: preferredWidth)
+                        {
+                            (pipeline, split, groupWidth) = (candidate, nil, preferredWidth)
+                        } else if key != baseKey, let cachedBase = ctx.pipelines[baseKey] {
+                            (pipeline, split, groupWidth) = cachedBase
+                        } else {
+                            (pipeline, split) = try ctx.makePipeline(key: baseKey, in: library)
+                            groupWidth = nil
+                            if key != baseKey {
+                                ctx.pipelines[baseKey] = (pipeline, split, groupWidth)
+                            }
+                        }
+                        ctx.pipelines[key] = (pipeline, split, groupWidth)
                     }
 
                     guard
-                        !(key.hasPrefix("attention_") || key.hasPrefix("mpp_"))
+                        !(baseKey.hasPrefix("attention_") || baseKey.hasPrefix("mpp_") || baseKey.hasPrefix("rotate_pack_") || baseKey == "add_norm_pack")
                         || pipeline.threadExecutionWidth == 32
                     else {
-                        throw BridgeError.message("Tiled attention requires 32-thread SIMD groups")
+                        throw BridgeError.message("\(baseKey) requires 32-thread SIMD groups")
                     }
 
                     let parts = split?.parts ?? 1
@@ -930,7 +1015,7 @@ func metalDispatch(
                         throw BridgeError.message("Invalid split Metal grid")
                     }
                     gridThreads = threads * parts
-                    width = groupSize / parts
+                    width = groupWidth ?? (groupSize / parts)
                 }
                 guard width <= pipeline.maxTotalThreadsPerThreadgroup else {
                     throw BridgeError.message("Could not create Metal compute command")
@@ -942,7 +1027,8 @@ func metalDispatch(
                     ctx.activePipeline = pipeline
                 }
                 for i in 0 ..< count {
-                    encoder.setBuffer(buffer(buffers[i]), offset: 0, index: i)
+                    let (buf, offset) = resolveBuffer(buffers[i])
+                    encoder.setBuffer(buf, offset: offset, index: i)
                 }
 
                 encoder.setBytes(parameters, length: bytes, index: count)
@@ -974,20 +1060,23 @@ func metalMatmul(
             do {
                 let elementBytes = halfInputs ? 2 : 4
                 let inputType: MPSDataType = halfInputs ? .float16 : .float32
+                let (aBuf, aOff) = resolveBuffer(a)
+                let (bBuf, bOff) = resolveBuffer(b)
+                let (cBuf, cOff) = resolveBuffer(c)
                 let left = MPSMatrix(
-                    buffer: buffer(a),
+                    buffer: aBuf, offset: aOff,
                     descriptor: MPSMatrixDescriptor(
                         rows: m, columns: k, rowBytes: k * elementBytes, dataType: inputType
                     )
                 )
                 let right = MPSMatrix(
-                    buffer: buffer(b),
+                    buffer: bBuf, offset: bOff,
                     descriptor: MPSMatrixDescriptor(
                         rows: n, columns: k, rowBytes: k * elementBytes, dataType: inputType
                     )
                 )
                 let result = MPSMatrix(
-                    buffer: buffer(c), offset: offset * 4,
+                    buffer: cBuf, offset: cOff + offset * 4,
                     descriptor: MPSMatrixDescriptor(
                         rows: m, columns: n, rowBytes: stride * 4, dataType: .float32
                     )

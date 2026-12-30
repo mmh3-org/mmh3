@@ -862,6 +862,7 @@ impl MetalVideoDecoder {
             }
         }
 
+        self.weights()?.check_mapped_versions()?;
         Ok((canvas, first_tile))
     }
 

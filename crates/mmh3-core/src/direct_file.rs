@@ -14,6 +14,9 @@ use std::path::Path;
 /// Offsets, lengths and buffer addresses of direct reads are multiples of this.
 pub const DIRECT_ALIGNMENT: usize = 4096;
 
+/// The pages of Apple silicon, which a buffer over host memory starts on and spans whole.
+pub const PAGE: usize = 16 << 10;
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const O_DIRECT: i32 = 0o200000;
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
@@ -80,9 +83,7 @@ impl DirectFile {
         // through the cache.
         #[cfg(target_os = "macos")]
         {
-            let use_cache =
-                std::env::var_os("MMH3_USE_PAGE_CACHE").is_some_and(|v| !v.is_empty() && v != "0");
-            if !use_cache {
+            if page_aligned_reads().is_some() {
                 unsafe {
                     fcntl(file.as_raw_fd(), F_NOCACHE, 1);
                 }
@@ -125,6 +126,21 @@ impl DirectFile {
             }
         }
         Ok(filled)
+    }
+}
+
+/// Page size for page-aligned reads that bypass the page cache on macOS, or `None` where reads use
+/// the page cache or the host has no page-aligned reader.
+pub fn page_aligned_reads() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        let use_cache =
+            std::env::var_os("MMH3_USE_PAGE_CACHE").is_some_and(|v| !v.is_empty() && v != "0");
+        (!use_cache).then_some(PAGE)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 

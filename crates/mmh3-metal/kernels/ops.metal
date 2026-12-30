@@ -871,30 +871,32 @@ float radix4(float a, float b, float c, float d, uint digit) {
 // ConvRot's rotation of one 256-value block in a SIMD group's registers, eight values a lane at
 // index lane + 32 j. The four digits of an index are its bit pairs: the first two are the lane's
 // low bits, the third the lane's top bit with j's lowest, and the last j's top bits. The stages and
-// their sums are the hadamard kernel's, in its order, so the results are the same. A lane holds one
-// of the four values of each butterfly and takes the other three from the lanes whose digit differs
-// from its own, rather than shuffling all four in: the shuffles, not memory, bounded the kernels.
+// their sums are the hadamard kernel's, in its order, so the results are the same.
 void hadamard_registers(thread float *x, uint lane) {
+    // In digit order a, b, c, d, send a-b and b-a to the high pair and c and d
+    // to the low pair. Each lane then has its first sum and one of the last two
+    // terms. Exchange the other term and add c before d to preserve rounding.
     for (uint s = 1; s <= 4; s *= 4) {
-        const uint digit = lane / s % 4;
+        const bool low = (lane & (2 * s)) == 0, odd = (lane & s) != 0;
         for (uint j = 0; j < 8; ++j) {
-            // The lanes that differ in this digit, by how far their digit is from this lane's.
-            const float own = x[j], one = simd_shuffle_xor(own, s),
-                        two = simd_shuffle_xor(own, 2 * s), three = simd_shuffle_xor(own, 3 * s);
-            const float a = digit == 0 ? own : digit == 1 ? one : digit == 2 ? two : three;
-            const float b = digit == 1 ? own : digit == 0 ? one : digit == 3 ? two : three;
-            const float c = digit == 2 ? own : digit == 3 ? one : digit == 0 ? two : three;
-            const float d = digit == 3 ? own : digit == 2 ? one : digit == 1 ? two : three;
-            x[j] = radix4(a, b, c, d, digit);
+            const float own = x[j];
+            const float adjacent = simd_shuffle_xor(own, s);
+            const float across = simd_shuffle_xor(low ? own - adjacent : own, 2 * s);
+            const float first = low ? own + adjacent : across;
+            const float last = low ? across : own;
+            const float partner = simd_shuffle_xor(last, s);
+            const float signedPartner = low ? -partner : partner;
+            x[j] = (first + (odd ? signedPartner : last)) + (odd ? last : signedPartner);
         }
     }
-    const uint bit = lane / 16;
+    // One lane now holds a and c, the other b and d.
+    const bool high = lane >= 16;
     for (uint j = 0; j < 8; j += 2) {
-        const float first = simd_shuffle_xor(x[j], 16), second = simd_shuffle_xor(x[j + 1], 16);
-        const float a = bit ? first : x[j], b = bit ? x[j] : first;
-        const float c = bit ? second : x[j + 1], d = bit ? x[j + 1] : second;
-        x[j] = radix4(a, b, c, d, bit);
-        x[j + 1] = radix4(a, b, c, d, 2 + bit);
+        const float own = x[j], last = x[j + 1];
+        const float first = simd_shuffle_xor(own, 16), second = simd_shuffle_xor(last, 16);
+        const float c = high ? second : last, d = high ? last : second;
+        x[j] = ((own + first) + (high ? -c : c)) + (high ? d : -d);
+        x[j + 1] = ((own - first) + c) + d;
     }
     for (uint j = 0; j < 2; ++j) {
         const float a = x[j], b = x[j + 2], c = x[j + 4], d = x[j + 6];
@@ -928,16 +930,18 @@ float rotated_input(device const uchar *x, uint start, uint i, uint cols, bool g
     return load_value(x, start + i, type);
 }
 
+template <uint SIMD_GROUPS, uint BLOCKS>
 void rotate_pack(device const uchar *x, device uchar *packed, device float *scales, uint row,
                  uint simd, uint lane, uint cols, bool int8, bool gated, uint type,
                  threadgroup float *maxima) {
+    static_assert(SIMD_GROUPS <= 32, "one SIMD group reduces the threadgroup maxima");
     const uint blocks = cols / 256;
     const uint start = row * cols * (gated ? 2 : 1);
-    const bool kept = blocks <= 8 * ROTATE_BLOCKS;
-    float v[ROTATE_BLOCKS][8], maximum = 0;
+    const bool kept = blocks <= SIMD_GROUPS * BLOCKS;
+    float v[BLOCKS][8], maximum = 0;
     if (kept) {
-        _Pragma("clang loop unroll(full)") for (uint k = 0; k < ROTATE_BLOCKS; ++k) {
-            const uint block = simd + k * 8;
+        _Pragma("clang loop unroll(full)") for (uint k = 0; k < BLOCKS; ++k) {
+            const uint block = simd + k * SIMD_GROUPS;
             if (block >= blocks)
                 continue;
             _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j) v[k][j] =
@@ -947,7 +951,7 @@ void rotate_pack(device const uchar *x, device uchar *packed, device float *scal
                 max(maximum, abs(v[k][j]));
         }
     } else {
-        for (uint block = simd; block < blocks; block += 8) {
+        for (uint block = simd; block < blocks; block += SIMD_GROUPS) {
             float w[8];
             for (uint j = 0; j < 8; ++j)
                 w[j] = rotated_input(x, start, block * 256 + j * 32 + lane, cols, gated, type);
@@ -960,20 +964,20 @@ void rotate_pack(device const uchar *x, device uchar *packed, device float *scal
     if (lane == 0)
         maxima[simd] = maximum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    maximum = simd_max(lane < 8 ? maxima[lane] : 0.0f);
+    maximum = simd_max(lane < SIMD_GROUPS ? maxima[lane] : 0.0f);
     const float scale = maximum == 0 ? 1.0f : maximum;
     if (simd == 0 && lane == 0)
         scales[row] = int8 ? scale / 127.0f : scale;
     if (kept) {
-        _Pragma("clang loop unroll(full)") for (uint k = 0; k < ROTATE_BLOCKS; ++k) {
-            const uint block = simd + k * 8;
+        _Pragma("clang loop unroll(full)") for (uint k = 0; k < BLOCKS; ++k) {
+            const uint block = simd + k * SIMD_GROUPS;
             if (block >= blocks)
                 continue;
             _Pragma("clang loop unroll(full)") for (uint j = 0; j < 8; ++j)
                 pack_value(packed, row * cols + block * 256 + j * 32 + lane, v[k][j], scale, int8);
         }
     } else {
-        for (uint block = simd; block < blocks; block += 8) {
+        for (uint block = simd; block < blocks; block += SIMD_GROUPS) {
             float w[8];
             for (uint j = 0; j < 8; ++j)
                 w[j] = rotated_input(x, start, block * 256 + j * 32 + lane, cols, gated, type);
@@ -992,8 +996,8 @@ kernel void rotate_pack_linear_input(device const float *x [[buffer(0)]],
                                      uint simd [[simdgroup_index_in_threadgroup]],
                                      uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float maxima[8];
-    rotate_pack((device const uchar *)x, packed, scales, row, simd, lane, p[0], p[1], p[2], 0,
-                maxima);
+    rotate_pack<8, ROTATE_BLOCKS>((device const uchar *)x, packed, scales, row, simd, lane, p[0],
+                                  p[1], p[2], 0, maxima);
 }
 
 // Read checkpoint rows in their stored precision or write a rank's rows directly into the exchange.
@@ -1004,7 +1008,8 @@ kernel void rotate_pack_int8(device const uchar *x [[buffer(0)]],
                              uint simd [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float maxima[8];
-    rotate_pack(x, packed + p[2], scales, row, simd, lane, p[0], true, false, p[1], maxima);
+    rotate_pack<8, ROTATE_BLOCKS>(x, packed + p[2], scales, row, simd, lane, p[0], true, false,
+                                  p[1], maxima);
 }
 
 // The 256-value blocks of a row a SIMD group of add_norm_pack keeps: rows of up to 6,144 values.
