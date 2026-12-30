@@ -170,29 +170,54 @@ struct Loader {
     thread: Option<JoinHandle<()>>,
 }
 
+struct Staging {
+    handles: Arc<Handles>,
+    reader: UnitReader,
+    pinned: PinnedBuffer,
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        // SAFETY: the copy stream can still read the pinned buffer when the worker exits.
+        // Waiting in Handles::drop alone would be too late, as Loader also owns the handles.
+        unsafe {
+            mmh3_cuda_stream_synchronize(self.handles.stream);
+        }
+    }
+}
+
 impl Loader {
-    fn start(plan: &mut RegionPlan) -> Result<Self, Error> {
+    fn start(plan: &mut RegionPlan, pinned_bytes: usize) -> Result<Self, Error> {
         let region_bytes = plan.bytes;
         let mut device = 0;
         // SAFETY: a valid out pointer.
         check(unsafe { mmh3_cuda_get_device(&mut device) })?;
         let handles = Arc::new(Handles::new()?);
-        let mut pinned = PinnedBuffer::new(2 * region_bytes)?;
+        let pinned = PinnedBuffer::new(pinned_bytes)?;
         // Keep the same open files while the caller frees memory for CUDA allocations.
-        let mut reader = plan.reader.take().expect("new regions have a reader");
+        let reader = plan.reader.take().expect("new regions have a reader");
+        let mut staging = Staging {
+            handles: Arc::clone(&handles),
+            reader,
+            pinned,
+        };
         let (requests, received) = channel::<Request>();
         let (answer, answers) = channel();
-        let thread_handles = Arc::clone(&handles);
         let thread = std::thread::Builder::new()
             .name("weights".to_owned())
             .spawn(move || {
-                let handles = thread_handles;
                 // SAFETY: plain device selection for this thread.
                 let selected = check(unsafe { mmh3_cuda_set_device(device) })
                     .map_err(|error| error.to_string());
                 for request in received {
                     let result = selected.clone().and_then(|()| {
-                        load(&handles, &mut reader, &mut pinned, region_bytes, &request)
+                        load(
+                            &staging.handles,
+                            &mut staging.reader,
+                            &mut staging.pinned,
+                            region_bytes,
+                            &request,
+                        )
                     });
                     if answer.send(result).is_err() {
                         break;
@@ -250,12 +275,14 @@ fn load(
         check(unsafe { mmh3_cuda_event_synchronize(handles.loaded[half]) })
             .map_err(|error| error.to_string())?;
     }
-    let staged = &mut pinned.as_mut_slice()[start..start + unit.bytes()];
+    let staged = pinned.spare_mut(start, unit.bytes());
     reader
-        .read(unit, staged)
+        .read_uninit(unit, staged)
         .map_err(|error| error.to_string())?;
-    // SAFETY: the destination holds the unit, the pinned bytes stay untouched until the event
-    // recorded after the copy, and the handles outlive this call.
+    // SAFETY: the destination holds the unit, the pinned staging bytes stay untouched until the
+    // event recorded after the copy, and the handles outlive this call. The copy takes the raw
+    // staging pointer: the reader filled every tensor byte, and uninitialised padding is copied
+    // only as bytes, never read as a typed value.
     unsafe {
         if request.gated {
             for &half in request.halves {
@@ -274,11 +301,39 @@ fn load(
         ))
         .map_err(|error| error.to_string())?;
         for &half in request.halves {
-            check(mmh3_cuda_event_record(handles.loaded[half], handles.stream))
-                .map_err(|error| error.to_string())?;
+            let recorded = check(mmh3_cuda_event_record(handles.loaded[half], handles.stream));
+            if let Err(error) = recorded {
+                // The copy is already queued and still reads the pinned memory. Wait for it
+                // before the next request can reuse that half; report the record failure.
+                let _ = mmh3_cuda_stream_synchronize(handles.stream);
+                return Err(error.to_string());
+            }
         }
     }
     Ok(())
+}
+
+// A queued copy borrows its destination until the stream finishes. Even after an error,
+// collect all accepted requests before waiting for the copies they may have submitted.
+fn run_requests<E>(
+    count: usize,
+    mut send: impl FnMut(usize) -> Result<(), E>,
+    mut answer: impl FnMut() -> Result<(), E>,
+    synchronize: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    let mut result = Ok(());
+    let mut accepted = 0;
+    for index in 0..count {
+        result = send(index);
+        if result.is_err() {
+            break;
+        }
+        accepted += 1;
+    }
+    for _ in 0..accepted {
+        result = result.and(answer());
+    }
+    result.and(synchronize())
 }
 
 /// The two regions units read on the way take turns in, and the thread that fills them.
@@ -579,10 +634,16 @@ impl Stream {
         if plan.reader.is_some() {
             // The old regions and their thread go first, so that their memory is there for these.
             self.regions = None;
-            let device = DeviceBuffer::new(2 * plan.bytes)?;
+            let bytes = plan.bytes.checked_mul(2).ok_or_else(|| {
+                Error::Cuda(CudaError {
+                    code: crate::OUT_OF_MEMORY,
+                    message: format!("{} bytes of regions are too large", plan.bytes),
+                })
+            })?;
+            let device = DeviceBuffer::new(bytes)?;
             self.regions = Some(Regions {
                 bytes: plan.bytes,
-                loader: Loader::start(plan)?,
+                loader: Loader::start(plan, bytes)?,
                 device,
                 files: self.files.paths().len(),
                 holds: [None; 2],
@@ -655,26 +716,32 @@ impl Stream {
             .regions
             .as_mut()
             .expect("units read on the way have regions");
-        // The units kept back pass through the pinned memory one half at a time, or through both
-        // for a unit too large for one.
-        for (sent, (index, buffer)) in kept.iter().enumerate() {
-            let unit = &self.units[*index];
-            regions.loader.send(Request {
-                unit: unit.clone(),
-                destination: Destination(buffer.pointer()),
-                halves: if unit.bytes() > regions.bytes {
-                    Region::Both.halves()
-                } else {
-                    Region::One(sent % 2).halves()
-                },
-                gated: false,
-            })?;
-        }
-        for _ in &kept {
-            regions.loader.answer()?;
-        }
-        // SAFETY: the stream belongs to the loader.
-        check(unsafe { mmh3_cuda_stream_synchronize(regions.loader.handles.stream) })?;
+        let bytes = regions.bytes;
+        let loader = &regions.loader;
+        // An oversized unit needs both halves of the pinned buffer.
+        run_requests(
+            kept.len(),
+            |sent| {
+                let (index, buffer) = &kept[sent];
+                let unit = &self.units[*index];
+                loader.send(Request {
+                    unit: unit.clone(),
+                    destination: Destination(buffer.pointer()),
+                    halves: if unit.bytes() > bytes {
+                        Region::Both.halves()
+                    } else {
+                        Region::One(sent % 2).halves()
+                    },
+                    gated: false,
+                })
+            },
+            || loader.answer(),
+            || {
+                // SAFETY: the stream belongs to the loader.
+                check(unsafe { mmh3_cuda_stream_synchronize(loader.handles.stream) })
+                    .map_err(Error::from)
+            },
+        )?;
         let whole = self
             .kept
             .iter()
@@ -900,5 +967,35 @@ mod tests {
         let mut pass = stream.pass([0]).unwrap();
         pass.enter(0).unwrap();
         pass.leave(0).unwrap();
+    }
+
+    #[test]
+    fn run_requests_drains_and_synchronises_before_returning() {
+        use std::cell::Cell;
+
+        for (accepted, answer, sync, expected) in [
+            (3, Ok(()), Ok(()), Ok(())),
+            (1, Err("read"), Err("sync"), Err("send")),
+            (3, Err("read"), Err("sync"), Err("read")),
+            (3, Ok(()), Err("sync"), Err("sync")),
+        ] {
+            let answered = Cell::new(0);
+            let mut finished = false;
+            let result = run_requests(
+                3,
+                |index| (index < accepted).then_some(()).ok_or("send"),
+                || {
+                    let count = answered.replace(answered.get() + 1);
+                    if count == 0 { answer } else { Ok(()) }
+                },
+                || {
+                    assert_eq!(answered.get(), accepted);
+                    finished = true;
+                    sync
+                },
+            );
+            assert!(finished);
+            assert_eq!(result, expected);
+        }
     }
 }

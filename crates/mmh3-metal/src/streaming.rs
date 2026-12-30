@@ -120,10 +120,10 @@ enum ReadyUnit {
 impl ReadJob {
     fn run(self, reader: &mut UnitReader) -> std::result::Result<ReadyUnit, String> {
         let mut fill = |(unit, mut region): (Unit, Arc<Region>)| {
-            let bytes = Region::bytes_mut(&mut region)
+            let bytes = Region::spare_mut(&mut region)
                 .ok_or_else(|| format!("{}: its region is still in use", unit.name))?;
             reader
-                .read(&unit, bytes)
+                .read_uninit(&unit, bytes)
                 .map_err(|error| error.to_string())?;
             Ok::<_, String>((unit, region))
         };
@@ -1193,9 +1193,9 @@ impl Batch {
         }
         let mut region = Region::new(block.bytes())?;
         reader
-            .read(
+            .read_uninit(
                 &block,
-                Region::bytes_mut(&mut region).expect("nothing else holds a new region"),
+                Region::spare_mut(&mut region).expect("nothing else holds a new region"),
             )
             .map_err(read_error)?;
         let offsets = block

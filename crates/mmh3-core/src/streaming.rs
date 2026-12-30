@@ -13,6 +13,7 @@ use crate::direct_file::{DIRECT_ALIGNMENT, DirectFile, PAGE};
 use crate::safetensors::{DType, SafeTensors, TensorInfo};
 use std::alloc::{Layout, alloc, dealloc};
 use std::io;
+use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -182,7 +183,10 @@ impl Unit {
         };
         if let Arrangement::InterleavedHalves { row_bytes, group } = arrangement {
             assert!(
-                tensor.bytes().is_multiple_of(2 * group * row_bytes),
+                group
+                    .checked_mul(row_bytes)
+                    .and_then(|half| half.checked_mul(2))
+                    .is_some_and(|pair| pair != 0 && tensor.bytes().is_multiple_of(pair)),
                 "{name}: the rows do not split into halves of whole groups"
             );
         }
@@ -290,9 +294,9 @@ impl Files {
     }
 }
 
-/// Host memory aligned for direct reads.
+/// Host memory aligned for direct reads, uninitialised until a read fills it.
 struct AlignedBuffer {
-    pointer: *mut u8,
+    pointer: *mut MaybeUninit<u8>,
     bytes: usize,
 }
 
@@ -300,15 +304,16 @@ impl AlignedBuffer {
     fn new(bytes: usize) -> Self {
         let layout = Layout::from_size_align(bytes, DIRECT_ALIGNMENT).expect("a valid layout");
         // SAFETY: the layout has a non-zero size.
-        let pointer = unsafe { alloc(layout) };
+        let pointer = unsafe { alloc(layout) }.cast::<MaybeUninit<u8>>();
         if pointer.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
         AlignedBuffer { pointer, bytes }
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: the allocation holds `bytes` bytes and lives as long as self.
+    fn as_mut_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
+        // SAFETY: the allocation holds `bytes` bytes and lives as long as self. Its bytes stay
+        // uninitialised until a read fills them, so they are exposed as `MaybeUninit`.
         unsafe { std::slice::from_raw_parts_mut(self.pointer, self.bytes) }
     }
 }
@@ -317,7 +322,7 @@ impl Drop for AlignedBuffer {
     fn drop(&mut self) {
         let layout = Layout::from_size_align(self.bytes, DIRECT_ALIGNMENT).expect("a valid layout");
         // SAFETY: the pointer came from `alloc` with this layout.
-        unsafe { dealloc(self.pointer, layout) };
+        unsafe { dealloc(self.pointer.cast::<u8>(), layout) };
     }
 }
 
@@ -327,13 +332,14 @@ unsafe impl Send for AlignedBuffer {}
 struct ReadJob {
     file: usize,
     offset: u64,
-    ptr: *mut u8,
+    ptr: *mut MaybeUninit<u8>,
     len: usize,
 }
 
-// SAFETY: Every ReadJob in a batch points to a disjoint subslice of the caller's `&mut [u8]`,
-// and `ReadPool::run` waits until all queued and active jobs finish before returning (including
-// on unwind via `InFlightGuard`), so no worker ever accesses memory past the borrow's lifetime.
+// SAFETY: Every ReadJob in a batch points to a disjoint subslice of the caller's
+// `&mut [MaybeUninit<u8>]`, and `ReadPool::run` waits until all queued and active jobs finish
+// before returning (including on unwind via `InFlightGuard`), so no worker ever accesses memory
+// past the borrow's lifetime.
 unsafe impl Send for ReadJob {}
 
 struct PoolState {
@@ -383,7 +389,8 @@ impl ReadPool {
         // SAFETY: `ReadPool::run` guarantees the slice is disjoint from all other jobs in the
         // batch and remains uniquely borrowed for the entire duration of active workers.
         let place = unsafe { std::slice::from_raw_parts_mut(job.ptr, job.len) };
-        if files[job.file].read_at(job.offset, place)? != place.len() {
+        let read = files[job.file].read_uninit_at(job.offset, place)?;
+        if read.len() != job.len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "the checkpoint is shorter than its header says",
@@ -552,21 +559,50 @@ impl UnitReader {
     /// Reads `unit` into `destination`, laid out as the unit says. The files are those the reader
     /// was made with, so a unit whose pieces name a file added since needs a new reader.
     pub fn read(&mut self, unit: &Unit, destination: &mut [u8]) -> io::Result<()> {
+        // SAFETY: every byte of `destination` is initialised. The read overwrites only tensor
+        // bytes, leaving the rest, including padding, untouched and initialised.
+        let uninit = unsafe { crate::direct_file::uninit_view(destination) };
+        self.read_uninit(unit, uninit)
+    }
+
+    /// Reads `unit` into `destination`, laid out as the unit says. On success every byte of every
+    /// placed tensor is initialised. Padding between tensors and any unused tail of
+    /// `destination` are left untouched. The files are those the reader was made with,
+    /// so a unit whose pieces name a file added since needs a new reader.
+    pub fn read_uninit(
+        &mut self,
+        unit: &Unit,
+        destination: &mut [MaybeUninit<u8>],
+    ) -> io::Result<()> {
         assert!(
             destination.len() >= unit.bytes(),
             "{}: the destination is smaller than the unit",
             unit.name
         );
         for tensor in &unit.tensors {
-            if tensor
-                .pieces
-                .iter()
-                .any(|piece| piece.file >= self.files.len())
-            {
-                return Err(io::Error::other(format!(
-                    "{}: a piece from a file the reader does not have",
-                    tensor.name
-                )));
+            let mut end = tensor.offset;
+            for piece in &tensor.pieces {
+                if piece.file >= self.files.len() {
+                    return Err(io::Error::other(format!(
+                        "{}: a piece from a file the reader does not have",
+                        tensor.name
+                    )));
+                }
+                // An overflowing aligned end could skip a staged read and leave a tensor unwritten.
+                if piece
+                    .offset
+                    .checked_add(piece.bytes as u64)
+                    .is_none_or(|n| n > i64::MAX as u64)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{}: piece outside the addressable file range", tensor.name),
+                    ));
+                }
+                end = end
+                    .checked_add(piece.bytes)
+                    .filter(|&n| n <= unit.bytes())
+                    .ok_or(io::ErrorKind::InvalidInput)?;
             }
         }
         match self.staging.as_mut() {
@@ -580,7 +616,7 @@ impl UnitReader {
     fn read_in_place(
         &mut self,
         unit: &Unit,
-        destination: &mut [u8],
+        destination: &mut [MaybeUninit<u8>],
         read_bytes: usize,
     ) -> io::Result<()> {
         // (file, offset in the file, offset in the unit, bytes), joined where they continue.
@@ -637,8 +673,10 @@ impl UnitReader {
         // Taken from the end, so the files are read from their starts.
         reads.sort_by_key(|read| std::cmp::Reverse((read.0, read.1)));
 
-        let read = |(file, offset, place): (usize, u64, &mut [u8])| {
-            if self.files[file].read_at(offset, place)? != place.len() {
+        let read = |(file, offset, place): (usize, u64, &mut [MaybeUninit<u8>])| {
+            let bytes = place.len();
+            let read = self.files[file].read_uninit_at(offset, place)?;
+            if read.len() != bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "the checkpoint is shorter than its header says",
@@ -670,7 +708,7 @@ impl UnitReader {
         files: &[DirectFile],
         staging: &mut AlignedBuffer,
         unit: &Unit,
-        destination: &mut [u8],
+        destination: &mut [MaybeUninit<u8>],
     ) -> io::Result<()> {
         let mut wanted = Vec::new();
         for (index, tensor) in unit.tensors.iter().enumerate() {
@@ -710,9 +748,9 @@ impl UnitReader {
             let mut position = range_start;
             while position < range_end {
                 let length = ((range_end - position) as usize).min(staging.bytes);
-                let staging = &mut staging.as_mut_slice()[..length];
-                let read = files[file].read_at(position, staging)?;
-                let chunk_end = position + read as u64;
+                let staging = &mut staging.as_mut_uninit()[..length];
+                let read = files[file].read_uninit_at(position, &mut *staging)?;
+                let chunk_end = position + read.len() as u64;
                 // Only the aligned tail past the end of the file may come back short.
                 if chunk_end < data_end.min(position + length as u64) {
                     return Err(io::Error::new(
@@ -735,7 +773,7 @@ impl UnitReader {
                         let length = run.min(left);
                         let target = tensor.offset + placed;
                         destination[target..target + length]
-                            .copy_from_slice(&staging[from..from + length]);
+                            .write_copy_of_slice(&read[from..from + length]);
                         from += length;
                         at += length;
                         left -= length;
@@ -788,6 +826,135 @@ mod tests {
             contents.extend_from_slice(bytes);
         }
         std::fs::write(path, contents).unwrap();
+    }
+
+    fn as_uninit(buffer: &mut [u8]) -> &mut [MaybeUninit<u8>] {
+        // SAFETY: the test readers leave padding untouched and only write initialised bytes.
+        unsafe { crate::direct_file::uninit_view(buffer) }
+    }
+
+    /// A unit with padding between its tensors and an interleaved matrix, and the bytes each tensor
+    /// should hold.
+    fn padded_unit(path: &Path) -> (Unit, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let first: Vec<u8> = (0..300).map(|index| (index % 251) as u8).collect();
+        let second: Vec<u8> = (0..100).map(|index| (index % 7) as u8 + 100).collect();
+        let rows: Vec<u8> = (0..32).collect();
+        write_checkpoint(
+            path,
+            &[("first", &first), ("second", &second), ("rows", &rows)],
+        );
+        let file = SafeTensors::open(path).unwrap();
+        let mut files = Files::default();
+        let mut unit = Unit::new("layer");
+        let piece = |files: &mut Files, name: &str| files.piece(&file, file.get(name).unwrap());
+        unit.insert(
+            "first",
+            DType::U8,
+            vec![300],
+            vec![piece(&mut files, "first")],
+            Arrangement::Contiguous,
+        );
+        unit.insert(
+            "second",
+            DType::U8,
+            vec![100],
+            vec![piece(&mut files, "second")],
+            Arrangement::Contiguous,
+        );
+        unit.insert(
+            "rows",
+            DType::U8,
+            vec![8, 4],
+            vec![piece(&mut files, "rows")],
+            Arrangement::InterleavedHalves {
+                row_bytes: 4,
+                group: 2,
+            },
+        );
+        let row = |index: u8| (index * 4..index * 4 + 4).collect::<Vec<u8>>();
+        let expected_rows: Vec<u8> = [0, 1, 4, 5, 2, 3, 6, 7].into_iter().flat_map(row).collect();
+        (unit, first, second, expected_rows)
+    }
+
+    fn padded_readers(path: &Path) -> [(&'static str, UnitReader); 2] {
+        [
+            (
+                "in place",
+                UnitReader {
+                    files: Arc::new(vec![DirectFile::open_buffered(path).unwrap()]),
+                    threads: 4,
+                    pool: None,
+                    staging: None,
+                },
+            ),
+            (
+                "staged",
+                UnitReader {
+                    files: Arc::new(vec![DirectFile::open(path).unwrap()]),
+                    threads: 4,
+                    pool: None,
+                    staging: Some(AlignedBuffer::new(DIRECT_ALIGNMENT)),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn an_invalid_file_range_leaves_the_whole_destination_untouched() {
+        let path =
+            std::env::temp_dir().join(format!("mmh3-streaming-range-{}", std::process::id()));
+        let (mut unit, ..) = padded_unit(&path);
+        let mut destination = vec![0xa5; unit.bytes()];
+        for (name, mut reader) in padded_readers(&path) {
+            for offset in [i64::MAX as u64, u64::MAX - 101, u64::MAX] {
+                unit.tensors[1].pieces[0].offset = offset;
+                let error = reader.read(&unit, &mut destination).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
+                assert!(destination.iter().all(|&byte| byte == 0xa5), "{name}");
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn staged_and_in_place_reads_preserve_padding_and_recover_after_eof() {
+        let path =
+            std::env::temp_dir().join(format!("mmh3-streaming-padding-{}", std::process::id()));
+        let (unit, first, second, rows) = padded_unit(&path);
+        let checkpoint = std::fs::read(&path).unwrap();
+        let mut expected = vec![0xa5; unit.bytes() + UNIT_ALIGNMENT];
+        let ranges = [("first", first), ("second", second), ("rows", rows)].map(|(name, data)| {
+            let tensor = unit.get(name).unwrap();
+            let range = tensor.offset..tensor.offset + tensor.bytes();
+            expected[range.clone()].copy_from_slice(&data);
+            range
+        });
+        assert!(ranges[0].end < ranges[1].start);
+        for (name, mut reader) in padded_readers(&path) {
+            let mut fresh = vec![MaybeUninit::uninit(); expected.len()];
+            let mut destination = vec![0xa5; expected.len()];
+            for attempt in 0..3 {
+                if attempt == 2 {
+                    std::fs::write(&path, []).unwrap();
+                    let error = reader.read_uninit(&unit, &mut fresh).unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{name}");
+                    let error = reader.read(&unit, &mut destination).unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{name}");
+                    std::fs::write(&path, &checkpoint).unwrap();
+                }
+                fresh.fill(MaybeUninit::uninit());
+                reader.read_uninit(&unit, &mut fresh).unwrap();
+                for range in &ranges {
+                    // SAFETY: a successful read initialises every tensor byte, but not the padding.
+                    let actual = unsafe { fresh[range.clone()].assume_init_ref() };
+                    assert_eq!(actual, &expected[range.clone()], "{name}");
+                }
+                destination.fill(0xa5);
+                reader.read(&unit, &mut destination).unwrap();
+                assert_eq!(destination, expected, "{name}");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -973,7 +1140,7 @@ mod tests {
             for read_bytes in [READ_BYTES, 1000, 1000] {
                 let mut destination = vec![0u8; unit.bytes()];
                 buffered
-                    .read_in_place(&unit, &mut destination, read_bytes)
+                    .read_in_place(&unit, as_uninit(&mut destination), read_bytes)
                     .unwrap();
                 assert!(
                     destination == expected,
@@ -984,7 +1151,13 @@ mod tests {
         for staging_bytes in [STAGING_BYTES, DIRECT_ALIGNMENT] {
             let mut destination = vec![0u8; unit.bytes()];
             let mut staging = AlignedBuffer::new(staging_bytes);
-            UnitReader::read_staged(&reader.files, &mut staging, &unit, &mut destination).unwrap();
+            UnitReader::read_staged(
+                &reader.files,
+                &mut staging,
+                &unit,
+                as_uninit(&mut destination),
+            )
+            .unwrap();
             assert!(destination == expected, "staged through {staging_bytes}");
         }
         let saved = std::fs::read(&path).unwrap();
@@ -998,21 +1171,21 @@ mod tests {
             // Warm the persistent pool, fail on a truncated file, restore, and reuse the pool.
             let mut destination = vec![0u8; unit.bytes()];
             buffered
-                .read_in_place(&unit, &mut destination, 1000)
+                .read_in_place(&unit, as_uninit(&mut destination), 1000)
                 .unwrap();
             assert!(destination == expected);
 
             let truncated = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
             truncated.set_len(0).unwrap();
             let error = buffered
-                .read_in_place(&unit, &mut destination, 1000)
+                .read_in_place(&unit, as_uninit(&mut destination), 1000)
                 .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
 
             std::fs::write(&path, &saved).unwrap();
             destination.fill(0);
             buffered
-                .read_in_place(&unit, &mut destination, 1000)
+                .read_in_place(&unit, as_uninit(&mut destination), 1000)
                 .unwrap();
             assert!(destination == expected, "{threads} readers after error");
         }
@@ -1044,7 +1217,7 @@ mod tests {
         for (read_bytes, expected_workers) in [(4096, 1), (1024, 7), (3000, 7)] {
             let mut destination = vec![0u8; unit.bytes()];
             reader
-                .read_in_place(&unit, &mut destination, read_bytes)
+                .read_in_place(&unit, as_uninit(&mut destination), read_bytes)
                 .unwrap();
             assert_eq!(&destination[..bytes.len()], &bytes[..]);
             assert_eq!(
@@ -1061,7 +1234,7 @@ mod tests {
         let files = Arc::new(Vec::<DirectFile>::new());
         let mut pool = ReadPool::new();
         pool.grow(&files, 1).unwrap();
-        let mut buf = [0u8; 4];
+        let mut buf = [MaybeUninit::<u8>::new(0); 4];
         // Push one out-of-range file job directly onto the pool queue and park the caller until
         // the background worker runs it and unwinds, proving worker_loop recovers cleanly.
         let (lock, work_cv, done_cv) = &*pool.shared;

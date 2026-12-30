@@ -285,9 +285,10 @@ pub(crate) struct Region {
 
 impl Region {
     pub(crate) fn new(bytes: usize) -> Result<Arc<Self>> {
-        let bytes = bytes.max(1).next_multiple_of(PAGE);
-        let layout = std::alloc::Layout::from_size_align(bytes, PAGE)
-            .map_err(|error| Error::new(error.to_string()))?;
+        let layout = std::alloc::Layout::from_size_align(bytes.max(1), PAGE)
+            .map_err(|error| Error::out_of_memory(error.to_string()))?
+            .pad_to_align();
+        let bytes = layout.size();
         // SAFETY: the layout has a non-zero size.
         let pointer = NonNull::new(unsafe { std::alloc::alloc(layout) }).ok_or_else(|| {
             Error::out_of_memory(format!("{bytes} bytes of host memory are not available"))
@@ -300,11 +301,16 @@ impl Region {
         Arc::strong_count(region) == 1
     }
 
-    /// The region's bytes, to write while nothing else holds it.
-    pub(crate) fn bytes_mut(region: &mut Arc<Self>) -> Option<&mut [u8]> {
+    /// The region's bytes, possibly uninitialised, to write while nothing else holds it.
+    pub(crate) fn spare_mut(region: &mut Arc<Self>) -> Option<&mut [std::mem::MaybeUninit<u8>]> {
         let region = Arc::get_mut(region)?;
         // SAFETY: the allocation holds `bytes` bytes, and no buffer or other reference is over it.
-        Some(unsafe { std::slice::from_raw_parts_mut(region.pointer.as_ptr(), region.bytes) })
+        Some(unsafe {
+            std::slice::from_raw_parts_mut(
+                region.pointer.as_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                region.bytes,
+            )
+        })
     }
 }
 
@@ -316,7 +322,7 @@ impl Drop for Region {
     }
 }
 
-// SAFETY: a region is plain memory. It is written only through `bytes_mut`, which asks that nothing
+// SAFETY: a region is plain memory. It is written only through `spare_mut`, which asks that nothing
 // else holds it, and otherwise read only by the GPU.
 unsafe impl Send for Region {}
 unsafe impl Sync for Region {}
@@ -967,6 +973,13 @@ impl Buffer {
 mod tests {
     use super::{Device, PAGE, Region};
 
+    fn write_region(region: &mut std::sync::Arc<Region>, write: impl Fn(usize) -> u8) {
+        let bytes = Region::spare_mut(region).unwrap();
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            byte.write(write(index));
+        }
+    }
+
     #[test]
     fn only_gpu_outputs_can_reuse_storage_still_queued_for_reading() {
         let device = Device::new().unwrap();
@@ -1002,7 +1015,7 @@ mod tests {
     fn a_region_is_unused_once_its_buffers_are_gone() {
         let device = Device::new().unwrap();
         let mut region = Region::new(2 * PAGE).unwrap();
-        Region::bytes_mut(&mut region).unwrap().fill(7);
+        write_region(&mut region, |_| 7);
         let buffer = device.wrap(&region, PAGE, 100).unwrap();
         assert!(
             device.wrap(&region, 100, 100).is_err(),
@@ -1015,7 +1028,7 @@ mod tests {
         assert!(device.wrap(&region, PAGE, usize::MAX).is_err());
         assert!(device.wrap(&region, usize::MAX - PAGE + 1, PAGE).is_err());
         assert!(!Region::unused(&region));
-        assert!(Region::bytes_mut(&mut region).is_none());
+        assert!(Region::spare_mut(&mut region).is_none());
         assert_eq!(buffer.to_bytes().unwrap(), vec![7; 100]);
 
         drop(buffer);
@@ -1025,7 +1038,31 @@ mod tests {
             assert!(start.elapsed().as_secs() < 10, "Metal kept the buffer");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(Region::bytes_mut(&mut region).is_some());
+        assert!(Region::spare_mut(&mut region).is_some());
+    }
+
+    /// Zero-length and overflowing layouts are sized or refused without panicking, and a region
+    /// is page-aligned before anything writes or reads it.
+    #[test]
+    fn zero_and_overflowing_regions_are_valid_and_aligned() {
+        let mut zero = Region::new(0).unwrap();
+        assert_eq!(zero.bytes, PAGE);
+        let spare = Region::spare_mut(&mut zero).unwrap();
+        assert_eq!(spare.len(), PAGE);
+        assert_eq!(spare.as_ptr() as usize % PAGE, 0);
+
+        let mut odd = Region::new(PAGE + 1).unwrap();
+        assert_eq!(odd.bytes, 2 * PAGE);
+        let spare = Region::spare_mut(&mut odd).unwrap();
+        assert_eq!(spare.len(), 2 * PAGE);
+        assert_eq!(spare.as_ptr() as usize % PAGE, 0);
+
+        for bytes in [usize::MAX, isize::MAX as usize, usize::MAX - PAGE + 1] {
+            let Err(error) = Region::new(bytes) else {
+                panic!("a {bytes}-byte region fit in memory");
+            };
+            assert!(error.is_out_of_memory(), "{error}");
+        }
     }
 
     #[test]
@@ -1178,9 +1215,7 @@ mod tests {
         let device = Device::new().unwrap();
         let mut region = Region::new(2 * PAGE).unwrap();
         let pattern: Vec<u8> = (0..2 * PAGE).map(|index| (index * 29 + 7) as u8).collect();
-        Region::bytes_mut(&mut region)
-            .unwrap()
-            .copy_from_slice(&pattern);
+        write_region(&mut region, |index| pattern[index]);
         let (offset, bytes) = (5, PAGE + 100);
         let bias = offset % PAGE;
         assert!(device.wrap(&region, offset, bytes).is_err());
@@ -1218,7 +1253,7 @@ mod tests {
         }
 
         let mut small = Region::new(PAGE).unwrap();
-        Region::bytes_mut(&mut small).unwrap().fill(3);
+        write_region(&mut small, |_| 3);
         for (offset, bytes) in [
             (0, 0),
             (1, PAGE),

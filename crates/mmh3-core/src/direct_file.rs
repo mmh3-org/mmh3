@@ -6,9 +6,9 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::mem::MaybeUninit;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// Offsets, lengths and buffer addresses of direct reads are multiples of this.
@@ -103,16 +103,21 @@ impl DirectFile {
     /// For direct reads `offset`, the buffer address and its length must be multiples of
     /// [`DIRECT_ALIGNMENT`].
     pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
-        let mut filled = 0;
-        while filled < buffer.len() {
-            let read = self
-                .file
-                .read_at(&mut buffer[filled..], offset + filled as u64)?;
-            if read == 0 {
-                break;
-            }
-            filled += read;
-        }
+        // SAFETY: every byte of `buffer` is initialised, and the read only overwrites it with
+        // initialised bytes. On error the original slice is still fully initialised.
+        let uninit = unsafe { uninit_view(buffer) };
+        self.read_uninit_at(offset, uninit).map(|read| read.len())
+    }
+
+    /// Fills as much of `buffer` from `offset` as the file holds and returns the initialised
+    /// prefix, which is shorter only at the end of the file. For direct reads `offset`, the buffer
+    /// address and its length must be multiples of [`DIRECT_ALIGNMENT`].
+    pub fn read_uninit_at<'a>(
+        &self,
+        offset: u64,
+        buffer: &'a mut [MaybeUninit<u8>],
+    ) -> io::Result<&'a mut [u8]> {
+        let read = crate::mapped_file::pread_into(&self.file, offset, buffer)?;
         #[cfg(target_os = "linux")]
         if !self.direct {
             // SAFETY: plain advice on an open descriptor.
@@ -120,13 +125,20 @@ impl DirectFile {
                 posix_fadvise(
                     self.file.as_raw_fd(),
                     offset as i64,
-                    filled as i64,
+                    read.len() as i64,
                     POSIX_FADV_DONTNEED,
                 );
             }
         }
-        Ok(filled)
+        Ok(read)
     }
+}
+
+/// # Safety
+/// The caller must never leave a byte uninitialised, even on error or unwind.
+pub(crate) unsafe fn uninit_view(buffer: &mut [u8]) -> &mut [MaybeUninit<u8>] {
+    // SAFETY: identical layout, and all bytes remain initialised by the caller's contract.
+    unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast(), buffer.len()) }
 }
 
 /// Page size for page-aligned reads that bypass the page cache on macOS, or `None` where reads use
@@ -163,6 +175,34 @@ mod tests {
         let read = file.read_at(DIRECT_ALIGNMENT as u64, buffer).unwrap();
         assert_eq!(read, 2 * DIRECT_ALIGNMENT + 100);
         assert_eq!(&buffer[..read], &contents[DIRECT_ALIGNMENT..]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn read_uninit_at_returns_only_the_initialised_prefix() {
+        let path = std::env::temp_dir().join(format!("mmh3-direct-uninit-{}", std::process::id()));
+        let contents: Vec<u8> = (0..3 * DIRECT_ALIGNMENT + 100)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        std::fs::write(&path, &contents).unwrap();
+        let file = DirectFile::open(&path).unwrap();
+        // A fresh uninitialised aligned buffer, longer than what the file still holds.
+        let mut storage = vec![MaybeUninit::<u8>::uninit(); 5 * DIRECT_ALIGNMENT];
+        let start = storage.as_ptr().align_offset(DIRECT_ALIGNMENT);
+        let buffer = &mut storage[start..start + 4 * DIRECT_ALIGNMENT];
+        let read = file
+            .read_uninit_at(DIRECT_ALIGNMENT as u64, buffer)
+            .unwrap();
+        assert_eq!(read.len(), 2 * DIRECT_ALIGNMENT + 100);
+        assert_eq!(&read[..], &contents[DIRECT_ALIGNMENT..]);
+
+        let empty = file
+            .read_uninit_at(
+                (5 * DIRECT_ALIGNMENT) as u64,
+                &mut storage[start..start + DIRECT_ALIGNMENT],
+            )
+            .unwrap();
+        assert!(empty.is_empty());
         std::fs::remove_file(&path).unwrap();
     }
 }
