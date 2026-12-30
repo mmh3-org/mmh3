@@ -236,4 +236,146 @@ mod tests {
         assert_eq!(skip.taps, 1);
         assert_eq!(skip.weight.to_bytes().unwrap().len(), 2 * 16 * 2);
     }
+
+    #[test]
+    fn split_video_convolution_matches_across_partial_tiles() {
+        let device = Device::new().unwrap();
+        if !device.supports_tensor_ops() {
+            return;
+        }
+        // Small exact integer inputs in FP16 so the CPU reference matches bit-for-bit across
+        // all four 64x64 split quadrants, partial row/output tiles (72/143 rows, 19/65/131 cols),
+        // residual addition, and both zero and reflect spatial padding.
+        for (h, w, outputs, add_residual, zero_padding) in [
+            (9usize, 8usize, 19usize, false, true),
+            (13, 11, 65, true, false),
+            (13, 11, 131, true, true),
+        ] {
+            let rows = h * w;
+            let c = CHANNEL_CHUNK;
+            let k = 9 * c;
+            let x_vals: Vec<f32> = (0..rows * c)
+                .map(|i| ((i * 5 + 3) % 7) as f32 - 3.0)
+                .collect();
+            let w_vals: Vec<f32> = (0..outputs * k)
+                .map(|i| ((i * 7 + 1) % 5) as f32 - 2.0)
+                .collect();
+            let b_vals: Vec<f32> = (0..outputs).map(|i| (i % 9) as f32 - 4.0).collect();
+            let r_vals: Vec<f32> = (0..rows * outputs)
+                .map(|i| ((i * 3 + 2) % 7) as f32 - 3.0)
+                .collect();
+            let x = Array::from_f32(&device, rows, c, &x_vals)
+                .unwrap()
+                .to_half()
+                .unwrap();
+            let wt = Array::from_f32(&device, outputs, k, &w_vals)
+                .unwrap()
+                .to_half()
+                .unwrap();
+            let bias = Array::from_f32(&device, 1, outputs, &b_vals).unwrap();
+            let res = Array::from_f32(&device, rows, outputs, &r_vals)
+                .unwrap()
+                .to_half()
+                .unwrap();
+            let y0 = device.alloc(rows * outputs * 2, None).unwrap();
+            let y1 = device.alloc(rows * outputs * 2, None).unwrap();
+            let tiles = rows.div_ceil(PRODUCT_TILE) * outputs.div_ceil(PRODUCT_TILE);
+            let params = [
+                rows as u32,
+                outputs as u32,
+                c as u32,
+                1,
+                h as u32,
+                w as u32,
+                1,
+                h as u32,
+                w as u32,
+                3,
+                1,
+                1,
+                1,
+                u32::from(add_residual),
+                u32::from(zero_padding),
+            ];
+            device
+                .run(
+                    "mpp_video_convolution",
+                    &[&x, &wt, &bias.buffer, &res, &y0],
+                    &params,
+                    tiles,
+                    true,
+                )
+                .unwrap();
+            let mut expected = Vec::with_capacity(rows * outputs * 2);
+            for py in 0..h {
+                for px in 0..w {
+                    let r = py * w + px;
+                    for o in 0..outputs {
+                        let mut acc = 0.0f32;
+                        for ky in 0..3isize {
+                            for kx in 0..3isize {
+                                let sy = py as isize + ky - 1;
+                                let sx = px as isize + kx - 1;
+                                let (sy, sx, inside) = if zero_padding {
+                                    let inside =
+                                        sy >= 0 && sy < h as isize && sx >= 0 && sx < w as isize;
+                                    (
+                                        sy.clamp(0, h as isize - 1) as usize,
+                                        sx.clamp(0, w as isize - 1) as usize,
+                                        inside,
+                                    )
+                                } else {
+                                    let reflect = |p: isize, n: isize| -> usize {
+                                        if p < 0 {
+                                            (-p) as usize
+                                        } else if p >= n {
+                                            (2 * n - 2 - p) as usize
+                                        } else {
+                                            p as usize
+                                        }
+                                    };
+                                    (reflect(sy, h as isize), reflect(sx, w as isize), true)
+                                };
+                                if inside {
+                                    let tap = (ky * 3 + kx) as usize;
+                                    let x_off = (sy * w + sx) * c;
+                                    let w_off = o * k + tap * c;
+                                    for ch in 0..c {
+                                        acc += x_vals[x_off + ch] * w_vals[w_off + ch];
+                                    }
+                                }
+                            }
+                        }
+                        let mut value = acc + b_vals[o];
+                        if add_residual {
+                            value += r_vals[r * outputs + o];
+                        }
+                        expected.extend(f32_to_f16(value).to_le_bytes());
+                    }
+                }
+            }
+            let got0 = y0.to_bytes().unwrap();
+            assert_eq!(got0, expected, "public {h}x{w} o={outputs}");
+            // When mpp_video_convolution_split is compiled (consecutive-fragment GPUs), verify it
+            // matches bit-for-bit; skip only its deliberate absence under FRAGMENT_PAIRS=1.
+            match device.run(
+                "mpp_video_convolution_split",
+                &[&x, &wt, &bias.buffer, &res, &y1],
+                &params,
+                tiles * 4,
+                true,
+            ) {
+                Ok(()) => assert_eq!(
+                    y1.to_bytes().unwrap(),
+                    expected,
+                    "split {h}x{w} o={outputs}"
+                ),
+                Err(err)
+                    if err
+                        .to_string()
+                        .contains("Missing Metal kernel: mpp_video_convolution_split") => {}
+                Err(err) => panic!("unexpected mpp_video_convolution_split error: {err}"),
+            }
+        }
+    }
 }
