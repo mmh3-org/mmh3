@@ -252,6 +252,23 @@ pub fn linear_fp16(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3grap
     product(mut g, p, w, f)?
 }
 
+/// `linear_fp16` of SwiGLU of `x`'s two halves, fusing the gate into `pack_linear_input`.
+pub fn linear_fp16_gated(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
+    let key = "${name}.weight"
+    let kind = g.kind(key)?
+    if (kind != "F16" && kind != "BF16") || g.has("lora.${name}.up") || g.has("lora.${name}.down") {
+        fail h3graph.Problem { message: "$name requires plain FP16 or BF16 matrix weights" }
+    }
+    let raw = g.weight(key)?
+    if g.shape(key)?.len() < 2 || x.cols != 2 * raw.cols || x.bytes != x.len() * 4 {
+        fail h3graph.Problem { message: "$name gated input shape mismatch" }
+    }
+    let w = half_weight(mut g, key)?
+    let p = pack_rows(mut g, x, .Fp16, .GatedPlain)?
+    let f = finish(mut g, name, w)?
+    product(mut g, p, w, f)?
+}
+
 pub fn linear_gated(mut g: h3graph.Graph, x: h3graph.Buffer, name: str) -> h3graph.Buffer fails { h3graph.Problem } {
     let key = "${name}.weight"
     if g.kind(key)? == "I8" && x.len() <= 2147483647 && int8_fits(x.cols / 2) {

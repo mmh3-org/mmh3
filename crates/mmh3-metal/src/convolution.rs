@@ -4,9 +4,10 @@ use crate::{
     Buffer, Device, Error, Result,
     model::Weight,
     ops::{Array, dtype_code},
+    streaming::{Batch, read_chunks},
 };
 use mmh3_core::numeric::f32_to_f16;
-use mmh3_core::safetensors::SafeTensors;
+use mmh3_core::safetensors::{DType, SafeTensors, TensorInfo};
 use mmh3_core::tensor::Tensor;
 
 pub(crate) const CHANNEL_CHUNK: usize = 16;
@@ -23,32 +24,70 @@ pub(crate) struct Convolution {
 
 impl Convolution {
     pub fn centred(device: &Device, file: &SafeTensors, name: &str) -> Result<Self> {
-        Self::load(device, file, name, None)
+        let plan = Self::plan(file, name, None)?;
+        Self::load_planned(device, file, &plan, None)
     }
 
+    #[cfg(test)]
     pub fn causal(device: &Device, file: &SafeTensors, name: &str, taps: usize) -> Result<Self> {
-        Self::load(device, file, name, Some(taps))
+        let plan = Self::plan(file, name, Some(taps))?;
+        Self::load_planned(device, file, &plan, None)
     }
 
-    fn load(
+    /// Loads `names` in parallel chunks from `file` into packed FP16 convolution weights,
+    /// falling back to per-tensor loading when the staging region does not fit in memory.
+    pub fn load_many(
         device: &Device,
         file: &SafeTensors,
+        names: &[String],
+        causal_taps: Option<usize>,
+    ) -> Result<Vec<Self>> {
+        let plans = names
+            .iter()
+            .map(|name| Self::plan(file, name, causal_taps))
+            .collect::<Result<Vec<_>>>()?;
+        read_chunks(
+            device,
+            file,
+            &plans,
+            |plan| {
+                if plan.stageable {
+                    vec![plan.weight]
+                } else {
+                    Vec::new()
+                }
+            },
+            |plan| plan.output_bytes,
+            |_| 0,
+            |plan, batch| Self::load_planned(device, file, plan, batch),
+        )
+    }
+
+    fn plan<'a>(
+        file: &'a SafeTensors,
         name: &str,
         causal_taps: Option<usize>,
-    ) -> Result<Self> {
-        let get = |suffix: &str| {
-            let key = format!("{name}.{suffix}");
-            file.get(&key)
-                .ok_or_else(|| Error::new(format!("missing tensor {key}")))
-        };
-        let info = get("weight")?;
-        let [outputs, sources, frames, kernel, width] = info.shape[..] else {
+    ) -> Result<ConvolutionPlan<'a>> {
+        let weight = file
+            .get(&format!("{name}.weight"))
+            .ok_or_else(|| Error::new(format!("missing tensor {name}.weight")))?;
+        let bias = file.get(&format!("{name}.bias"));
+        Self::plan_tensors(name, weight, bias, causal_taps)
+    }
+
+    fn plan_tensors<'a>(
+        name: &str,
+        weight: &'a TensorInfo,
+        bias: Option<&'a TensorInfo>,
+        causal_taps: Option<usize>,
+    ) -> Result<ConvolutionPlan<'a>> {
+        let [outputs, sources, frames, kernel, width] = weight.shape[..] else {
             return Err(Error::new(format!("{name} is not a Conv3d")));
         };
-        let bias = get("bias")?;
+        let bias = bias.ok_or_else(|| Error::new(format!("missing tensor {name}.bias")))?;
         if kernel != width
             || !matches!(kernel, 1 | 3)
-            || bias.element_count() != outputs
+            || crate::streaming::checked_elements(&bias.shape) != Some(outputs)
             || (causal_taps.is_none() && frames != kernel)
         {
             return Err(Error::new(format!("{name}: unsupported convolution shape")));
@@ -57,35 +96,74 @@ impl Convolution {
         // An encoder of still images only reads the last temporal plane. A pointwise
         // shortcut has just one plane even when the encoder keeps all the taps of a clip.
         let taps = causal_taps.unwrap_or(frames).min(frames);
-        if info.element_count() == 0 || info.element_count() > u32::MAX as usize || taps == 0 {
+        if crate::streaming::checked_elements(&weight.shape)
+            .is_none_or(|count| count == 0 || count > u32::MAX as usize)
+            || taps == 0
+        {
             return Err(Error::new(format!(
                 "{name}: empty or oversized convolution"
             )));
         }
-        let inputs = sources.next_multiple_of(CHANNEL_CHUNK);
-        let columns = taps * kernel * kernel;
-        let count = outputs * inputs * columns;
+        let too_large = || Error::new(format!("{name}: convolution too large for Metal"));
+        let inputs = sources
+            .checked_next_multiple_of(CHANNEL_CHUNK)
+            .ok_or_else(too_large)?;
+        let kernel_area = kernel.checked_mul(kernel).ok_or_else(too_large)?;
+        let columns = taps.checked_mul(kernel_area).ok_or_else(too_large)?;
+        let count = outputs
+            .checked_mul(inputs)
+            .and_then(|count| count.checked_mul(columns))
+            .ok_or_else(too_large)?;
         if count > i32::MAX as usize {
-            return Err(Error::new(format!(
-                "{name}: convolution too large for Metal"
-            )));
+            return Err(too_large());
         }
-        let taps_per_channel = frames * kernel * kernel;
-        let weight = if crate::streaming::fits(info.byte_count() + count * 2)? {
-            let raw = Weight::floating(device, file, info)?;
-            let weight = device.alloc(count * 2, None)?;
+        let output_bytes = count.checked_mul(2).ok_or_else(too_large)?;
+        let taps_per_channel = frames.checked_mul(kernel_area).ok_or_else(too_large)?;
+        Ok(ConvolutionPlan {
+            weight,
+            bias,
+            outputs,
+            sources,
+            inputs,
+            kernel,
+            taps,
+            taps_per_channel,
+            columns,
+            count,
+            output_bytes,
+            stageable: matches!(weight.dtype, DType::F32 | DType::F16 | DType::BF16),
+        })
+    }
+
+    fn load_planned(
+        device: &Device,
+        file: &SafeTensors,
+        plan: &ConvolutionPlan<'_>,
+        batch: Option<&Batch>,
+    ) -> Result<Self> {
+        let info = plan.weight;
+        let bias = plan.bias;
+        let raw = match batch {
+            Some(batch) if plan.stageable => Some(batch.wrap(device, info)?),
+            _ if crate::streaming::fits(info.byte_count().saturating_add(plan.output_bytes))? => {
+                Some(Weight::floating(device, file, info)?.buffer)
+            }
+            _ => None,
+        };
+        let weight = if let Some(raw) = raw {
+            let weight = device.alloc(plan.output_bytes, None)?;
             device.run(
                 "pack_convolution_weight",
-                &[&raw.buffer, &weight],
+                &[&raw, &weight],
                 &[
-                    count as u32,
+                    plan.count as u32,
                     dtype_code(info.dtype)?,
-                    sources as u32,
-                    inputs as u32,
-                    taps_per_channel as u32,
-                    columns as u32,
+                    plan.sources as u32,
+                    plan.inputs as u32,
+                    plan.taps_per_channel as u32,
+                    plan.columns as u32,
                 ],
-                count,
+                plan.count,
                 false,
             )?;
             weight
@@ -93,12 +171,15 @@ impl Convolution {
             // When only the packed weights fit, transpose directly into their
             // final FP16 layout on the host, leaving padded channels zero.
             let raw = Tensor::load(file, info).map_err(Error::new)?;
-            let mut data = vec![0u8; count * 2];
-            for (row, taps) in raw.data.chunks_exact(taps_per_channel).enumerate() {
-                let output = row / sources;
-                let channel = row % sources;
-                for (tap, &value) in taps[taps_per_channel - columns..].iter().enumerate() {
-                    let index = ((output * columns + tap) * inputs + channel) * 2;
+            let mut data = vec![0u8; plan.output_bytes];
+            for (row, taps) in raw.data.chunks_exact(plan.taps_per_channel).enumerate() {
+                let output = row / plan.sources;
+                let channel = row % plan.sources;
+                for (tap, &value) in taps[plan.taps_per_channel - plan.columns..]
+                    .iter()
+                    .enumerate()
+                {
+                    let index = ((output * plan.columns + tap) * plan.inputs + channel) * 2;
                     data[index..index + 2].copy_from_slice(&f32_to_f16(value).to_le_bytes());
                 }
             }
@@ -107,13 +188,28 @@ impl Convolution {
         let bias = Tensor::load(file, bias).map_err(Error::new)?;
         Ok(Self {
             weight,
-            bias: Array::from_f32(device, 1, outputs, &bias.data)?.buffer,
-            inputs,
-            outputs,
-            kernel,
-            taps,
+            bias: Array::from_f32(device, 1, plan.outputs, &bias.data)?.buffer,
+            inputs: plan.inputs,
+            outputs: plan.outputs,
+            kernel: plan.kernel,
+            taps: plan.taps,
         })
     }
+}
+
+struct ConvolutionPlan<'a> {
+    weight: &'a TensorInfo,
+    bias: &'a TensorInfo,
+    outputs: usize,
+    sources: usize,
+    inputs: usize,
+    kernel: usize,
+    taps: usize,
+    taps_per_channel: usize,
+    columns: usize,
+    count: usize,
+    output_bytes: usize,
+    stageable: bool,
 }
 
 #[cfg(test)]
@@ -235,6 +331,47 @@ mod tests {
         let skip = Convolution::causal(&device, &file, "skip", 3).unwrap();
         assert_eq!(skip.taps, 1);
         assert_eq!(skip.weight.to_bytes().unwrap().len(), 2 * 16 * 2);
+    }
+
+    #[test]
+    fn batched_convolutions_match_single_loads_on_disk() {
+        let path =
+            std::env::temp_dir().join(format!("mmh3-convolution-batch-{}", std::process::id()));
+        let values: Vec<f32> = (0..2 * 3 * 27).map(|i| (i as f32 - 80.0) / 91.0).collect();
+        write_f32(
+            &path,
+            &[
+                ("layer.weight", &[2, 3, 3, 3, 3], &values),
+                ("layer.bias", &[2], &[1.25, -0.5]),
+                ("skip.weight", &[2, 3, 1, 1, 1], &values[..6]),
+                ("skip.bias", &[2], &[0.25, -0.75]),
+            ],
+            &[],
+        )
+        .unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+        let device = Device::new().unwrap();
+        let names = vec!["layer".to_owned(), "skip".to_owned()];
+        let batched = Convolution::load_many(&device, &file, &names, None).unwrap();
+        let single_layer = Convolution::centred(&device, &file, "layer").unwrap();
+        let single_skip = Convolution::centred(&device, &file, "skip").unwrap();
+        assert_eq!(
+            batched[0].weight.to_bytes().unwrap(),
+            single_layer.weight.to_bytes().unwrap()
+        );
+        assert_eq!(
+            batched[0].bias.to_bytes().unwrap(),
+            single_layer.bias.to_bytes().unwrap()
+        );
+        assert_eq!(
+            batched[1].weight.to_bytes().unwrap(),
+            single_skip.weight.to_bytes().unwrap()
+        );
+        assert_eq!(
+            batched[1].bias.to_bytes().unwrap(),
+            single_skip.bias.to_bytes().unwrap()
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -377,5 +514,71 @@ mod tests {
                 Err(err) => panic!("unexpected mpp_video_convolution_split error: {err}"),
             }
         }
+    }
+
+    fn tensor_info(name: &str, dtype: DType, shape: &[usize]) -> TensorInfo {
+        TensorInfo {
+            name: name.to_owned(),
+            dtype,
+            shape: shape.to_vec(),
+            data_range: 0..0,
+        }
+    }
+
+    #[test]
+    fn convolution_plans_validate_headers_before_loading() {
+        let bias = tensor_info("w.bias", DType::F32, &[2]);
+        let weight = tensor_info("w.weight", DType::F32, &[2, 3, 3, 3, 3]);
+        let plan = Convolution::plan_tensors("w", &weight, Some(&bias), None).unwrap();
+        assert_eq!(plan.inputs, 16);
+        assert_eq!(plan.taps, 3);
+        assert_eq!(plan.output_bytes, 2 * 16 * 27 * 2);
+        assert!(plan.stageable);
+
+        let not_conv = tensor_info("w.weight", DType::F32, &[2, 3, 3, 3]);
+        let error = Convolution::plan_tensors("w", &not_conv, Some(&bias), None)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("not a Conv3d"));
+
+        let wrong_bias = tensor_info("w.bias", DType::F32, &[3]);
+        assert!(Convolution::plan_tensors("w", &weight, Some(&wrong_bias), None).is_err());
+
+        let empty = tensor_info("w.weight", DType::F32, &[2, 0, 3, 3, 3]);
+        let error = Convolution::plan_tensors("w", &empty, Some(&bias), None)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("empty or oversized"));
+
+        // Past 32-bit weight element counts fail on the header alone, including
+        // shapes whose element count overflows usize.
+        let wide = tensor_info("w.weight", DType::F32, &[8, 20_000_000, 3, 3, 3]);
+        let wide_bias = tensor_info("w.bias", DType::F32, &[8]);
+        let error = Convolution::plan_tensors("w", &wide, Some(&wide_bias), None)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("empty or oversized"));
+        let overflow = tensor_info("w.weight", DType::F32, &[2, usize::MAX, 1, 1, 1]);
+        let overflow_bias = tensor_info("w.bias", DType::F32, &[2]);
+        assert!(Convolution::plan_tensors("w", &overflow, Some(&overflow_bias), None).is_err());
+
+        // Valid element count within u32, but packed count past i32.
+        let too_many = tensor_info("w.weight", DType::F32, &[10, 24_000_000, 1, 3, 3]);
+        let too_many_bias = tensor_info("w.bias", DType::F32, &[10]);
+        let error = Convolution::plan_tensors("w", &too_many, Some(&too_many_bias), Some(1))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("too large for Metal"));
+
+        let large = tensor_info("w.weight", DType::F16, &[32767, 65536, 1, 1, 1]);
+        let large_bias = tensor_info("w.bias", DType::F16, &[32767]);
+        let plan = Convolution::plan_tensors("w", &large, Some(&large_bias), None).unwrap();
+        assert_eq!(plan.count, 32767 * 65536);
+        assert_eq!(plan.output_bytes, 32767 * 65536 * 2);
+        assert!(plan.stageable);
+
+        let unsupported = tensor_info("w.weight", DType::I8, &[2, 3, 3, 3, 3]);
+        let plan = Convolution::plan_tensors("w", &unsupported, Some(&bias), None).unwrap();
+        assert!(!plan.stageable);
     }
 }
