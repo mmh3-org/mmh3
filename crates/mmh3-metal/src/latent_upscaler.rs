@@ -136,13 +136,37 @@ impl MetalLatentUpscaler {
                 "the latent upscaler needs the matrix units of macOS 26".into(),
             ));
         }
+        let input = Convolution::centred(&device, file, "conv_in")?;
+        let output = Convolution::centred(&device, file, "conv_out")?;
+        if output.outputs != upscaler::CHANNELS || !input.outputs.is_multiple_of(GROUPS) {
+            return Err(Error::new(
+                "the latent upscaler does not take H3 latents".into(),
+            ));
+        }
         let embedding = upscaler::embedding(file).map_err(Error::new)?;
-        let blocks = |prefix: &str| -> Result<Vec<Block>> {
-            upscaler::blocks(file, prefix)
-                .map_err(Error::new)?
-                .into_iter()
+        let in_kinds = upscaler::blocks(file, "in_blocks").map_err(Error::new)?;
+        let out_kinds = upscaler::blocks(file, "out_blocks").map_err(Error::new)?;
+        let mut conv_names = Vec::new();
+        for (prefix, kinds) in [("in_blocks", &in_kinds), ("out_blocks", &out_kinds)] {
+            for (index, kind) in kinds.iter().enumerate() {
+                let name = format!("{prefix}.{index}");
+                match kind {
+                    BlockKind::Residual => {
+                        conv_names.push(format!("{name}.in_layers.2"));
+                        conv_names.push(format!("{name}.out_layers.2"));
+                    }
+                    BlockKind::Temporal { .. } => {
+                        conv_names.push(format!("{name}.pwconv"));
+                    }
+                }
+            }
+        }
+        let mut convs = Convolution::load_many(&device, file, &conv_names, None)?.into_iter();
+        let mut blocks = |prefix: &str, kinds: &[BlockKind]| -> Result<Vec<Block>> {
+            kinds
+                .iter()
                 .enumerate()
-                .map(|(index, kind)| {
+                .map(|(index, &kind)| {
                     let name = format!("{prefix}.{index}");
                     Ok(match kind {
                         BlockKind::Residual => {
@@ -150,17 +174,9 @@ impl MetalLatentUpscaler {
                                 .map_err(Error::new)?;
                             Block::Residual {
                                 norm1: Norm::load(&device, file, &format!("{name}.in_layers.0"))?,
-                                conv1: Convolution::centred(
-                                    &device,
-                                    file,
-                                    &format!("{name}.in_layers.2"),
-                                )?,
+                                conv1: convs.next().expect("matched convolution name"),
                                 norm2: Norm::new(&device, &weight, &bias)?,
-                                conv2: Convolution::centred(
-                                    &device,
-                                    file,
-                                    &format!("{name}.out_layers.2"),
-                                )?,
+                                conv2: convs.next().expect("matched convolution name"),
                             }
                         }
                         BlockKind::Temporal { kernel } => {
@@ -175,27 +191,16 @@ impl MetalLatentUpscaler {
                                     Some(&float_bytes(&depthwise_bias)),
                                 )?,
                                 kernel,
-                                pointwise: Convolution::centred(
-                                    &device,
-                                    file,
-                                    &format!("{name}.pwconv"),
-                                )?,
+                                pointwise: convs.next().expect("matched convolution name"),
                             }
                         }
                     })
                 })
                 .collect()
         };
-        let input = Convolution::centred(&device, file, "conv_in")?;
-        let output = Convolution::centred(&device, file, "conv_out")?;
-        if output.outputs != upscaler::CHANNELS || !input.outputs.is_multiple_of(GROUPS) {
-            return Err(Error::new(
-                "the latent upscaler does not take H3 latents".into(),
-            ));
-        }
         Ok(MetalLatentUpscaler {
-            in_blocks: blocks("in_blocks")?,
-            out_blocks: blocks("out_blocks")?,
+            in_blocks: blocks("in_blocks", &in_kinds)?,
+            out_blocks: blocks("out_blocks", &out_kinds)?,
             output_norm: Norm::load(&device, file, "norm_out")?,
             input,
             output,

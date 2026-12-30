@@ -260,9 +260,9 @@ impl MetalVideoEncoder {
             )));
         }
         let taps = temporal.taps();
-        let convolution = |name: &str| Convolution::causal(&device, file, name, taps);
         let norm = |name: &str| GroupNorm::load(&device, file, name);
-        let mut levels = Vec::new();
+        let mut level_specs = Vec::new();
+        let mut conv_names = vec!["encoder.conv_in".to_owned()];
         for level in 0.. {
             let prefix = format!("encoder.down.{level}");
             if file
@@ -271,35 +271,54 @@ impl MetalVideoEncoder {
             {
                 break;
             }
-            let mut blocks = Vec::new();
+            let mut block_specs = Vec::new();
             for block in 0.. {
                 let name = format!("{prefix}.block.{block}");
                 if file.get(&format!("{name}.conv1.weight")).is_none() {
                     break;
                 }
+                conv_names.push(format!("{name}.conv1"));
+                conv_names.push(format!("{name}.conv2"));
+                let has_shortcut = file.get(&format!("{name}.nin_shortcut.weight")).is_some();
+                if has_shortcut {
+                    conv_names.push(format!("{name}.nin_shortcut"));
+                }
+                block_specs.push((name, has_shortcut));
+            }
+            let has_downsample = file
+                .get(&format!("{prefix}.downsample.conv.weight"))
+                .is_some();
+            if has_downsample {
+                conv_names.push(format!("{prefix}.downsample.conv"));
+            }
+            level_specs.push((block_specs, has_downsample));
+        }
+        conv_names.push("encoder.conv_out".to_owned());
+        conv_names.push("quant_conv".to_owned());
+        let mut convs = Convolution::load_many(&device, file, &conv_names, Some(taps))?.into_iter();
+        let input = convs.next().expect("matched convolution name");
+        let mut levels = Vec::with_capacity(level_specs.len());
+        for (block_specs, has_downsample) in level_specs {
+            let mut blocks = Vec::with_capacity(block_specs.len());
+            for (name, has_shortcut) in block_specs {
                 blocks.push(ResnetBlock {
                     norm1: norm(&format!("{name}.norm1"))?,
-                    conv1: convolution(&format!("{name}.conv1"))?,
+                    conv1: convs.next().expect("matched convolution name"),
                     norm2: norm(&format!("{name}.norm2"))?,
-                    conv2: convolution(&format!("{name}.conv2"))?,
-                    shortcut: file
-                        .get(&format!("{name}.nin_shortcut.weight"))
-                        .map(|_| convolution(&format!("{name}.nin_shortcut")))
-                        .transpose()?,
+                    conv2: convs.next().expect("matched convolution name"),
+                    shortcut: has_shortcut.then(|| convs.next().expect("matched convolution name")),
                 });
             }
-            let downsample = file
-                .get(&format!("{prefix}.downsample.conv.weight"))
-                .map(|_| convolution(&format!("{prefix}.downsample.conv")))
-                .transpose()?;
+            let downsample =
+                has_downsample.then(|| convs.next().expect("matched convolution name"));
             levels.push(Level { blocks, downsample });
         }
         let encoder = MetalVideoEncoder {
-            input: convolution("encoder.conv_in")?,
+            input,
             levels,
             output_norm: norm("encoder.norm_out")?,
-            output: convolution("encoder.conv_out")?,
-            quant: convolution("quant_conv")?,
+            output: convs.next().expect("matched convolution name"),
+            quant: convs.next().expect("matched convolution name"),
             latents_mean: latent_statistics(file, "latents_mean", &PICTURE_LATENTS_MEAN)?,
             latents_std: latent_statistics(file, "latents_std", &PICTURE_LATENTS_STD)?,
             temporal,
