@@ -547,24 +547,60 @@ impl MetalVideoDecoder {
                 x = x.add_scaled(&delta, &scale)?;
             }
         } else {
+            // Keep the feed-forward update until the next norm can consume it.
+            let project = |x: &mut Array,
+                           update: Option<(Array, Array)>,
+                           norm: &str,
+                           name: &str|
+             -> Result<Array> {
+                if let Some((delta, scale)) = update {
+                    if fp16
+                        && x.cols == PackedRows::PLAIN_NORM_WIDTH
+                        && w.is_half(name)
+                        && !w.contains(&format!("{norm}.bias"))
+                    {
+                        let (updated, packed) = x.add_norm_pack_fp16(
+                            &delta,
+                            &scale,
+                            &w.vector(&format!("{norm}.weight"))?,
+                            1e-5,
+                        )?;
+                        *x = updated;
+                        return w.linear_fp16_prepacked(&packed, name);
+                    }
+                    *x = x.add_scaled(&delta, &scale)?;
+                }
+                linear(&w.norm(x, norm, 1e-5)?, name)
+            };
+            let mut pending = None;
             for i in 0..self.layers {
                 let p = format!("decoder.transformer_blocks.{i}");
-                let qkv = linear(
-                    &w.norm(&x, &format!("{p}.norm1"), 1e-5)?,
+                let qkv = project(
+                    &mut x,
+                    pending,
+                    &format!("{p}.norm1"),
                     &format!("{p}.attn.to_qkv"),
                 )?;
                 let attended = attend(inputs(&qkv)?, &p)?;
-                x = x.add_scaled(&attended, &w.vector(&format!("{p}.scale1"))?)?;
-                let normed = w.norm(&x, &format!("{p}.norm2"), 1e-5)?;
+                let scale1 = w.vector(&format!("{p}.scale1"))?;
                 let (w1, w2) = (format!("{p}.ff.w1"), format!("{p}.ff.w2"));
                 let delta = if w.is_int8(&w1) {
+                    x = x.add_scaled(&attended, &scale1)?;
+                    let normed = w.norm(&x, &format!("{p}.norm2"), 1e-5)?;
                     w.linear(&w.linear_swiglu(&normed, &w1)?, &w2)?
-                } else if fp16 && w.is_half(&w2) {
-                    w.linear_fp16_gated(&linear(&normed, &w1)?, &w2)?
                 } else {
-                    w.linear_gated(&linear(&normed, &w1)?, &w2)?
+                    let hidden =
+                        project(&mut x, Some((attended, scale1)), &format!("{p}.norm2"), &w1)?;
+                    if fp16 && w.is_half(&w2) {
+                        w.linear_fp16_gated(&hidden, &w2)?
+                    } else {
+                        w.linear_gated(&hidden, &w2)?
+                    }
                 };
-                x = x.add_scaled(&delta, &w.vector(&format!("{p}.scale2"))?)?;
+                pending = Some((delta, w.vector(&format!("{p}.scale2"))?));
+            }
+            if let Some((delta, scale)) = pending {
+                x = x.add_scaled(&delta, &scale)?;
             }
         }
 

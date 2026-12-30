@@ -894,8 +894,23 @@ impl Weights {
 
     /// `linear` of a layer with FP16 weights on the matrix units, its input rounded to FP16.
     pub(crate) fn linear_fp16(&self, x: &Array, name: &str) -> Result<Array> {
+        let (w, bias) = self.fp16_projection(name, x.cols)?;
+        x.pack(Packing::Plain, LinearPrecision::Fp16)?.product_half(
+            &w.buffer,
+            w.shape[0],
+            bias.as_ref(),
+        )
+    }
+
+    /// `linear_fp16` of rows already packed plain for FP16 by `add_norm_pack_fp16`.
+    pub(crate) fn linear_fp16_prepacked(&self, packed: &PackedRows, name: &str) -> Result<Array> {
+        let (w, bias) = self.fp16_projection(name, packed.cols())?;
+        packed.product_half(&w.buffer, w.shape[0], bias.as_ref())
+    }
+
+    fn fp16_projection(&self, name: &str, inputs: usize) -> Result<(Weight, Option<Array>)> {
         let w = self.weight(&format!("{name}.weight"))?;
-        if w.dtype != DType::F16 || w.shape.len() != 2 || w.shape[1] != x.cols {
+        if w.dtype != DType::F16 || w.shape.len() != 2 || w.shape[1] != inputs {
             return Err(Error::new(format!(
                 "{name}: an FP16 product needs FP16 weights of the input's width"
             )));
@@ -906,11 +921,7 @@ impl Weights {
         } else {
             None
         };
-        x.pack(Packing::Plain, LinearPrecision::Fp16)?.product_half(
-            &w.buffer,
-            w.shape[0],
-            bias.as_ref(),
-        )
+        Ok((w, bias))
     }
 
     /// `linear_fp16` of SwiGLU of `x`'s two halves, fusing the gate into `pack_linear_input`.

@@ -417,7 +417,9 @@ impl Device {
             "\n",
             include_str!("../kernels/int4.metal"),
             "\n",
-            include_str!("../kernels/yuv420.metal")
+            include_str!("../kernels/yuv420.metal"),
+            "\n",
+            include_str!("../kernels/pack_fp16.metal")
         ))
         .unwrap();
         let tensor_source = CString::new(include_str!("../kernels/matmul.metal")).unwrap();
