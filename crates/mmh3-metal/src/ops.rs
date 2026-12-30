@@ -3317,6 +3317,41 @@ mod tests {
     }
 
     #[test]
+    fn full_int8_depths_accumulate_the_right_columns() {
+        let device = Device::new().unwrap();
+        if !device.supports_tensor_ops() {
+            return;
+        }
+
+        // A row maximum of 127 makes the scale exactly one. Pick a different column in
+        // each depth so swapping fragments or dropping either product changes the sum.
+        let cols = 512;
+        let other = |r| (r + 257) % cols;
+        let mut input = vec![0.0; cols * cols];
+        for r in 0..cols {
+            input[r * cols + r] = 127.0;
+            input[r * cols + other(r)] = -63.0;
+        }
+        let x = Array::from_f32(&device, cols, cols, &input).unwrap();
+        for outputs in [97, 161] {
+            let bytes: Vec<u8> = (0..outputs * cols).map(|i| (i * 29 % 263) as u8).collect();
+            let weight = device.alloc(bytes.len(), Some(&bytes)).unwrap();
+            let actual = x
+                .linear_int8(&weight, outputs, LinearPrecision::Int8, Finish::default())
+                .unwrap()
+                .to_f32()
+                .unwrap();
+
+            for (r, row) in actual.chunks_exact(outputs).enumerate() {
+                for (n, w) in bytes.chunks_exact(cols).enumerate() {
+                    let expected = 127 * i32::from(w[r] as i8) - 63 * i32::from(w[other(r)] as i8);
+                    assert_eq!(row[n], expected as f32, "row {r}, output {n}/{outputs}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tensor_ops_match_independent_quantized_products() {
         use mmh3_core::numeric::f16_to_f32;
         let device = Device::new().unwrap();
