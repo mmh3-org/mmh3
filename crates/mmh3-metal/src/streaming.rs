@@ -15,14 +15,16 @@
 //! device says it has left whether a whole checkpoint fits, and keeps back units only within it.
 
 use crate::mapped::{
-    MIN_MAPPED_FILE_BYTES, MappingDecisionInput, mmap_enabled, should_map_file, tensor_can_map,
+    MIN_MAPPED_FILE_BYTES, MappingDecisionInput, advice_spans, claim_advice, mmap_enabled,
+    should_map_file, tensor_can_map,
 };
 use crate::model::{Loaded, Weight, Weights};
 use crate::{Error, MappedFileBuffer, PAGE, Region, Result, free_bytes, memory_budget};
 use mmh3_core::safetensors::{SafeTensors, TensorInfo};
 use mmh3_core::streaming::{Arrangement, Files, Piece, Unit, UnitReader, UnitTensor};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
@@ -37,6 +39,41 @@ const REGIONS: usize = 3;
 const MAPPED_BLOCK_BYTES: usize = 256 << 20;
 /// How long a unit waits for Metal to let go of a region after the work over it has completed.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Darwin's `F_RDADVISE`, which prefetches a file range into the page cache.
+const F_RDADVISE: i32 = 44;
+
+unsafe extern "C" {
+    fn fcntl(descriptor: i32, command: i32, ...) -> i32;
+}
+
+/// Darwin's `struct radvisory`, the argument to `F_RDADVISE`.
+#[repr(C)]
+struct Radvisory {
+    ra_offset: i64,
+    ra_count: i32,
+}
+
+struct MappedHint {
+    checkpoint: SafeTensors,
+    range: Range<usize>,
+}
+
+// Metal can fault in a whole backing buffer on first use. Advise only new loads on the
+// reader thread so retained weights don't send the whole checkpoint through fcntl each step.
+fn advise_parts(hints: &[MappedHint]) {
+    for hint in hints {
+        let fd = hint.checkpoint.reader().as_raw_fd();
+        for range in advice_spans(hint.range.clone()) {
+            let advice = Radvisory {
+                ra_offset: range.start as i64,
+                ra_count: range.len() as i32,
+            };
+            // SAFETY: `F_RDADVISE` only reads the live `Radvisory` through the descriptor the
+            // checkpoint keeps open; a file system refusing advice changes nothing else.
+            let _ = unsafe { fcntl(fd, F_RDADVISE, &advice as *const Radvisory) };
+        }
+    }
+}
 
 /// A unit laid out so that each of its tensors starts on a page, where a buffer can be made over
 /// it.
@@ -58,6 +95,7 @@ enum ReadJob {
     Region(Unit, Arc<Region>),
     Mapped {
         fallback: Option<(Unit, Arc<Region>)>,
+        hints: Vec<MappedHint>,
     },
 }
 
@@ -66,6 +104,31 @@ enum ReadyUnit {
     Mapped {
         fallback: Option<(Unit, Arc<Region>)>,
     },
+}
+
+impl ReadJob {
+    fn run(self, reader: &mut UnitReader) -> std::result::Result<ReadyUnit, String> {
+        let mut fill = |(unit, mut region): (Unit, Arc<Region>)| {
+            let bytes = Region::bytes_mut(&mut region)
+                .ok_or_else(|| format!("{}: its region is still in use", unit.name))?;
+            reader
+                .read(&unit, bytes)
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>((unit, region))
+        };
+        match self {
+            Self::Region(unit, region) => {
+                let (_, filled) = fill((unit, region))?;
+                Ok(ReadyUnit::Region(filled))
+            }
+            Self::Mapped { fallback, hints } => {
+                advise_parts(&hints);
+                Ok(ReadyUnit::Mapped {
+                    fallback: fallback.map(fill).transpose()?,
+                })
+            }
+        }
+    }
 }
 
 /// The thread that reads units (or unaligned fallback tensors) into regions.
@@ -84,27 +147,7 @@ impl Loader {
             .name("weights".to_owned())
             .spawn(move || {
                 for job in received {
-                    let result = match job {
-                        ReadJob::Region(unit, mut region) => match Region::bytes_mut(&mut region) {
-                            Some(bytes) => {
-                                reader.read(&unit, bytes).map_err(|error| error.to_string())
-                            }
-                            None => Err(format!("{}: its region is still in use", unit.name)),
-                        }
-                        .map(|()| ReadyUnit::Region(region)),
-                        ReadJob::Mapped { fallback } => match fallback {
-                            Some((unit, mut region)) => match Region::bytes_mut(&mut region) {
-                                Some(bytes) => reader
-                                    .read(&unit, bytes)
-                                    .map_err(|error| error.to_string())
-                                    .map(|()| ReadyUnit::Mapped {
-                                        fallback: Some((unit, region)),
-                                    }),
-                                None => Err(format!("{}: its region is still in use", unit.name)),
-                            },
-                            None => Ok(ReadyUnit::Mapped { fallback: None }),
-                        },
-                    };
+                    let result = job.run(&mut reader);
                     if answer.send(result).is_err() {
                         break;
                     }
@@ -240,6 +283,14 @@ fn rank_room(free: usize, held: usize, budget: usize, rank: Option<RankShare>) -
     let available = (free / slots).saturating_add(held);
     let share = (budget / slots).saturating_sub(fixed);
     (available.min(share), available >= share)
+}
+
+/// A unit tensor backed directly by a mapped checkpoint buffer.
+struct MappedTensor<'a> {
+    buffer: &'a Arc<MappedFileBuffer>,
+    file: usize,
+    offset: usize,
+    bytes: usize,
 }
 
 impl Stream {
@@ -439,21 +490,21 @@ impl Stream {
         }
     }
 
-    fn tensor_is_mapped(&self, tensor: &UnitTensor) -> bool {
-        tensor.pieces.first().is_some_and(|piece| {
-            self.mapped
-                .get(piece.file)
-                .and_then(Option::as_ref)
-                .is_some_and(|mf| {
-                    tensor_can_map(
-                        tensor.dtype,
-                        tensor.arrangement,
-                        &tensor.pieces,
-                        piece.file,
-                        mf.bytes(),
-                    )
-                    .is_some()
-                })
+    fn mapped_tensor(&self, tensor: &UnitTensor) -> Option<MappedTensor<'_>> {
+        let piece = tensor.pieces.first()?;
+        let buffer = self.mapped.get(piece.file)?.as_ref()?;
+        let (offset, bytes) = tensor_can_map(
+            tensor.dtype,
+            tensor.arrangement,
+            &tensor.pieces,
+            piece.file,
+            buffer.bytes(),
+        )?;
+        Some(MappedTensor {
+            buffer,
+            file: piece.file,
+            offset,
+            bytes,
         })
     }
 
@@ -475,7 +526,7 @@ impl Stream {
         }
         let mut fallback = crate::streaming::unit(&unit.name);
         for tensor in unit.tensors() {
-            let covered_by_existing = self.tensor_is_mapped(tensor);
+            let covered_by_existing = self.mapped_tensor(tensor).is_some();
             let covered_by_candidate = !self.loaded[index]
                 && candidate.is_some_and(|(file_idx, file_len)| {
                     tensor_can_map(
@@ -571,37 +622,50 @@ impl Stream {
         }
     }
 
-    fn unit_mapped_fallback(&self, index: usize) -> Option<Option<Unit>> {
+    /// Groups unmapped tensors into a single read and queues each mapped part at most once.
+    fn mapped_job(
+        &self,
+        index: usize,
+        advised: &mut HashSet<(usize, usize)>,
+    ) -> Result<Option<ReadJob>> {
         if !self.kept[index] || !self.mapped.iter().any(Option::is_some) {
-            return None;
+            return Ok(None);
         }
         let unit = &self.units[index];
         let mut fallback = crate::streaming::unit(&unit.name);
+        let mut hints = Vec::new();
         let mut any_mapped = false;
         for tensor in unit.tensors() {
-            let is_mapped = tensor.pieces.first().is_some_and(|piece| {
-                let Some(mf) = self.mapped.get(piece.file).and_then(Option::as_ref) else {
-                    return false;
-                };
-                tensor_can_map(
-                    tensor.dtype,
-                    tensor.arrangement,
-                    &tensor.pieces,
-                    piece.file,
-                    mf.bytes(),
-                )
-                .is_some()
-            });
-            if is_mapped {
+            if let Some(MappedTensor {
+                buffer,
+                file,
+                offset,
+                bytes,
+            }) = self.mapped_tensor(tensor)
+            {
                 any_mapped = true;
+                if let Some((_, part)) = buffer.part_containing(offset, bytes)
+                    && let Some(range) = claim_advice(advised, file, part, buffer.bytes())
+                {
+                    hints.push(MappedHint {
+                        checkpoint: buffer.file.clone(),
+                        range,
+                    });
+                }
             } else {
                 copy_tensor(&mut fallback, tensor);
             }
         }
         if !any_mapped {
-            return None;
+            return Ok(None);
         }
-        Some((!fallback.tensors().is_empty()).then_some(fallback))
+        let fallback = if fallback.tensors().is_empty() {
+            None
+        } else {
+            let region = Region::new(fallback.bytes())?;
+            Some((fallback, region))
+        };
+        Ok(Some(ReadJob::Mapped { fallback, hints }))
     }
 
     fn mapped_buffers(
@@ -613,22 +677,18 @@ impl Stream {
     ) -> Result<Vec<(String, Loaded)>> {
         let mut out = Vec::with_capacity(unit.tensors().len());
         for tensor in unit.tensors() {
-            if let Some((mf, (offset, bytes))) = tensor.pieces.first().and_then(|piece| {
-                let mf = self.mapped.get(piece.file)?.as_ref()?;
-                let span = tensor_can_map(
-                    tensor.dtype,
-                    tensor.arrangement,
-                    &tensor.pieces,
-                    piece.file,
-                    mf.bytes(),
-                )?;
-                Some((mf, span))
-            }) {
+            if let Some(MappedTensor {
+                buffer,
+                offset,
+                bytes,
+                ..
+            }) = self.mapped_tensor(tensor)
+            {
                 out.push((
                     tensor.name.clone(),
                     Loaded {
                         weight: Weight {
-                            buffer: weights.device.slice(mf, offset, bytes)?,
+                            buffer: weights.device.slice(buffer, offset, bytes)?,
                             shape: tensor.shape.clone(),
                             dtype: tensor.dtype,
                         },
@@ -805,7 +865,7 @@ impl Stream {
                     Some(
                         unit.tensors()
                             .iter()
-                            .filter(|t| !sliced || !self.tensor_is_mapped(t))
+                            .filter(|t| !sliced || self.mapped_tensor(t).is_none())
                             .map(UnitTensor::bytes)
                             .sum::<usize>(),
                     )
@@ -886,6 +946,7 @@ impl Stream {
             next: 0,
             loading: VecDeque::new(),
             ready: HashMap::new(),
+            advised: HashSet::new(),
         };
         pass.request()?;
         Ok(pass)
@@ -904,6 +965,8 @@ pub(crate) struct Pass<'a> {
     loading: VecDeque<usize>,
     /// Units read and not run yet.
     ready: HashMap<usize, ReadyUnit>,
+    /// Parts already requested by this pass's read queue, by `(file index, part start)`.
+    advised: HashSet<(usize, usize)>,
 }
 
 impl Pass<'_> {
@@ -917,12 +980,8 @@ impl Pass<'_> {
 
     fn request(&mut self) -> Result<()> {
         while let Some(index) = self.next_read() {
-            let job = if let Some(fallback) = self.stream.unit_mapped_fallback(index) {
-                let fallback = match fallback {
-                    Some(unit) => Some((unit.clone(), Region::new(unit.bytes())?)),
-                    None => None,
-                };
-                ReadJob::Mapped { fallback }
+            let job = if let Some(job) = self.stream.mapped_job(index, &mut self.advised)? {
+                job
             } else {
                 let region = match self.stream.kept[index] {
                     true => Region::new(self.stream.units[index].bytes())?,
@@ -1475,6 +1534,10 @@ mod tests {
         assert!(stream.mapped.first().and_then(Option::as_ref).is_some());
         {
             let mut pass = stream.pass(&weights, [0]).unwrap();
+            // Both aligned tensors share one Metal buffer. The unaligned tensor
+            // needs a separate read alongside the hint.
+            assert_eq!(pass.advised.len(), 1);
+            assert!(pass.advised.contains(&(0, 0)));
             pass.enter(0).unwrap();
             assert_eq!(
                 weights.array("aligned_f32").unwrap().to_f32().unwrap(),
@@ -1485,6 +1548,14 @@ mod tests {
         }
         assert!(stream.loaded[0]);
         assert!(stream.sliced[0]);
+        {
+            let mut pass = stream.pass(&weights, [0]).unwrap();
+            assert!(pass.advised.is_empty());
+            pass.enter(0).unwrap();
+            assert_eq!(weights.array("odd_f32").unwrap().to_f32().unwrap(), odd_f32);
+            pass.leave();
+            assert!(pass.advised.is_empty());
+        }
         // Shrinking room below `aligned_mapped + fallback` drops existing mapping even when
         // `total() <= room`.
         let aligned_len = stream.mapped[0].as_ref().unwrap().aligned_bytes();
@@ -1500,6 +1571,7 @@ mod tests {
         assert!(stream.mapped.first().and_then(Option::as_ref).is_some());
         {
             let mut pass = stream.pass(&weights, [0]).unwrap();
+            assert_eq!(pass.advised, HashSet::from([(0, 0)]));
             pass.enter(0).unwrap();
             pass.leave();
         }

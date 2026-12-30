@@ -677,13 +677,11 @@ impl Device {
                 mapped.bytes
             )));
         }
-        let index = mapped
-            .parts
-            .partition_point(|(range, _)| range.end < offset + bytes);
-        let (range, parent) = &mapped.parts[index];
-        let local = offset
-            .checked_sub(range.start)
-            .ok_or_else(|| Error::new("tensor crosses mapped Metal buffers".into()))?;
+        let Some((index, range)) = mapped.part_containing(offset, bytes) else {
+            return Err(Error::new("tensor crosses mapped Metal buffers".into()));
+        };
+        let (_, parent) = &mapped.parts[index];
+        let local = offset - range.start;
         let claimed = mapped.claim_reservation(bytes);
         let deficit = bytes - claimed;
         if deficit > 0
@@ -786,6 +784,15 @@ impl MappedFileBuffer {
 
     pub(crate) fn aligned_bytes(&self) -> usize {
         self.aligned_bytes
+    }
+
+    /// Index and range of the mapped part covering `offset..offset + bytes`, if it lies in one.
+    pub(crate) fn part_containing(
+        &self,
+        offset: usize,
+        bytes: usize,
+    ) -> Option<(usize, &Range<usize>)> {
+        mapped::containing_part(&self.parts, self.bytes, offset, bytes)
     }
 
     pub(crate) fn check_open_version(&self) -> Result<()> {

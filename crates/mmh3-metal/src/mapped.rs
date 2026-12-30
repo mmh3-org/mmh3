@@ -5,11 +5,15 @@
 
 use mmh3_core::safetensors::DType;
 use mmh3_core::streaming::{Arrangement, Piece};
+use std::collections::HashSet;
 use std::ops::Range;
 
 /// Minimum checkpoint size to wrap zero-copy in production. Below this threshold `pread` into a
 /// `Region` takes under a millisecond and avoids pinning extra non-weight bytes in small fixtures.
 pub(crate) const MIN_MAPPED_FILE_BYTES: usize = 16 << 20;
+
+/// Largest span passed to one `F_RDADVISE`, whose Darwin count is a 32-bit `int`.
+const MAX_ADVISE_BYTES: usize = 128 << 20;
 
 /// Whether zero-copy memory-mapped Metal weight buffers are enabled.
 ///
@@ -113,6 +117,46 @@ pub(crate) fn tensor_can_map(
         return None;
     }
     Some((offset, piece.bytes))
+}
+
+/// Index and range of the part covering `offset..offset + bytes`, if both lie within `file_len`
+/// and in the same part.
+pub(crate) fn containing_part<T>(
+    parts: &[(Range<usize>, T)],
+    file_len: usize,
+    offset: usize,
+    bytes: usize,
+) -> Option<(usize, &Range<usize>)> {
+    let end = offset.checked_add(bytes)?;
+    if bytes == 0 || end > file_len {
+        return None;
+    }
+    let index = parts.partition_point(|(range, _)| range.end < end);
+    let (range, _) = parts.get(index)?;
+    (offset >= range.start).then_some((index, range))
+}
+
+/// Clips a page-aligned mapped part to a `file_len`-byte file and records it in `advised` by
+/// `(file index, part start)`, returning the range to advise on its first use in a pass.
+pub(crate) fn claim_advice(
+    advised: &mut HashSet<(usize, usize)>,
+    file: usize,
+    part: &Range<usize>,
+    file_len: usize,
+) -> Option<Range<usize>> {
+    let end = part.end.min(file_len);
+    if part.start >= end || !advised.insert((file, part.start)) {
+        return None;
+    }
+    Some(part.start..end)
+}
+
+/// Splits an advice range into spans small enough for one `F_RDADVISE`.
+pub(crate) fn advice_spans(range: Range<usize>) -> impl Iterator<Item = Range<usize>> {
+    let end = range.end;
+    range
+        .step_by(MAX_ADVISE_BYTES)
+        .map(move |start| start..end.min(start.saturating_add(MAX_ADVISE_BYTES)))
 }
 
 /// Inputs to the pure whole-file zero-copy mapping policy.
@@ -438,5 +482,63 @@ mod tests {
             max_buffer_length: aligned_len - 1,
             ..tight
         }));
+    }
+
+    #[test]
+    fn slices_must_fit_in_one_backing_buffer() {
+        let parts = [(0..64, ()), (64..128, ()), (128..160, ())];
+        let find = |offset, bytes| {
+            containing_part(&parts, 160, offset, bytes).map(|(index, range)| (index, range.clone()))
+        };
+        assert_eq!(find(64, 32), Some((1, 64..128)));
+        assert_eq!(find(0, 16), Some((0, 0..64)));
+        assert_eq!(find(48, 16), Some((0, 0..64)));
+        assert_eq!(find(60, 8), None);
+        assert_eq!(find(128, 32), Some((2, 128..160)));
+        assert_eq!(find(160, 1), None);
+        assert_eq!(find(0, 0), None);
+        assert_eq!(find(1, usize::MAX), None);
+    }
+
+    #[test]
+    fn advice_claims_each_part_once_and_clips_it_to_the_file() {
+        let mut advised = HashSet::new();
+        let part = 32..96;
+        assert_eq!(claim_advice(&mut advised, 0, &part, 128), Some(32..96));
+        assert_eq!(claim_advice(&mut advised, 0, &part, 128), None);
+        assert_eq!(claim_advice(&mut advised, 0, &(32..64), 128), None);
+        assert_eq!(claim_advice(&mut advised, 1, &part, 128), Some(32..96));
+        assert_eq!(
+            claim_advice(&mut advised, 0, &(96..160), 100),
+            Some(96..100)
+        );
+        assert_eq!(claim_advice(&mut advised, 0, &(128..160), 100), None);
+        assert!(!advised.contains(&(0, 128)));
+    }
+
+    #[test]
+    fn advice_spans_split_at_the_request_limit() {
+        assert!(advice_spans(0..0).next().is_none());
+        let exact = MAX_ADVISE_BYTES * 2;
+        assert_eq!(
+            advice_spans(0..exact).collect::<Vec<_>>(),
+            vec![0..MAX_ADVISE_BYTES, MAX_ADVISE_BYTES..exact]
+        );
+        let start = PAGE;
+        let end = start + MAX_ADVISE_BYTES * 2 + 7;
+        let spans = advice_spans(start..end).collect::<Vec<_>>();
+        assert_eq!(
+            spans,
+            vec![
+                start..start + MAX_ADVISE_BYTES,
+                start + MAX_ADVISE_BYTES..start + MAX_ADVISE_BYTES * 2,
+                start + MAX_ADVISE_BYTES * 2..end,
+            ]
+        );
+        assert!(
+            spans
+                .iter()
+                .all(|span| span.start.is_multiple_of(PAGE) && span.len() <= MAX_ADVISE_BYTES)
+        );
     }
 }
