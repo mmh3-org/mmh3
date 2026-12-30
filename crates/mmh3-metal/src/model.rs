@@ -94,28 +94,89 @@ enum Adapter {
     },
 }
 
+struct AdapterPlan<'a> {
+    down: &'a TensorInfo,
+    up: &'a TensorInfo,
+    convrot: bool,
+    half: bool,
+    rank: usize,
+    outputs: usize,
+    output_bytes: usize,
+    rotation_scratch: usize,
+    staging_bytes: usize,
+    stageable: bool,
+}
+
 impl Adapter {
+    fn plan<'a>(
+        down: &'a TensorInfo,
+        up: &'a TensorInfo,
+        half: bool,
+        convrot: bool,
+    ) -> Result<AdapterPlan<'a>> {
+        let [rank, inputs] = down.shape[..] else {
+            return Err(Error::new("LoRA projections must be matrices".into()));
+        };
+        let [outputs, up_rank] = up.shape[..] else {
+            return Err(Error::new("LoRA projections must be matrices".into()));
+        };
+        if up_rank != rank {
+            return Err(Error::new("LoRA projections have mismatched shapes".into()));
+        }
+        let oversized = || Error::new("empty or oversized LoRA projection".into());
+        let d = crate::streaming::checked_elements(&down.shape).ok_or_else(oversized)?;
+        let u = crate::streaming::checked_elements(&up.shape).ok_or_else(oversized)?;
+        Self::check_sizes(d, u, half)?;
+        let rotation_scratch = if convrot && !PackedRows::direct_rotation(rank, inputs) {
+            8usize.checked_mul(d).ok_or_else(oversized)?
+        } else {
+            0
+        };
+        let rotated = if convrot {
+            d.checked_add(4usize.checked_mul(rank).ok_or_else(oversized)?)
+                .ok_or_else(oversized)?
+        } else {
+            0
+        };
+        let output_bytes = d
+            .checked_add(u)
+            .and_then(|bytes| bytes.checked_mul(2))
+            .and_then(|bytes| bytes.checked_add(rotated))
+            .ok_or_else(oversized)?;
+        let staging_bytes = down
+            .byte_count()
+            .checked_add(up.byte_count())
+            .and_then(|bytes| bytes.checked_add(output_bytes))
+            .and_then(|bytes| bytes.checked_add(rotation_scratch))
+            .ok_or_else(oversized)?;
+        Ok(AdapterPlan {
+            down,
+            up,
+            convrot,
+            half,
+            rank,
+            outputs,
+            output_bytes,
+            rotation_scratch,
+            staging_bytes,
+            stageable: half
+                && matches!(down.dtype, DType::F32 | DType::F16 | DType::BF16)
+                && matches!(up.dtype, DType::F32 | DType::F16 | DType::BF16),
+        })
+    }
+
     fn load_staged(
         device: &Device,
         file: &SafeTensors,
-        down: &TensorInfo,
-        up: &TensorInfo,
         scale: f32,
-        convrot: bool,
+        plan: &AdapterPlan<'_>,
         batch: Option<&crate::streaming::Batch>,
     ) -> Result<Self> {
-        let half = device.supports_tensor_ops();
-        let rank = down.shape[0];
-        let outputs = up.shape[0];
-        let d = down.element_count();
-        let u = up.element_count();
-        Self::check_sizes(d, u, half)?;
-
-        if half
+        let (down, up, convrot) = (plan.down, plan.up, plan.convrot);
+        if plan.stageable
             && let Some(batch) = batch
-            && matches!(down.dtype, DType::F32 | DType::F16 | DType::BF16)
-            && matches!(up.dtype, DType::F32 | DType::F16 | DType::BF16)
         {
+            let rank = plan.rank;
             let raw_down = Weight {
                 buffer: batch.wrap(device, down)?,
                 shape: down.shape.clone(),
@@ -144,36 +205,15 @@ impl Adapter {
                 down,
                 up,
                 rank,
-                outputs,
+                outputs: plan.outputs,
                 rotated,
             });
         }
 
-        Self::load(device, file, down, up, scale, convrot)
+        Self::load_planned(device, file, scale, plan)
     }
 
-    fn output_bytes(down: &TensorInfo, up: &TensorInfo, convrot: bool) -> usize {
-        let rank = down.shape[0];
-        let d = down.element_count();
-        let u = up.element_count();
-        let rotated = if convrot {
-            d.saturating_add(4usize.saturating_mul(rank))
-        } else {
-            0
-        };
-        d.saturating_add(u)
-            .saturating_mul(2)
-            .saturating_add(rotated)
-    }
-
-    fn rotation_scratch_bytes(down: &TensorInfo, convrot: bool) -> usize {
-        if convrot && !PackedRows::direct_rotation(down.shape[0], down.shape[1]) {
-            8usize.saturating_mul(down.element_count())
-        } else {
-            0
-        }
-    }
-
+    #[cfg(test)]
     fn load(
         device: &Device,
         file: &SafeTensors,
@@ -182,27 +222,23 @@ impl Adapter {
         scale: f32,
         convrot: bool,
     ) -> Result<Self> {
-        let half = device.supports_tensor_ops();
-        let rank = down.shape[0];
-        let outputs = up.shape[0];
-        let d = down.element_count();
-        let u = up.element_count();
-        Self::check_sizes(d, u, half)?;
+        let plan = Self::plan(down, up, device.supports_tensor_ops(), convrot)?;
+        Self::load_planned(device, file, scale, &plan)
+    }
 
+    fn load_planned(
+        device: &Device,
+        file: &SafeTensors,
+        scale: f32,
+        plan: &AdapterPlan<'_>,
+    ) -> Result<Self> {
+        let (down, up, convrot) = (plan.down, plan.up, plan.convrot);
+        let rank = plan.rank;
+        let outputs = plan.outputs;
+        let half = plan.half;
         // Direct rotation reads the checkpoint in place. Only the split path
         // also holds FP32 rows before and after the Hadamard transform.
-        let rotation = if convrot {
-            let extra = if PackedRows::direct_rotation(rank, down.shape[1]) {
-                0
-            } else {
-                8 * d
-            };
-            d + 4 * rank + extra
-        } else {
-            0
-        };
-        let staging = down.byte_count() + up.byte_count() + (d + u) * 2 + rotation;
-        if half && crate::streaming::fits(staging)? {
+        if half && crate::streaming::fits(plan.staging_bytes)? {
             let (down, rotated) = {
                 let raw = Weight::floating(device, file, down)?;
                 let rotated = convrot
@@ -1488,7 +1524,8 @@ impl Weights {
             return Err(Error::new("LoRA strength must be finite".into()));
         }
 
-        let mut specs = Vec::new();
+        let tensor_ops = self.device.supports_tensor_ops();
+        let mut pending = Vec::new();
         const PREFIX: &str = "diffusion_model.";
         for info in file.tensors() {
             let Some(layer) = info
@@ -1505,8 +1542,7 @@ impl Weights {
             };
             let down = info;
             let up = get(&format!("{PREFIX}{layer}.lora_B.weight"))?;
-            let alpha =
-                Tensor::load(file, get(&format!("{PREFIX}{layer}.alpha"))?).map_err(Error::new)?;
+            let alpha_info = get(&format!("{PREFIX}{layer}.alpha"))?;
             let shape = self.shape(&format!("{layer}.weight"))?;
             if down.shape.len() != 2
                 || up.shape.len() != 2
@@ -1514,8 +1550,7 @@ impl Weights {
                 || down.shape[0] == 0
                 || down.shape[1] != shape[1]
                 || up.shape != [shape[0], down.shape[0]]
-                || alpha.data.len() != 1
-                || !alpha.data[0].is_finite()
+                || crate::streaming::checked_elements(&alpha_info.shape) != Some(1)
             {
                 return Err(Error::new(format!("LoRA does not fit {layer}")));
             }
@@ -1524,32 +1559,38 @@ impl Weights {
                 return Err(Error::new(format!("{layer} already has a LoRA")));
             }
 
-            let scale = strength * alpha.data[0] / down.shape[0] as f32;
             let convrot = self.is_int8(layer) && shape[1].is_multiple_of(256);
-            specs.push((layer.to_owned(), down, up, scale, convrot));
+            let plan = Adapter::plan(down, up, tensor_ops, convrot)?;
+            pending.push((layer, alpha_info, plan));
         }
 
-        let tensor_ops = self.device.supports_tensor_ops();
+        let mut specs = Vec::with_capacity(pending.len());
+        for (layer, alpha_info, plan) in pending {
+            let alpha = Tensor::load(file, alpha_info).map_err(Error::new)?;
+            if alpha.data.len() != 1 || !alpha.data[0].is_finite() {
+                return Err(Error::new(format!("LoRA does not fit {layer}")));
+            }
+            let scale = strength * alpha.data[0] / plan.rank as f32;
+            specs.push((layer, scale, plan));
+        }
+
         let adapters = crate::streaming::read_chunks(
             &self.device,
             file,
             &specs,
-            |(_, down, up, _, _)| {
-                if tensor_ops
-                    && matches!(down.dtype, DType::F32 | DType::F16 | DType::BF16)
-                    && matches!(up.dtype, DType::F32 | DType::F16 | DType::BF16)
-                {
-                    vec![*down, *up]
+            |(_, _, plan)| {
+                if plan.stageable {
+                    vec![plan.down, plan.up]
                 } else {
                     Vec::new()
                 }
             },
-            |(_, down, up, _, convrot)| Adapter::output_bytes(down, up, *convrot),
-            |(_, down, _, _, convrot)| Adapter::rotation_scratch_bytes(down, *convrot),
-            |(layer, down, up, scale, convrot), batch| {
+            |(_, _, plan)| plan.output_bytes,
+            |(_, _, plan)| plan.rotation_scratch,
+            |(layer, scale, plan), batch| {
                 Ok((
-                    layer.clone(),
-                    Adapter::load_staged(&self.device, file, down, up, *scale, *convrot, batch)?,
+                    (*layer).to_owned(),
+                    Adapter::load_staged(&self.device, file, *scale, plan, batch)?,
                 ))
             },
         )?;
@@ -2281,18 +2322,19 @@ mod tests {
         let file = SafeTensors::open(&path).unwrap();
         let down_info = file.get("down").unwrap();
         let up_info = file.get("up").unwrap();
+        let plan = Adapter::plan(down_info, up_info, true, true).unwrap();
         let mut region = None;
         let staged = crate::streaming::read_chunks(
             &device,
             &file,
             &[()],
             |_| vec![down_info, up_info],
-            |_| Adapter::output_bytes(down_info, up_info, true),
-            |_| Adapter::rotation_scratch_bytes(down_info, true),
+            |_| plan.output_bytes,
+            |_| plan.rotation_scratch,
             |_, batch| {
                 let batch = batch.expect("small F16 LoRA should stage");
                 region = Some(batch.region());
-                Adapter::load_staged(&device, &file, down_info, up_info, 1.0, true, Some(batch))
+                Adapter::load_staged(&device, &file, 1.0, &plan, Some(batch))
             },
         )
         .unwrap()
@@ -2320,5 +2362,181 @@ mod tests {
             _ => panic!("expected FP16 adapters on tensor-ops device"),
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    fn tensor_info(name: &str, dtype: DType, shape: &[usize]) -> TensorInfo {
+        TensorInfo {
+            name: name.to_owned(),
+            dtype,
+            shape: shape.to_vec(),
+            data_range: 0..0,
+        }
+    }
+
+    #[test]
+    fn adapter_plans_validate_headers_and_preserve_staging_formats() {
+        let down = tensor_info("down", DType::F16, &[64, 512]);
+        let up = tensor_info("up", DType::F16, &[32, 64]);
+        let plan = Adapter::plan(&down, &up, true, true).unwrap();
+        assert_eq!(plan.rank, 64);
+        assert_eq!(plan.outputs, 32);
+        assert_eq!(
+            plan.output_bytes,
+            (64 * 512 + 32 * 64) * 2 + 64 * 512 + 4 * 64
+        );
+        assert_eq!(plan.rotation_scratch, 0);
+        assert_eq!(plan.staging_bytes, plan.output_bytes);
+        assert!(plan.stageable);
+
+        let split_down = tensor_info("split", DType::F32, &[16, 256]);
+        let split_up = tensor_info("split_up", DType::F32, &[8, 16]);
+        let split = Adapter::plan(&split_down, &split_up, true, true).unwrap();
+        assert_eq!(split.rotation_scratch, 16 * 256 * 8);
+        assert_eq!(
+            split.staging_bytes,
+            split.output_bytes + split.rotation_scratch
+        );
+
+        let unpaged = Adapter::plan(&down, &up, false, true).unwrap();
+        assert!(!unpaged.stageable);
+        assert_eq!(unpaged.output_bytes, plan.output_bytes);
+
+        let unsupported_down = tensor_info("down", DType::I8, &[64, 512]);
+        let unsupported_up = tensor_info("up", DType::I8, &[32, 64]);
+        let plan = Adapter::plan(&unsupported_down, &unsupported_up, true, false).unwrap();
+        assert!(!plan.stageable);
+
+        // Past i32::MAX is too large for FP16 staging but valid for FP32.
+        let big_down = tensor_info("down", DType::F16, &[32768, 65536]);
+        let big_up = tensor_info("up", DType::F16, &[1, 32768]);
+        assert!(Adapter::plan(&big_down, &big_up, true, false).is_err());
+        let plan = Adapter::plan(&big_down, &big_up, false, false).unwrap();
+        assert_eq!(plan.output_bytes, (32768 * 65536 + 32768) * 2);
+        assert!(!plan.stageable);
+
+        let huge_down = tensor_info("down", DType::F16, &[65536, 65536]);
+        let huge_up = tensor_info("up", DType::F16, &[1, 65536]);
+        assert!(Adapter::plan(&huge_down, &huge_up, false, false).is_err());
+        let overflow_down = tensor_info("down", DType::F16, &[usize::MAX, 2]);
+        let overflow_up = tensor_info("up", DType::F16, &[1, usize::MAX]);
+        assert!(Adapter::plan(&overflow_down, &overflow_up, true, false).is_err());
+        let zero_down = tensor_info("down", DType::F16, &[0, 512]);
+        let zero_up = tensor_info("up", DType::F16, &[32, 0]);
+        assert!(Adapter::plan(&zero_down, &zero_up, true, false).is_err());
+        let not_matrix = tensor_info("down", DType::F16, &[64]);
+        assert!(Adapter::plan(&not_matrix, &up, true, false).is_err());
+    }
+
+    fn write_lora_file(
+        label: &str,
+        entries: &[(&str, DType, &[usize], &[u8])],
+    ) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("mmh3-lora-{label}-{}", std::process::id()));
+        let mut header = String::from("{");
+        let mut data = Vec::new();
+        for (index, &(name, dtype, shape, bytes)) in entries.iter().enumerate() {
+            if index > 0 {
+                header.push(',');
+            }
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            let end = data.len();
+            let dimensions = shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            header.push_str(&format!(
+                "\"{name}\":{{\"dtype\":\"{}\",\"shape\":[{dimensions}],\"data_offsets\":[{start},{end}]}}",
+                dtype.name(),
+            ));
+        }
+        header.push('}');
+        let mut file = Vec::new();
+        file.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        file.extend_from_slice(header.as_bytes());
+        file.extend_from_slice(&data);
+        std::fs::write(&path, &file).unwrap();
+        path
+    }
+
+    #[test]
+    fn add_lora_checks_alpha_shape_before_loading_and_preserves_dtype_errors() {
+        let device = Device::new().unwrap();
+        let values = vec![0.0f32; 12];
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "a.weight".into(),
+            Weight {
+                buffer: Array::from_f32(&device, 3, 4, &values).unwrap().buffer,
+                shape: vec![3, 4],
+                dtype: DType::F32,
+            },
+        );
+        let mut weights = Weights {
+            device: device.clone(),
+            tensors,
+            int4: HashMap::new(),
+            loaded: RefCell::default(),
+            absent: HashMap::new(),
+            adapters: HashMap::new(),
+            linear_precision: LinearPrecision::Fp32,
+            attention_precision: AttentionPrecision::Fp32,
+        };
+
+        // Wrong alpha shape and unsupported alpha dtype: the header shape must be
+        // rejected before Tensor::load would report the dtype.
+        let wrong_alpha = write_lora_file(
+            "alpha-shape",
+            &[
+                (
+                    "diffusion_model.a.lora_A.weight",
+                    DType::F32,
+                    &[2, 4],
+                    &[0u8; 32],
+                ),
+                (
+                    "diffusion_model.a.lora_B.weight",
+                    DType::F32,
+                    &[3, 2],
+                    &[0u8; 24],
+                ),
+                ("diffusion_model.a.alpha", DType::I8, &[2], &[0u8; 2]),
+            ],
+        );
+        let file = SafeTensors::open(&wrong_alpha).unwrap();
+        let error = weights.add_lora(&file, 1.0).unwrap_err();
+        assert!(error.to_string().contains("LoRA does not fit a"), "{error}");
+        std::fs::remove_file(&wrong_alpha).unwrap();
+
+        // A valid unsupported matrix format reaches the single loader rather than
+        // being rejected as a shape or planned into staging.
+        let unsupported = write_lora_file(
+            "unsupported-matrix",
+            &[
+                (
+                    "diffusion_model.a.lora_A.weight",
+                    DType::I8,
+                    &[2, 4],
+                    &[0u8; 8],
+                ),
+                (
+                    "diffusion_model.a.lora_B.weight",
+                    DType::I8,
+                    &[3, 2],
+                    &[0u8; 6],
+                ),
+                (
+                    "diffusion_model.a.alpha",
+                    DType::F32,
+                    &[],
+                    &1.0f32.to_le_bytes(),
+                ),
+            ],
+        );
+        let file = SafeTensors::open(&unsupported).unwrap();
+        let error = weights.add_lora(&file, 1.0).unwrap_err();
+        assert!(error.to_string().contains("unsupported dtype"), "{error}");
+        std::fs::remove_file(&unsupported).unwrap();
     }
 }

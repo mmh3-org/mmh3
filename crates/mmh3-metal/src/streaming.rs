@@ -44,6 +44,12 @@ pub(crate) fn fits(bytes: usize) -> Result<bool> {
     Ok(free_bytes()? >= bytes.saturating_add(HEADROOM))
 }
 
+pub(crate) fn checked_elements(shape: &[usize]) -> Option<usize> {
+    shape
+        .iter()
+        .try_fold(1usize, |total, &dimension| total.checked_mul(dimension))
+}
+
 /// A failure to read a unit, which says what it could not read.
 fn read_error(error: impl std::fmt::Display) -> Error {
     Error::new(format!("reading weights: {error}"))
