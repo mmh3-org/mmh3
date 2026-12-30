@@ -22,13 +22,13 @@ constant constexpr uint SCALE_OUTPUTS = 1, ADD_BIAS = 2, ACCUMULATE = 4, ADD_LOR
 // in FP32 it would fill the 32 KB a threadgroup has and slow the product, and in FP16 a LoRA that
 // adds more than 65504 to an output, as the MLPs of the last blocks can, would add infinity. Its
 // rounding is a small fraction of the INT8 activations' own.
-template <typename Input, typename Weight, typename Accumulator, int GROUPS>
+template <typename Input, typename Weight, typename Accumulator, int GROUPS, uint MASK>
 void packed_product(device Input *a, device Weight *b, device float *c, device const float *scales,
                     device const float *outputs, device const float *bias, device float *mid,
                     device half *up, constant uint *p, uint g, threadgroup bfloat *lora) {
     constexpr int TM = 128, TN = 64;
     const int M = p[0], N = p[1], K = p[2], rank = p[4];
-    const uint flags = p[3];
+    const uint flags = p[3] & MASK;
     // Threadgroups go down bands of p[5] row tiles, so the ones running together share weights in
     // the cache.
     const uint tiles = (uint(N) + TN - 1) / TN, row_tiles = (uint(M) + TM - 1) / TM;
@@ -92,7 +92,7 @@ void packed_product(device Input *a, device Weight *b, device float *c, device c
     }
 }
 
-#define PACKED_PRODUCT(NAME, INPUT, WEIGHT, ACCUMULATOR, GROUPS)                                   \
+#define PACKED_PRODUCT(NAME, INPUT, WEIGHT, ACCUMULATOR, GROUPS, MASK)                             \
     kernel void NAME(device INPUT *a [[buffer(0)]], device WEIGHT *b [[buffer(1)]],                \
                      device float *c [[buffer(2)]], device const float *scales [[buffer(3)]],      \
                      device const float *outputs [[buffer(4)]],                                    \
@@ -100,12 +100,14 @@ void packed_product(device Input *a, device Weight *b, device float *c, device c
                      device half *up [[buffer(7)]], constant uint *p [[buffer(8)]],                \
                      uint g [[threadgroup_position_in_grid]]) {                                    \
         threadgroup bfloat lora[128 * 64];                                                         \
-        packed_product<INPUT, WEIGHT, ACCUMULATOR, GROUPS>(a, b, c, scales, outputs, bias, mid,    \
-                                                           up, p, g, lora);                        \
+        packed_product<INPUT, WEIGHT, ACCUMULATOR, GROUPS, MASK>(a, b, c, scales, outputs, bias,   \
+                                                                 mid, up, p, g, lora);             \
     }
-PACKED_PRODUCT(mpp_fp16, half, int8_t, float, 8)
+PACKED_PRODUCT(mpp_fp16, half, int8_t, float, 8, ~0u)
 // mpp_fp16 of FP16 weights, for a model whose checkpoint is not INT8.
-PACKED_PRODUCT(mpp_fp16_weights, half, half, float, 8)
+PACKED_PRODUCT(mpp_fp16_weights, half, half, float, 8, ~0u)
+// A runtime flag alone reserves the LoRA tile's 16 KiB even for a plain product.
+PACKED_PRODUCT(mpp_fp16_weights_plain, half, half, float, 8, ADD_BIAS)
 #undef PACKED_PRODUCT
 
 // C = A · Bᵀ for FP32 activations and FP16 weights, the two products of a LoRA. A 64×64 tile a

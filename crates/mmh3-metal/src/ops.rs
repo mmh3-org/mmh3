@@ -1735,7 +1735,7 @@ impl PackedRows {
         // An absent vector binds the row scales in its place, which the flags then never read.
         let unused = &self.scales.buffer;
         device.run(
-            "mpp_fp16_weights",
+            "mpp_fp16_weights_plain",
             &[
                 &self.buffer,
                 weight,
@@ -3672,6 +3672,80 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(worst <= largest * 0.02, "{worst} of {largest}");
+    }
+
+    #[test]
+    fn plain_fp16_weights_product_matches_the_general_kernel() {
+        let device = Device::new().unwrap();
+        if !device.supports_tensor_ops() {
+            return;
+        }
+
+        let cols = 256;
+        let values = |len, step| {
+            (0..len)
+                .map(|i: usize| ((i * step + 7) % 251) as f32 / 31.0 - 4.0)
+                .collect::<Vec<_>>()
+        };
+        for (rows, outputs) in [(2usize, 33usize), (129, 193)] {
+            let mut input = values(rows * cols, 37usize);
+            input[..cols].fill(0.0);
+            let x = Array::from_f32(&device, rows, cols, &input).unwrap();
+            let packed = x.pack(Packing::Plain, LinearPrecision::Fp16).unwrap();
+            let weight = Array::from_f32(&device, outputs, cols, &values(outputs * cols, 53))
+                .unwrap()
+                .to_half()
+                .unwrap();
+            let bias = Array::from_f32(&device, 1, outputs, &values(outputs, 17)).unwrap();
+            for bias in [None, Some(&bias)] {
+                let reference = Array::empty(&device, rows, outputs).unwrap();
+                let scales = &packed.scales.buffer;
+                let b = bias.map_or(scales, |v| &v.buffer);
+                let flags = Finish {
+                    bias,
+                    ..Default::default()
+                }
+                .flags();
+                let band = product_band(rows, outputs, cols);
+                let groups = rows.div_ceil(PRODUCT_TILE.0) * outputs.div_ceil(PRODUCT_TILE.1);
+                let buffers = [
+                    &packed.buffer,
+                    &weight,
+                    &reference.buffer,
+                    scales,
+                    scales,
+                    b,
+                    scales,
+                    scales,
+                ];
+                device
+                    .run(
+                        "mpp_fp16_weights",
+                        &buffers,
+                        &[rows as u32, outputs as u32, cols as u32, flags, 0, band],
+                        groups,
+                        true,
+                    )
+                    .unwrap();
+                let actual = packed.product_half(&weight, outputs, bias).unwrap();
+                let expected = reference.to_f32().unwrap();
+                let got = actual.to_f32().unwrap();
+                assert_eq!(got.len(), expected.len());
+                for (i, (a, b)) in got.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{rows}x{outputs}, flags {flags}, element {i}"
+                    );
+                }
+                assert!(expected.iter().any(|&v| v < 0.0));
+                if let Some(bias) = bias {
+                    assert_eq!(expected[..outputs], bias.to_f32().unwrap());
+                } else {
+                    assert!(expected[..outputs].iter().all(|&v| v == 0.0));
+                }
+            }
+        }
     }
 
     #[test]

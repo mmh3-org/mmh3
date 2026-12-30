@@ -157,6 +157,12 @@ private final class Context {
         {
             return (state, layout)
         }
+        if key == "mpp_fp16_weights_plain" {
+            if let state = optionalSIMDPipeline(key, in: library, width: 256) {
+                return (state, nil)
+            }
+            return try makePipeline(key: "mpp_fp16_weights", in: library)
+        }
         guard let function = library.makeFunction(name: key) else {
             throw BridgeError.message("Missing Metal kernel: \(key)")
         }
