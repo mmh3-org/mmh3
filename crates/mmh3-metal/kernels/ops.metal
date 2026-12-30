@@ -871,30 +871,32 @@ float radix4(float a, float b, float c, float d, uint digit) {
 // ConvRot's rotation of one 256-value block in a SIMD group's registers, eight values a lane at
 // index lane + 32 j. The four digits of an index are its bit pairs: the first two are the lane's
 // low bits, the third the lane's top bit with j's lowest, and the last j's top bits. The stages and
-// their sums are the hadamard kernel's, in its order, so the results are the same. A lane holds one
-// of the four values of each butterfly and takes the other three from the lanes whose digit differs
-// from its own, rather than shuffling all four in: the shuffles, not memory, bounded the kernels.
+// their sums are the hadamard kernel's, in its order, so the results are the same.
 void hadamard_registers(thread float *x, uint lane) {
+    // In digit order a, b, c, d, send a-b and b-a to the high pair and c and d
+    // to the low pair. Each lane then has its first sum and one of the last two
+    // terms. Exchange the other term and add c before d to preserve rounding.
     for (uint s = 1; s <= 4; s *= 4) {
-        const uint digit = lane / s % 4;
+        const bool low = (lane & (2 * s)) == 0, odd = (lane & s) != 0;
         for (uint j = 0; j < 8; ++j) {
-            // The lanes that differ in this digit, by how far their digit is from this lane's.
-            const float own = x[j], one = simd_shuffle_xor(own, s),
-                        two = simd_shuffle_xor(own, 2 * s), three = simd_shuffle_xor(own, 3 * s);
-            const float a = digit == 0 ? own : digit == 1 ? one : digit == 2 ? two : three;
-            const float b = digit == 1 ? own : digit == 0 ? one : digit == 3 ? two : three;
-            const float c = digit == 2 ? own : digit == 3 ? one : digit == 0 ? two : three;
-            const float d = digit == 3 ? own : digit == 2 ? one : digit == 1 ? two : three;
-            x[j] = radix4(a, b, c, d, digit);
+            const float own = x[j];
+            const float adjacent = simd_shuffle_xor(own, s);
+            const float across = simd_shuffle_xor(low ? own - adjacent : own, 2 * s);
+            const float first = low ? own + adjacent : across;
+            const float last = low ? across : own;
+            const float partner = simd_shuffle_xor(last, s);
+            const float signedPartner = low ? -partner : partner;
+            x[j] = (first + (odd ? signedPartner : last)) + (odd ? last : signedPartner);
         }
     }
-    const uint bit = lane / 16;
+    // One lane now holds a and c, the other b and d.
+    const bool high = lane >= 16;
     for (uint j = 0; j < 8; j += 2) {
-        const float first = simd_shuffle_xor(x[j], 16), second = simd_shuffle_xor(x[j + 1], 16);
-        const float a = bit ? first : x[j], b = bit ? x[j] : first;
-        const float c = bit ? second : x[j + 1], d = bit ? x[j + 1] : second;
-        x[j] = radix4(a, b, c, d, bit);
-        x[j + 1] = radix4(a, b, c, d, 2 + bit);
+        const float own = x[j], last = x[j + 1];
+        const float first = simd_shuffle_xor(own, 16), second = simd_shuffle_xor(last, 16);
+        const float c = high ? second : last, d = high ? last : second;
+        x[j] = ((own + first) + (high ? -c : c)) + (high ? d : -d);
+        x[j + 1] = ((own - first) + c) + d;
     }
     for (uint j = 0; j < 2; ++j) {
         const float a = x[j], b = x[j + 2], c = x[j + 4], d = x[j + 6];

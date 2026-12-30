@@ -3055,6 +3055,38 @@ mod tests {
     }
 
     #[test]
+    fn rotation_keeps_the_signs_and_rounding_of_each_lane() {
+        let device = Device::new().unwrap();
+        let cols = 256;
+        let mut values = vec![0.0; cols * cols];
+        for row in 0..cols {
+            values[row * cols + row] = 1.0;
+        }
+        // Adding one epsilon to 2 rounds back to 2. Grouping two epsilons first
+        // changes the row maximum and hence the scale used by both packers.
+        for stride in [1, 4, 16, 64] {
+            let pattern = [0.0, f32::EPSILON, 2.0, f32::EPSILON];
+            for shift in 0..4 {
+                values.extend((0..cols).map(|i| pattern[(i / stride + shift) % 4]));
+            }
+        }
+        let input = Array::from_f32(&device, values.len() / cols, cols, &values).unwrap();
+        let rotated = input.rotate().unwrap();
+        for precision in [LinearPrecision::Fp16, LinearPrecision::Int8] {
+            let expected = rotated.pack(Packing::Plain, precision).unwrap();
+            let actual = input.pack(Packing::Rotate, precision).unwrap();
+            assert_eq!(
+                actual.buffer.to_bytes().unwrap(),
+                expected.buffer.to_bytes().unwrap()
+            );
+            assert_eq!(
+                actual.scales.buffer.to_bytes().unwrap(),
+                expected.scales.buffer.to_bytes().unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn rotate_pack_specializations_match_unfused_rotation_and_packing() {
         let device = Device::new().unwrap();
         for cols in [256usize, 2048, 2304, 5376, 14336, 16384, 16640] {

@@ -840,10 +840,10 @@ func metalDispatch(
                 }
 
                 guard
-                    !(baseKey.hasPrefix("attention_") || baseKey.hasPrefix("mpp_") || baseKey.hasPrefix("rotate_pack_"))
+                    !(baseKey.hasPrefix("attention_") || baseKey.hasPrefix("mpp_") || baseKey.hasPrefix("rotate_pack_") || baseKey == "add_norm_pack")
                     || pipeline.threadExecutionWidth == 32
                 else {
-                    throw BridgeError.message("Tiled attention requires 32-thread SIMD groups")
+                    throw BridgeError.message("\(baseKey) requires 32-thread SIMD groups")
                 }
 
                 let parts = split?.parts ?? 1
