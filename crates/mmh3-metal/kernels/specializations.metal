@@ -9,9 +9,10 @@
     device const float *qkv [[buffer(0)]], device const float *q_norm [[buffer(1)]],
     device const float *k_norm [[buffer(2)]], device const float *angles [[buffer(3)]],
     device uchar *q [[buffer(4)]], device uchar *k [[buffer(5)]], device uchar *v [[buffer(6)]],
-    device char *q8 [[buffer(7)]], device char *k8 [[buffer(8)]], device float *scales [[buffer(9)]],
-    constant uint *p [[buffer(10)]], uint g [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    device char *q8 [[buffer(7)]], device char *k8 [[buffer(8)]],
+    device float *scales [[buffer(9)]], constant uint *p [[buffer(10)]],
+    uint g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
     (void)q8;
     (void)k8;
     (void)scales;
@@ -24,9 +25,9 @@
         return;
     const uint tensor = h / heads, head = h % heads;
     const float epsilon = as_type<float>(p[3]);
-    device const float *row = qkv + size_t(token) * 3 * inner +
-                              (p[5] ? size_t(head * 3 + tensor) * 64
-                                    : size_t(tensor) * inner + size_t(head) * 64);
+    device const float *row =
+        qkv + size_t(token) * 3 * inner +
+        (p[5] ? size_t(head * 3 + tensor) * 64 : size_t(tensor) * inner + size_t(head) * 64);
     float x0 = row[lane];
     float x1 = row[lane + 32];
     if (tensor < 2) {
@@ -59,12 +60,10 @@
 // Fast exact-order specialization of video_encoder_norm_partials for power-of-two channel counts
 // dividing 256 (32, 64, 128, 256). Uses a single slot and visits only the group's own lanes in
 // ascending thread order instead of scanning all 256 * VIDEO_NORM_SLOTS entries.
-[[kernel, max_total_threads_per_threadgroup(256)]] void
-video_encoder_norm_partials_fast(device const half *x [[buffer(0)]],
-                                 device float *partials [[buffer(1)]],
-                                 constant uint *p [[buffer(2)]],
-                                 uint g [[threadgroup_position_in_grid]],
-                                 uint tid [[thread_index_in_threadgroup]]) {
+[[kernel, max_total_threads_per_threadgroup(256)]] void video_encoder_norm_partials_fast(
+    device const half *x [[buffer(0)]], device float *partials [[buffer(1)]],
+    constant uint *p [[buffer(2)]], uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sums[256 * 2];
     const uint pixels = p[0], channels = p[1], chunks = p[2];
     const uint group_size = channels / VIDEO_GROUPS;
@@ -132,22 +131,18 @@ void video_encoder_norm_partials_wide(device const half *x, device float *partia
     partials[(size_t(g) * VIDEO_GROUPS + tid) * 2 + 1] = gsq;
 }
 
-[[kernel, max_total_threads_per_threadgroup(512)]] void
-video_encoder_norm_partials_512(device const half *x [[buffer(0)]],
-                                device float *partials [[buffer(1)]],
-                                constant uint *p [[buffer(2)]],
-                                uint g [[threadgroup_position_in_grid]],
-                                uint tid [[thread_index_in_threadgroup]]) {
+[[kernel, max_total_threads_per_threadgroup(512)]] void video_encoder_norm_partials_512(
+    device const half *x [[buffer(0)]], device float *partials [[buffer(1)]],
+    constant uint *p [[buffer(2)]], uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sums[512 * 2];
     video_encoder_norm_partials_wide<512>(x, partials, p, sums, g, tid);
 }
 
-[[kernel, max_total_threads_per_threadgroup(1024)]] void
-video_encoder_norm_partials_1024(device const half *x [[buffer(0)]],
-                                 device float *partials [[buffer(1)]],
-                                 constant uint *p [[buffer(2)]],
-                                 uint g [[threadgroup_position_in_grid]],
-                                 uint tid [[thread_index_in_threadgroup]]) {
+[[kernel, max_total_threads_per_threadgroup(1024)]] void video_encoder_norm_partials_1024(
+    device const half *x [[buffer(0)]], device float *partials [[buffer(1)]],
+    constant uint *p [[buffer(2)]], uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sums[1024 * 2];
     video_encoder_norm_partials_wide<1024>(x, partials, p, sums, g, tid);
 }
@@ -155,13 +150,11 @@ video_encoder_norm_partials_1024(device const half *x [[buffer(0)]],
 // 512-thread specialization of pack_linear_input for 2048 < cols <= 4096 (8 values per thread
 // instead of 16, halving register pressure and nearly doubling DRAM bandwidth on gated 4096-wide
 // picture VAE MLP rows).
-[[kernel, max_total_threads_per_threadgroup(512)]] void
-pack_linear_input_wide(device const float *x [[buffer(0)]], device uchar *packed [[buffer(1)]],
-                       device float *scales [[buffer(2)]], constant uint *p [[buffer(3)]],
-                       uint row [[threadgroup_position_in_grid]],
-                       uint tid [[thread_index_in_threadgroup]],
-                       uint lane [[thread_index_in_simdgroup]],
-                       uint sg [[simdgroup_index_in_threadgroup]]) {
+[[kernel, max_total_threads_per_threadgroup(512)]] void pack_linear_input_wide(
+    device const float *x [[buffer(0)]], device uchar *packed [[buffer(1)]],
+    device float *scales [[buffer(2)]], constant uint *p [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint KEEP = 8;
     threadgroup float maxima[16];
     const uint cols = p[0], gated = p[2];

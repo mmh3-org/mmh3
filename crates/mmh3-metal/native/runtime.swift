@@ -104,48 +104,64 @@ private final class Context {
         key: String, parameters: UnsafeRawPointer, bytes: Int,
         threads: Int, groupSize: Int, groups: Bool
     ) -> (pipeline: MTLComputePipelineState, gridThreads: Int, groupWidth: Int)? {
-        guard groups, groupSize == 256 else { return nil }
+        guard groups, groupSize == 256 else {
+            return nil
+        }
         let words = parameters.assumingMemoryBound(to: UInt32.self)
         switch key {
         case "attention_inputs":
-            guard bytes >= 8 * MemoryLayout<UInt32>.stride else { return nil }
-            let heads = words[0], pairs = words[1], dim = words[4], int8 = words[6]
+            guard bytes >= 8 * MemoryLayout<UInt32>.stride else {
+                return nil
+            }
+            let heads = words[0]
+            let pairs = words[1]
+            let dim = words[4]
+            let int8 = words[6]
             guard dim == 64, pairs == 16, int8 == 0, heads > 0, heads <= UInt32.max / 64 else {
                 return nil
             }
             let headChunks = (3 * Int(heads) + 7) / 8
-            guard threads >= 0, threads <= Int(UInt32.max) / headChunks else { return nil }
-            guard let state = optionalPipeline("attention_inputs_64_16_tiled"),
+            guard threads >= 0, threads <= Int(UInt32.max) / headChunks,
+                  let state = optionalPipeline("attention_inputs_64_16_tiled"),
                   state.threadExecutionWidth == 32,
                   state.maxTotalThreadsPerThreadgroup >= 256
-            else { return nil }
+            else {
+                return nil
+            }
             return (state, threads * headChunks, 256)
         case "video_encoder_norm_partials":
-            guard bytes >= 3 * MemoryLayout<UInt32>.stride else { return nil }
+            guard bytes >= 3 * MemoryLayout<UInt32>.stride else {
+                return nil
+            }
             let channels = Int(words[1])
-            let target: (name: String, width: Int)?
-            if channels > 0, channels <= 256, channels % 32 == 0, 256 % channels == 0 {
-                target = ("video_encoder_norm_partials_fast", 256)
+            let target: (name: String, width: Int)? = if channels > 0, channels <= 256, channels % 32 == 0, 256 % channels == 0 {
+                ("video_encoder_norm_partials_fast", 256)
             } else if channels == 512 {
-                target = ("video_encoder_norm_partials_512", 512)
+                ("video_encoder_norm_partials_512", 512)
             } else if channels == 1024 {
-                target = ("video_encoder_norm_partials_1024", 1024)
+                ("video_encoder_norm_partials_1024", 1024)
             } else {
-                target = nil
+                nil
             }
             guard let target,
                   let state = optionalPipeline(target.name),
                   state.maxTotalThreadsPerThreadgroup >= target.width
-            else { return nil }
+            else {
+                return nil
+            }
             return (state, threads, target.width)
         case "pack_linear_input":
-            guard bytes >= 3 * MemoryLayout<UInt32>.stride else { return nil }
+            guard bytes >= 3 * MemoryLayout<UInt32>.stride else {
+                return nil
+            }
             let cols = Int(words[0])
             guard cols > 2048, cols <= 4096,
                   let state = optionalPipeline("pack_linear_input_wide"),
                   state.threadExecutionWidth == 32,
                   state.maxTotalThreadsPerThreadgroup >= 512
-            else { return nil }
+            else {
+                return nil
+            }
             return (state, threads, 512)
         default:
             return nil
