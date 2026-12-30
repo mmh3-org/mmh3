@@ -945,78 +945,72 @@ func metalDispatch(
                         (baseKey, nil)
                     }
                 let pipeline: MTLComputePipelineState
-                let gridThreads: Int
-                let width: Int
-                if let specialized = ctx.specializedDispatch(
+                let split: GridSplit?
+                let groupWidth: Int?
+                let specialized = ctx.specializedDispatch(
                     key: baseKey, parameters: parameters, bytes: bytes,
                     threads: threads, groupSize: groupSize, groups: groups
-                ) {
-                    pipeline = specialized.pipeline
-                    gridThreads = specialized.gridThreads
-                    width = specialized.groupWidth
+                )
+                if let specialized {
+                    (pipeline, split, groupWidth) = (specialized.pipeline, nil, specialized.groupWidth)
+                } else if let cached = ctx.pipelines[key] {
+                    (pipeline, split, groupWidth) = cached
                 } else {
-                    let split: GridSplit?
-                    let groupWidth: Int?
-                    if let cached = ctx.pipelines[key] {
-                        (pipeline, split, groupWidth) = cached
+                    var library = ctx.library
+                    if baseKey.hasPrefix("mpp_") {
+                        guard #available(macOS 26.0, *), ctx.device.supportsFamily(.apple7) else {
+                            throw BridgeError.message("MPP TensorOps requires macOS 26 and an Apple silicon GPU")
+                        }
+
+                        guard ctx.fragmentLayout != .unknown else {
+                            throw BridgeError.message(
+                                "MPP TensorOps lay out their fragments where the kernels do not expect"
+                            )
+                        }
+
+                        if ctx.tensorLibrary == nil {
+                            let options = MTLCompileOptions()
+                            options.languageVersion = .version4_0
+                            options.mathMode = .safe
+                            options.preprocessorMacros = [
+                                "FRAGMENT_PAIRS": NSNumber(value: ctx.fragmentLayout == .pairs ? 1 : 0),
+                            ]
+                            ctx.tensorLibrary = try ctx.device.makeLibrary(
+                                source: ctx.tensorSource, options: options
+                            )
+                        }
+
+                        library = ctx.tensorLibrary!
+                    }
+
+                    if let preferredWidth,
+                       let candidate = ctx.optionalSIMDPipeline(key, in: library, width: preferredWidth)
+                    {
+                        (pipeline, split, groupWidth) = (candidate, nil, preferredWidth)
+                    } else if key != baseKey, let cachedBase = ctx.pipelines[baseKey] {
+                        (pipeline, split, groupWidth) = cachedBase
                     } else {
-                        var library = ctx.library
-                        if baseKey.hasPrefix("mpp_") {
-                            guard #available(macOS 26.0, *), ctx.device.supportsFamily(.apple7) else {
-                                throw BridgeError.message("MPP TensorOps requires macOS 26 and an Apple silicon GPU")
-                            }
-
-                            guard ctx.fragmentLayout != .unknown else {
-                                throw BridgeError.message(
-                                    "MPP TensorOps lay out their fragments where the kernels do not expect"
-                                )
-                            }
-
-                            if ctx.tensorLibrary == nil {
-                                let options = MTLCompileOptions()
-                                options.languageVersion = .version4_0
-                                options.mathMode = .safe
-                                options.preprocessorMacros = [
-                                    "FRAGMENT_PAIRS": NSNumber(value: ctx.fragmentLayout == .pairs ? 1 : 0),
-                                ]
-                                ctx.tensorLibrary = try ctx.device.makeLibrary(
-                                    source: ctx.tensorSource, options: options
-                                )
-                            }
-
-                            library = ctx.tensorLibrary!
+                        (pipeline, split) = try ctx.makePipeline(key: baseKey, in: library)
+                        groupWidth = nil
+                        if key != baseKey {
+                            ctx.pipelines[baseKey] = (pipeline, split, groupWidth)
                         }
-
-                        if let preferredWidth,
-                           let candidate = ctx.optionalSIMDPipeline(key, in: library, width: preferredWidth)
-                        {
-                            (pipeline, split, groupWidth) = (candidate, nil, preferredWidth)
-                        } else if key != baseKey, let cachedBase = ctx.pipelines[baseKey] {
-                            (pipeline, split, groupWidth) = cachedBase
-                        } else {
-                            (pipeline, split) = try ctx.makePipeline(key: baseKey, in: library)
-                            groupWidth = nil
-                            if key != baseKey {
-                                ctx.pipelines[baseKey] = (pipeline, split, groupWidth)
-                            }
-                        }
-                        ctx.pipelines[key] = (pipeline, split, groupWidth)
                     }
-
-                    guard
-                        !(baseKey.hasPrefix("attention_") || baseKey.hasPrefix("mpp_") || baseKey.hasPrefix("rotate_pack_") || baseKey == "add_norm_pack")
-                        || pipeline.threadExecutionWidth == 32
-                    else {
-                        throw BridgeError.message("\(baseKey) requires 32-thread SIMD groups")
-                    }
-
-                    let parts = split?.parts ?? 1
-                    if let split, !groups || groupSize != split.logicalWidth || threads < 0 || threads > Int(UInt32.max) / parts {
-                        throw BridgeError.message("Invalid split Metal grid")
-                    }
-                    gridThreads = threads * parts
-                    width = groupWidth ?? (groupSize / parts)
+                    ctx.pipelines[key] = (pipeline, split, groupWidth)
                 }
+
+                guard
+                    !(baseKey.hasPrefix("attention_") || baseKey.hasPrefix("mpp_") || baseKey.hasPrefix("rotate_pack_") || baseKey == "add_norm_pack")
+                    || pipeline.threadExecutionWidth == 32
+                else {
+                    throw BridgeError.message("\(baseKey) requires 32-thread SIMD groups")
+                }
+
+                let parts = split?.parts ?? 1
+                if let split, !groups || groupSize != split.logicalWidth || threads < 0 || threads > Int(UInt32.max) / parts {
+                    throw BridgeError.message("Invalid split Metal grid")
+                }
+                let width = groupWidth ?? (groupSize / parts)
                 guard width <= pipeline.maxTotalThreadsPerThreadgroup else {
                     throw BridgeError.message("Could not create Metal compute command")
                 }
@@ -1032,7 +1026,7 @@ func metalDispatch(
                 }
 
                 encoder.setBytes(parameters, length: bytes, index: count)
-                let grid = MTLSize(width: gridThreads, height: 1, depth: 1)
+                let grid = MTLSize(width: specialized?.gridThreads ?? threads * parts, height: 1, depth: 1)
                 let group = MTLSize(width: width, height: 1, depth: 1)
                 if groups {
                     encoder.dispatchThreadgroups(grid, threadsPerThreadgroup: group)
