@@ -27,6 +27,7 @@ private final class Context {
     let device: MTLDevice
     let queue: MTLCommandQueue
     let library: MTLLibrary
+    var triedPictureQKV = false
     let tensorSource: String
     private var tensorLibrary: MTLLibrary?
     private lazy var fragments = probeFragments()
@@ -1160,4 +1161,33 @@ func metalMatmul(
 @_cdecl("mmh3_metal_supports_tensor_ops")
 func metalSupportsTensorOps(_ pointer: UnsafeMutableRawPointer) -> Bool {
     locked(pointer) { $0.fragmentLayout != .unknown }
+}
+
+// Compile separately so that an unsupported 32 KiB tile cannot disable the other products.
+@_cdecl("mmh3_metal_supports_picture_qkv")
+func metalSupportsPictureQKV(_ pointer: UnsafeMutableRawPointer, _ source: UnsafePointer<CChar>) -> Bool {
+    autoreleasepool {
+        locked(pointer) { ctx in
+            let key = "mpp_picture_qkv"
+            if ctx.triedPictureQKV {
+                return ctx.pipelines[key] != nil
+            }
+            ctx.triedPictureQKV = true
+            guard #available(macOS 26.0, *), ctx.fragmentLayout == .consecutive,
+                  ctx.device.maxThreadgroupMemoryLength >= 32 * 1024
+            else {
+                return false
+            }
+            let options = MTLCompileOptions()
+            options.languageVersion = .version4_0
+            options.mathMode = .safe
+            guard let library = try? ctx.device.makeLibrary(source: String(cString: source), options: options),
+                  let state = ctx.optionalSIMDPipeline(key, in: library, width: 256)
+            else {
+                return false
+            }
+            ctx.pipelines[key] = (state, nil, 256)
+            return true
+        }
+    }
 }

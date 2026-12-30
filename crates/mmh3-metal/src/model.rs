@@ -908,6 +908,20 @@ impl Weights {
         packed.product_half(&w.buffer, w.shape[0], bias.as_ref())
     }
 
+    /// The picture VAE's fused QKV projection on plain FP16 rows, or None when the device,
+    /// weights or shapes need the separate projection and attention pass.
+    pub(crate) fn picture_qkv(
+        &self,
+        packed: &PackedRows,
+        name: &str,
+        angles: &Array,
+        tiles: usize,
+        epsilon: f32,
+    ) -> Result<Option<crate::ops::AttentionInputs>> {
+        let (w, bias) = self.fp16_projection(name, packed.cols())?;
+        packed.picture_qkv(&w.buffer, w.shape[0], bias.as_ref(), angles, tiles, epsilon)
+    }
+
     fn fp16_projection(&self, name: &str, inputs: usize) -> Result<(Weight, Option<Array>)> {
         let w = self.weight(&format!("{name}.weight"))?;
         if w.dtype != DType::F16 || w.shape.len() != 2 || w.shape[1] != inputs {

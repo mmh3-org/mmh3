@@ -548,11 +548,11 @@ impl MetalVideoDecoder {
             }
         } else {
             // Keep the feed-forward update until the next norm can consume it.
-            let project = |x: &mut Array,
+            let prepare = |x: &mut Array,
                            update: Option<(Array, Array)>,
                            norm: &str,
                            name: &str|
-             -> Result<Array> {
+             -> Result<Option<PackedRows>> {
                 if let Some((delta, scale)) = update {
                     if fp16
                         && x.cols == PackedRows::PLAIN_NORM_WIDTH
@@ -566,22 +566,34 @@ impl MetalVideoDecoder {
                             1e-5,
                         )?;
                         *x = updated;
-                        return w.linear_fp16_prepacked(&packed, name);
+                        return Ok(Some(packed));
                     }
                     *x = x.add_scaled(&delta, &scale)?;
                 }
-                linear(&w.norm(x, norm, 1e-5)?, name)
+                Ok(None)
             };
+            let project =
+                |x: &Array, packed: Option<PackedRows>, norm: &str, name: &str| match packed {
+                    Some(rows) => w.linear_fp16_prepacked(&rows, name),
+                    None => linear(&w.norm(x, norm, 1e-5)?, name),
+                };
             let mut pending = None;
             for i in 0..self.layers {
                 let p = format!("decoder.transformer_blocks.{i}");
-                let qkv = project(
-                    &mut x,
-                    pending,
-                    &format!("{p}.norm1"),
-                    &format!("{p}.attn.to_qkv"),
-                )?;
-                let attended = attend(inputs(&qkv)?, &p)?;
+                let qkv = {
+                    let name = format!("{p}.attn.to_qkv");
+                    let norm = format!("{p}.norm1");
+                    let packed = prepare(&mut x, pending, &norm, &name)?;
+                    if half
+                        && let Some(rows) = &packed
+                        && let Some(parts) = w.picture_qkv(rows, &name, &angles, tiles, 1e-5)?
+                    {
+                        parts
+                    } else {
+                        inputs(&project(&x, packed, &norm, &name)?)?
+                    }
+                };
+                let attended = attend(qkv, &p)?;
                 let scale1 = w.vector(&format!("{p}.scale1"))?;
                 let (w1, w2) = (format!("{p}.ff.w1"), format!("{p}.ff.w2"));
                 let delta = if w.is_int8(&w1) {
@@ -589,8 +601,9 @@ impl MetalVideoDecoder {
                     let normed = w.norm(&x, &format!("{p}.norm2"), 1e-5)?;
                     w.linear(&w.linear_swiglu(&normed, &w1)?, &w2)?
                 } else {
-                    let hidden =
-                        project(&mut x, Some((attended, scale1)), &format!("{p}.norm2"), &w1)?;
+                    let norm = format!("{p}.norm2");
+                    let packed = prepare(&mut x, Some((attended, scale1)), &norm, &w1)?;
+                    let hidden = project(&x, packed, &norm, &w1)?;
                     if fp16 && w.is_half(&w2) {
                         w.linear_fp16_gated(&hidden, &w2)?
                     } else {

@@ -1773,11 +1773,7 @@ impl PackedRows {
         outputs: usize,
         bias: Option<&Array>,
     ) -> Result<Array> {
-        if self.precision != LinearPrecision::Fp16
-            || outputs.checked_mul(self.cols * 2) != Some(weight.0.bytes)
-            || bias.is_some_and(|bias| bias.shape() != [1, outputs])
-            || !product_fits(self.rows, outputs, self.cols, self.precision)
-        {
+        if !self.half_product_fits(weight, outputs, bias) {
             return Err(Error::new("FP16 product shape mismatch".into()));
         }
         let device = self.scales.device();
@@ -1812,6 +1808,84 @@ impl PackedRows {
             true,
         )?;
         Ok(out)
+    }
+
+    fn half_product_fits(&self, weight: &Buffer, outputs: usize, bias: Option<&Array>) -> bool {
+        self.precision == LinearPrecision::Fp16
+            && outputs.checked_mul(self.cols * 2) == Some(weight.0.bytes)
+            && bias.is_none_or(|bias| bias.shape() == [1, outputs])
+            && product_fits(self.rows, outputs, self.cols, self.precision)
+    }
+
+    /// Fuses the picture VAE's QKV projection, per-head RMSNorm, RoPE and FP16 conversion on plain
+    /// FP16 rows packed by `add_norm_pack_fp16`.
+    pub(crate) fn picture_qkv(
+        &self,
+        weight: &Buffer,
+        outputs: usize,
+        bias: Option<&Array>,
+        angles: &Array,
+        tiles: usize,
+        epsilon: f32,
+    ) -> Result<Option<AttentionInputs>> {
+        let device = self.scales.device();
+        if !self.half_product_fits(weight, outputs, bias)
+            || self.cols != Self::PLAIN_NORM_WIDTH
+            || outputs != 3 * self.cols
+            || tiles == 0
+            || !self.rows.is_multiple_of(tiles)
+        {
+            return Ok(None);
+        }
+        let tokens = self.rows / tiles;
+        if angles.shape() != [tokens, 16] || !device.supports_picture_qkv() {
+            return Ok(None);
+        }
+        let bytes = self.rows * self.cols * 2;
+        let (query, key, value) = (
+            device.scratch(bytes)?,
+            device.scratch(bytes)?,
+            device.scratch(bytes)?,
+        );
+        let unused = &self.scales.buffer;
+        device.run(
+            "mpp_picture_qkv",
+            &[
+                &self.buffer,
+                weight,
+                &self.scales.buffer,
+                bias.map_or(unused, |bias| &bias.buffer),
+                &angles.buffer,
+                &query,
+                &key,
+                &value,
+            ],
+            &[
+                self.rows as u32,
+                outputs as u32,
+                self.cols as u32,
+                Finish {
+                    bias,
+                    ..Default::default()
+                }
+                .flags(),
+                tiles as u32,
+                product_band(self.rows, outputs, self.cols),
+                epsilon.to_bits(),
+            ],
+            self.rows.div_ceil(PRODUCT_TILE.0) * outputs.div_ceil(PRODUCT_TILE.1),
+            true,
+        )?;
+        Ok(Some(AttentionInputs {
+            query,
+            key,
+            value,
+            rows: tokens,
+            heads: tiles * 16,
+            dim: 64,
+            half: true,
+            quantized: None,
+        }))
     }
 }
 
@@ -2195,6 +2269,88 @@ mod tests {
     }
 
     /// Check the overlapping last tile, the second band and aligned and unaligned LoRA ranks.
+    #[test]
+    fn picture_qkv_matches_unfused_product_and_attention_inputs() {
+        let device = Device::new().unwrap();
+        if !device.supports_picture_qkv() {
+            return;
+        }
+        const WIDTH: usize = PackedRows::PLAIN_NORM_WIDTH;
+        const OUTPUTS: usize = WIDTH * 3;
+        const EPSILON: f32 = 1e-5;
+        let fill = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i * seed + 7) % 89) as f32 / 44.0 - 1.0)
+                .collect()
+        };
+        let array = |rows, cols, seed| {
+            Array::from_f32(&device, rows, cols, &fill(rows * cols, seed)).unwrap()
+        };
+        let weight = array(OUTPUTS, WIDTH, 19).to_half().unwrap();
+        let bias = array(1, OUTPUTS, 29);
+        let ones = Array::from_f32(&device, 1, 64, &[1.0; 64]).unwrap();
+        for (rows, tiles, bias) in [
+            (65, 1, None),
+            (128, 1, Some(&bias)),
+            (6, 3, None),
+            (129, 3, Some(&bias)),
+        ] {
+            let tokens = rows / tiles;
+            let angles = array(tokens, 16, 13);
+            let packed = array(rows, WIDTH, 23)
+                .pack(Packing::Plain, LinearPrecision::Fp16)
+                .unwrap();
+            let expected = packed
+                .product_half(&weight, OUTPUTS, bias)
+                .unwrap()
+                .reshape(tokens, tiles * OUTPUTS)
+                .unwrap()
+                .attention_inputs(
+                    tiles * 16,
+                    (&ones, &ones),
+                    EPSILON,
+                    Some(&angles),
+                    true,
+                    true,
+                    false,
+                )
+                .unwrap();
+            let got = packed
+                .picture_qkv(&weight, OUTPUTS, bias, &angles, tiles, EPSILON)
+                .unwrap()
+                .expect("picture QKV should handle supported geometry");
+            assert_eq!((got.rows, got.heads, got.dim), (tokens, tiles * 16, 64));
+            assert!(got.half && got.quantized.is_none());
+            for (name, got, expected) in [
+                ("query", got.query, expected.query),
+                ("key", got.key, expected.key),
+                ("value", got.value, expected.value),
+            ] {
+                assert!(
+                    got.to_bytes().unwrap() == expected.to_bytes().unwrap(),
+                    "{name} mismatch (rows={rows}, tiles={tiles})"
+                );
+            }
+        }
+        let x = array(6, WIDTH, 31);
+        let packed = x.pack(Packing::Plain, LinearPrecision::Fp16).unwrap();
+        let int8 = x.pack(Packing::Rotate, LinearPrecision::Int8).unwrap();
+        for (input, angles, tiles) in [
+            (&packed, array(2, 8, 7), 3),
+            (&packed, array(6, 16, 7), 3),
+            (&packed, array(1, 16, 7), 4),
+            (&packed, array(2, 16, 7), 0),
+            (&int8, array(2, 16, 7), 3),
+        ] {
+            assert!(
+                input
+                    .picture_qkv(&weight, OUTPUTS, None, &angles, tiles, EPSILON)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
     #[test]
     fn fused_qkv_matches_unfused_projection_and_attention_inputs() {
         let device = Device::new().unwrap();
