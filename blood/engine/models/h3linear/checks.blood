@@ -211,8 +211,14 @@ test "plain half weights and dense adapters" {
     assert a.cols == 96
     assert dispatch(g, "pack_linear_input", [8, 0, 0], 2, true)
     assert dispatch(g, "mpp_fp16_weights", [2, 96, 8, 2, 0, 4], 2, true)
+    let wide_x = g.input("gated_tokens", 2, 16)?
+    let g_out = linear_fp16_gated(mut g, wide_x, "fc")?
+    assert g_out.cols == 96
+    assert dispatch(g, "pack_linear_input", [8, 0, 1], 2, true)
+    assert (try linear_fp16_gated(mut g, x, "fc")).is_err()
     tensor(mut g, "lora.fc.down", "F16", 4, 8)
     tensor(mut g, "lora.fc.up", "F16", 96, 4)
+    assert (try linear_fp16_gated(mut g, wide_x, "fc")).is_err()
     let y = swiglu(mut g, x, "fc")?
     assert y.cols == 48
     assert dispatch(g, "mpp_lora", [2, 4, 8], 1, true)
