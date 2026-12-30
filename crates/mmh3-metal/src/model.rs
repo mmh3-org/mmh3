@@ -1,7 +1,7 @@
 mod int4;
 
 use crate::{
-    AttentionPrecision, Buffer, Device, Error, LinearPrecision, Region, Result,
+    AttentionPrecision, Buffer, Device, Error, LinearPrecision, MappedFileBuffer, Region, Result,
     ops::{Array, Finish, Lora, PackedRows, Packing, QkvLayout, SwiGlu, convert, dtype_code},
 };
 use int4::Int4;
@@ -14,6 +14,7 @@ use mmh3_core::{
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct Weight {
@@ -321,9 +322,16 @@ pub(crate) struct Weights {
     /// unit is not on the device.
     absent: HashMap<String, (DType, Vec<usize>)>,
     adapters: HashMap<String, Adapter>,
+    mapped: Vec<Arc<MappedFileBuffer>>,
 }
 
 impl Weights {
+    pub(crate) fn check_mapped_versions(&self) -> Result<()> {
+        for mapped in &self.mapped {
+            mapped.check_open_version()?;
+        }
+        Ok(())
+    }
     /// The base tensors and adapters stay on the device even when no streamed block does.
     pub(crate) fn fixed_bytes(&self) -> usize {
         let weights = self.tensors.values().map(|weight| weight.buffer.0.reserved);
@@ -353,6 +361,26 @@ impl Weights {
         Self::load_leaving(file, prefix, keep, |_| false)
     }
 
+    /// `load_selected`, keeping tensors named by `mutable` in writable `Region` storage rather
+    /// than read-only memory-mapped slices so in-place transforms (such as `interleave_swiglu`)
+    /// can update them without retaining a second copy.
+    pub fn load_selected_mutable(
+        file: &SafeTensors,
+        prefix: &str,
+        keep: impl Fn(&str) -> bool,
+        mutable: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
+        Self::load_concatenating_with_options(
+            file,
+            prefix,
+            keep,
+            |_| false,
+            &[],
+            mutable,
+            crate::mapped::MIN_MAPPED_FILE_BYTES,
+        )
+    }
+
     /// `load_selected`, leaving the tensors `leave` names on the disk. Their units bring them to the
     /// device with `load_unit` when they run.
     pub fn load_leaving(
@@ -373,16 +401,36 @@ impl Weights {
         leave: impl Fn(&str) -> bool,
         concatenated: &[Concatenated],
     ) -> Result<Self> {
+        Self::load_concatenating_with_options(
+            file,
+            prefix,
+            keep,
+            leave,
+            concatenated,
+            |_| false,
+            crate::mapped::MIN_MAPPED_FILE_BYTES,
+        )
+    }
+
+    fn load_concatenating_with_options(
+        file: &SafeTensors,
+        prefix: &str,
+        keep: impl Fn(&str) -> bool,
+        leave: impl Fn(&str) -> bool,
+        concatenated: &[Concatenated],
+        mutable: impl Fn(&str) -> bool,
+        min_file_bytes: usize,
+    ) -> Result<Self> {
         let device = Device::shared()?;
         let mut tensors = HashMap::new();
         let mut absent = HashMap::new();
+        let mut mapped_files = Vec::new();
         let parts: HashMap<&str, &Concatenated> = concatenated
             .iter()
             .flat_map(|layer| layer.parts.iter().map(move |part| (part.as_str(), layer)))
             .collect();
-        // The tensors kept are read from the disk in one pass into one region, which the GPU reads
-        // where they land: faster than faulting in the mapped file, and the page cache does not
-        // hold the checkpoint a second time.
+        // Large checkpoints that fit whole are wrapped zero-copy from their read-only mmap;
+        // fallback tensors and small or partial loads are read into a host Region in one pass.
         let mut files = Files::default();
         let mut kept = crate::streaming::unit("weights");
         for info in file.tensors() {
@@ -450,20 +498,113 @@ impl Weights {
             }
         }
         if !kept.tensors().is_empty() {
-            let mut region = Region::new(kept.bytes())?;
-            UnitReader::new(&files)?.read(
-                &kept,
-                Region::bytes_mut(&mut region).expect("nothing else holds a new region"),
-            )?;
-            for tensor in kept.tensors() {
-                tensors.insert(
-                    tensor.name.clone(),
-                    Weight {
-                        buffer: device.wrap(&region, tensor.offset, tensor.bytes())?,
-                        shape: tensor.shape.clone(),
-                        dtype: tensor.dtype,
-                    },
-                );
+            let file_len = file.mapped_bytes().len();
+            let (eligible_bytes, fallback_unit) = if absent.is_empty() && files.paths().len() == 1 {
+                let mut eligible = 0usize;
+                let mut fallback = crate::streaming::unit("weights");
+                for t in kept.tensors() {
+                    if !mutable(&t.name)
+                        && crate::mapped::tensor_can_map(
+                            t.dtype,
+                            t.arrangement,
+                            &t.pieces,
+                            0,
+                            file_len,
+                        )
+                        .is_some()
+                    {
+                        eligible = eligible.saturating_add(t.bytes());
+                    } else {
+                        fallback.insert(
+                            &t.name,
+                            t.dtype,
+                            t.shape.clone(),
+                            t.pieces.clone(),
+                            t.arrangement,
+                        );
+                    }
+                }
+                (eligible, fallback)
+            } else {
+                (0, crate::streaming::unit("weights"))
+            };
+            let fallback_bytes = if fallback_unit.tensors().is_empty() {
+                0
+            } else {
+                fallback_unit.bytes().next_multiple_of(crate::PAGE)
+            };
+            let mapped = if absent.is_empty()
+                && files.paths().len() == 1
+                && crate::mapped::should_map_file(crate::mapped::MappingDecisionInput {
+                    enabled: crate::mapped::mmap_enabled(),
+                    file_len,
+                    min_file_bytes,
+                    mapped_tensor_bytes: eligible_bytes,
+                    non_mapped_bytes: fallback_bytes,
+                    max_buffer_length: device.max_buffer_length(),
+                    available_room: crate::free_bytes()?,
+                    page_size: crate::PAGE,
+                }) {
+                device.wrap_mapped(file).ok()
+            } else {
+                None
+            };
+            if let Some(mapped) = mapped {
+                for tensor in kept.tensors() {
+                    if !mutable(&tensor.name)
+                        && let Some((offset, bytes)) = crate::mapped::tensor_can_map(
+                            tensor.dtype,
+                            tensor.arrangement,
+                            &tensor.pieces,
+                            0,
+                            mapped.bytes(),
+                        )
+                    {
+                        tensors.insert(
+                            tensor.name.clone(),
+                            Weight {
+                                buffer: device.slice(&mapped, offset, bytes)?,
+                                shape: tensor.shape.clone(),
+                                dtype: tensor.dtype,
+                            },
+                        );
+                    }
+                }
+                if !fallback_unit.tensors().is_empty() {
+                    let mut region = Region::new(fallback_unit.bytes())?;
+                    UnitReader::new(&files)?.read(
+                        &fallback_unit,
+                        Region::bytes_mut(&mut region).expect("nothing else holds a new region"),
+                    )?;
+                    for tensor in fallback_unit.tensors() {
+                        tensors.insert(
+                            tensor.name.clone(),
+                            Weight {
+                                buffer: device.wrap(&region, tensor.offset, tensor.bytes())?,
+                                shape: tensor.shape.clone(),
+                                dtype: tensor.dtype,
+                            },
+                        );
+                    }
+                }
+                mapped.check_open_version()?;
+                mapped_files.push(mapped);
+            } else {
+                let mut region = Region::new(kept.bytes())?;
+                UnitReader::new(&files)?.read(
+                    &kept,
+                    Region::bytes_mut(&mut region).expect("nothing else holds a new region"),
+                )?;
+                for tensor in kept.tensors() {
+                    tensors.insert(
+                        tensor.name.clone(),
+                        Weight {
+                            buffer: device.wrap(&region, tensor.offset, tensor.bytes())?,
+                            shape: tensor.shape.clone(),
+                            dtype: tensor.dtype,
+                        },
+                    );
+                }
             }
         }
 
@@ -515,6 +656,7 @@ impl Weights {
             loaded: RefCell::default(),
             absent,
             adapters: HashMap::new(),
+            mapped: mapped_files,
             linear_precision: LinearPrecision::Fp32,
             attention_precision: AttentionPrecision::Fp32,
         })
@@ -1070,16 +1212,17 @@ impl Weights {
             )));
         }
         for suffix in ["weight", "weight_scale", "bias"] {
-            let Some(weight) = self.tensors.get(&format!("{name}.{suffix}")) else {
+            let key = format!("{name}.{suffix}");
+            let Some(weight) = self.tensors.get(&key) else {
                 if suffix == "bias" {
                     continue;
                 }
-                return Err(Error::new(format!("missing tensor {name}.{suffix}")));
+                return Err(Error::new(format!("missing tensor {key}")));
             };
             let (rows, bytes) = (weight.shape[0], weight.buffer.0.bytes);
             if !rows.is_multiple_of(32) || !bytes.is_multiple_of(rows) {
                 return Err(Error::new(format!(
-                    "{name}.{suffix}: {rows} rows do not split into groups of 32"
+                    "{key}: {rows} rows do not split into groups of 32"
                 )));
             }
             let reordered = self.device.alloc(bytes, None)?;
@@ -1499,6 +1642,7 @@ mod tests {
                 ("gate.weight_scale".into(), (DType::F32, vec![384, 1])),
             ]),
             adapters: HashMap::new(),
+            mapped: Vec::new(),
             linear_precision: LinearPrecision::Fp32,
             attention_precision: AttentionPrecision::Fp32,
         };
@@ -1681,6 +1825,7 @@ mod tests {
             loaded: RefCell::default(),
             absent: HashMap::new(),
             adapters: HashMap::new(),
+            mapped: Vec::new(),
             linear_precision: LinearPrecision::Fp32,
             attention_precision: AttentionPrecision::Fp32,
         };
@@ -1946,6 +2091,7 @@ mod tests {
             loaded: RefCell::default(),
             absent: HashMap::new(),
             adapters: HashMap::new(),
+            mapped: Vec::new(),
             linear_precision: LinearPrecision::Fp32,
             attention_precision: AttentionPrecision::Fp32,
         };
@@ -2033,5 +2179,128 @@ mod tests {
         for (a, b) in values.iter().zip(&twice) {
             assert!((a - b).abs() < 1e-5, "{a} came back as {b}");
         }
+    }
+
+    /// Marking `ff.w1` mutable keeps its tensors in writable `Region` storage so `interleave_swiglu`
+    /// runs in place without retaining a duplicate buffer or mutating the checkpoint file, while
+    /// calling `interleave_swiglu` on a read-only mapped tensor is rejected by `copy_range`.
+    #[test]
+    fn interleave_swiglu_on_mapped_int8_weight_leaves_file_unchanged_and_matches_region() {
+        use std::io::Write;
+
+        let path = std::env::temp_dir().join(format!(
+            "mmh3-metal-mapped-swiglu-{}.safetensors",
+            std::process::id()
+        ));
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _guard = TempFile(path.clone());
+
+        let rows = 64usize;
+        let cols = 256usize;
+        let weight_bytes: Vec<u8> = (0..rows * cols).map(|i| ((i * 13) % 251) as u8).collect();
+        let scales: Vec<f32> = (0..rows).map(|i| 0.01 * (i + 1) as f32).collect();
+        let meta = br#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}"#;
+        let other_f32: Vec<f32> = (0..(3 * rows * cols) / 4)
+            .map(|i| ((i * 7) % 199) as f32)
+            .collect();
+
+        let make_header = |pad_len: usize| {
+            let pad = "x".repeat(pad_len);
+            let o0 = 0usize;
+            let o1 = o0 + weight_bytes.len();
+            let o2 = o1 + scales.len() * 4;
+            let o3 = o2 + other_f32.len() * 4;
+            let o4 = o3 + meta.len();
+            format!(
+                "{{\"__metadata__\":{{\"p\":\"{pad}\"}},\
+                 \"ff.w1.weight\":{{\"dtype\":\"I8\",\"shape\":[{rows},{cols}],\"data_offsets\":[{o0},{o1}]}},\
+                 \"ff.w1.weight_scale\":{{\"dtype\":\"F32\",\"shape\":[{rows}],\"data_offsets\":[{o1},{o2}]}},\
+                 \"other\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{o2},{o3}]}},\
+                 \"ff.w1.comfy_quant\":{{\"dtype\":\"U8\",\"shape\":[{}],\"data_offsets\":[{o3},{o4}]}}}}",
+                other_f32.len(),
+                meta.len()
+            )
+        };
+        let pad_len = (4 - (make_header(0).len() % 4)) % 4;
+        let header = make_header(pad_len);
+        assert_eq!((8 + header.len()) % 4, 0);
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(header.as_bytes()).unwrap();
+            f.write_all(&weight_bytes).unwrap();
+            for &s in &scales {
+                f.write_all(&s.to_le_bytes()).unwrap();
+            }
+            for &v in &other_f32 {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+            f.write_all(meta).unwrap();
+            f.flush().unwrap();
+        }
+        let original_file = std::fs::read(&path).unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+
+        let mut readonly = Weights::load_concatenating_with_options(
+            &file,
+            "",
+            |_| true,
+            |_| false,
+            &[],
+            |_| false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(readonly.mapped.len(), 1);
+        assert!(readonly.interleave_swiglu("ff.w1").is_err());
+        drop(readonly);
+
+        let mut mixed = Weights::load_concatenating_with_options(
+            &file,
+            "",
+            |_| true,
+            |_| false,
+            &[],
+            |name| name.starts_with("ff.w1."),
+            0,
+        )
+        .unwrap();
+        assert_eq!(mixed.mapped.len(), 1);
+        let before = crate::allocated_bytes();
+        mixed.interleave_swiglu("ff.w1").unwrap();
+        assert_eq!(crate::allocated_bytes(), before);
+
+        let mut region = Weights::load_concatenating_with_options(
+            &file,
+            "",
+            |_| true,
+            |_| false,
+            &[],
+            |_| false,
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(region.mapped.is_empty());
+        let before_region = crate::allocated_bytes();
+        region.interleave_swiglu("ff.w1").unwrap();
+        assert_eq!(crate::allocated_bytes(), before_region);
+
+        assert_eq!(
+            mixed.tensors["ff.w1.weight"].buffer.to_bytes().unwrap(),
+            region.tensors["ff.w1.weight"].buffer.to_bytes().unwrap()
+        );
+        assert_eq!(
+            mixed.tensors["ff.w1.weight_scale"].buffer.to_f32().unwrap(),
+            region.tensors["ff.w1.weight_scale"]
+                .buffer
+                .to_f32()
+                .unwrap()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original_file);
     }
 }

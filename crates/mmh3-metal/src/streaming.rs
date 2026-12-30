@@ -14,8 +14,11 @@
 //! Metal does not refuse memory past the GPU's share: it pages. So a model decides from what the
 //! device says it has left whether a whole checkpoint fits, and keeps back units only within it.
 
+use crate::mapped::{
+    MIN_MAPPED_FILE_BYTES, MappingDecisionInput, mmap_enabled, should_map_file, tensor_can_map,
+};
 use crate::model::{Loaded, Weight, Weights};
-use crate::{Error, PAGE, Region, Result, free_bytes, memory_budget};
+use crate::{Error, MappedFileBuffer, PAGE, Region, Result, free_bytes, memory_budget};
 use mmh3_core::safetensors::{SafeTensors, TensorInfo};
 use mmh3_core::streaming::{Arrangement, Files, Piece, Unit, UnitReader, UnitTensor};
 use std::collections::{HashMap, VecDeque};
@@ -49,27 +52,57 @@ fn read_error(error: impl std::fmt::Display) -> Error {
     Error::new(format!("reading weights: {error}"))
 }
 
-/// The thread that reads units into regions.
+enum ReadJob {
+    Region(Unit, Arc<Region>),
+    Mapped {
+        fallback: Option<(Unit, Arc<Region>)>,
+    },
+}
+
+enum ReadyUnit {
+    Region(Arc<Region>),
+    Mapped {
+        fallback: Option<(Unit, Arc<Region>)>,
+    },
+}
+
+/// The thread that reads units (or unaligned fallback tensors) into regions.
 struct Loader {
-    requests: Option<Sender<(Unit, Arc<Region>)>>,
-    answers: Receiver<std::result::Result<Arc<Region>, String>>,
+    requests: Option<Sender<ReadJob>>,
+    answers: Receiver<std::result::Result<ReadyUnit, String>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Loader {
     fn start(files: &Files) -> Result<Self> {
         let mut reader = UnitReader::new(files).map_err(read_error)?;
-        let (requests, received) = channel::<(Unit, Arc<Region>)>();
+        let (requests, received) = channel::<ReadJob>();
         let (answer, answers) = channel();
         let thread = std::thread::Builder::new()
             .name("weights".to_owned())
             .spawn(move || {
-                for (unit, mut region) in received {
-                    let result = match Region::bytes_mut(&mut region) {
-                        Some(bytes) => reader.read(&unit, bytes).map_err(|error| error.to_string()),
-                        None => Err(format!("{}: its region is still in use", unit.name)),
-                    }
-                    .map(|()| region);
+                for job in received {
+                    let result = match job {
+                        ReadJob::Region(unit, mut region) => match Region::bytes_mut(&mut region) {
+                            Some(bytes) => {
+                                reader.read(&unit, bytes).map_err(|error| error.to_string())
+                            }
+                            None => Err(format!("{}: its region is still in use", unit.name)),
+                        }
+                        .map(|()| ReadyUnit::Region(region)),
+                        ReadJob::Mapped { fallback } => match fallback {
+                            Some((unit, mut region)) => match Region::bytes_mut(&mut region) {
+                                Some(bytes) => reader
+                                    .read(&unit, bytes)
+                                    .map_err(|error| error.to_string())
+                                    .map(|()| ReadyUnit::Mapped {
+                                        fallback: Some((unit, region)),
+                                    }),
+                                None => Err(format!("{}: its region is still in use", unit.name)),
+                            },
+                            None => Ok(ReadyUnit::Mapped { fallback: None }),
+                        },
+                    };
                     if answer.send(result).is_err() {
                         break;
                     }
@@ -83,18 +116,18 @@ impl Loader {
         })
     }
 
-    fn send(&self, unit: &Unit, region: Arc<Region>) -> Result<()> {
+    fn send(&self, job: ReadJob) -> Result<()> {
         self.requests
             .as_ref()
             .expect("the requests close only on drop")
-            .send((unit.clone(), region))
+            .send(job)
             .map_err(|_| Error::new("the weight reader stopped".into()))
     }
 
     /// Waits for the oldest unit asked for and not answered yet.
-    fn answer(&self) -> Result<Arc<Region>> {
+    fn answer(&self) -> Result<ReadyUnit> {
         match self.answers.recv() {
-            Ok(Ok(region)) => Ok(region),
+            Ok(Ok(ready)) => Ok(ready),
             Ok(Err(error)) => Err(read_error(error)),
             Err(_) => Err(Error::new("the weight reader stopped".into())),
         }
@@ -170,6 +203,12 @@ pub(crate) struct Stream {
     kept: Vec<bool>,
     /// Which of the units kept back are on the device yet.
     loaded: Vec<bool>,
+    /// Which loaded units are backed by zero-copy slices of `mapped`.
+    sliced: Vec<bool>,
+    /// Whole-file read-only `bytesNoCopy` buffers active when every unit fits in memory.
+    mapped: Vec<Option<Arc<MappedFileBuffer>>>,
+    /// Minimum checkpoint byte length to wrap zero-copy (configurable in tests).
+    min_mapped_bytes: usize,
     /// The memory a call computes in that the kept units were chosen beside, once they were.
     settled: Option<usize>,
     rank: Option<RankShare>,
@@ -216,6 +255,9 @@ impl Stream {
             files,
             kept: vec![false; units.len()],
             loaded: vec![false; units.len()],
+            sliced: vec![false; units.len()],
+            mapped: Vec::new(),
+            min_mapped_bytes: MIN_MAPPED_FILE_BYTES,
             units,
             projections: None,
             give_up,
@@ -242,6 +284,7 @@ impl Stream {
     ) {
         self.kept.fill(false);
         self.unload_unkept(weights);
+        self.mapped.clear();
         self.settled = None;
         self.loader = None;
         self.clear_regions();
@@ -249,6 +292,7 @@ impl Stream {
             self.units.truncate(plan.first);
             self.units.extend(plan.full);
             self.loaded.truncate(self.units.len());
+            self.sliced.truncate(self.units.len());
             self.kept.truncate(self.units.len());
         }
         let piece = self.files.piece(file, info);
@@ -309,8 +353,10 @@ impl Stream {
                 self.units.push(rest);
             }
             let joined = self.loaded[first..].to_vec();
+            let joined_sliced = self.sliced[first..].to_vec();
             self.kept.extend_from_slice(&joined);
             self.loaded.extend_from_slice(&joined);
+            self.sliced.extend_from_slice(&joined_sliced);
             self.projections = Some(Projections {
                 first,
                 full,
@@ -347,10 +393,17 @@ impl Stream {
     }
 
     fn unload_unkept(&mut self, weights: &Weights) {
-        for ((unit, &kept), loaded) in self.units.iter().zip(&self.kept).zip(&mut self.loaded) {
+        for (((unit, &kept), loaded), sliced) in self
+            .units
+            .iter()
+            .zip(&self.kept)
+            .zip(&mut self.loaded)
+            .zip(&mut self.sliced)
+        {
             if *loaded && !kept {
                 weights.unload_unit(unit.tensors().iter().map(|tensor| tensor.name.as_str()));
                 *loaded = false;
+                *sliced = false;
             }
         }
         if let Some(plan) = &mut self.projections {
@@ -358,6 +411,229 @@ impl Stream {
                 *joined &= loaded;
             }
         }
+    }
+
+    fn drop_mapped(&mut self, weights: &Weights) {
+        if self.mapped.is_empty() && !self.sliced.iter().any(|&s| s) {
+            return;
+        }
+        self.mapped.clear();
+        for ((unit, loaded), sliced) in self
+            .units
+            .iter()
+            .zip(&mut self.loaded)
+            .zip(&mut self.sliced)
+        {
+            if *loaded && *sliced {
+                weights.unload_unit(unit.tensors().iter().map(|tensor| tensor.name.as_str()));
+                *loaded = false;
+                *sliced = false;
+            }
+        }
+        if let Some(plan) = &mut self.projections {
+            for (joined, &loaded) in plan.joined.iter_mut().zip(&self.loaded[plan.first..]) {
+                *joined &= loaded;
+            }
+        }
+    }
+
+    fn tensor_is_mapped(&self, tensor: &UnitTensor) -> bool {
+        tensor.pieces.first().is_some_and(|piece| {
+            self.mapped
+                .get(piece.file)
+                .and_then(Option::as_ref)
+                .is_some_and(|mf| {
+                    tensor_can_map(
+                        tensor.dtype,
+                        tensor.arrangement,
+                        &tensor.pieces,
+                        piece.file,
+                        mf.bytes(),
+                    )
+                    .is_some()
+                })
+        })
+    }
+
+    fn check_mapped_versions(&self) -> Result<()> {
+        for mf in self.mapped.iter().flatten() {
+            mf.check_open_version()?;
+        }
+        Ok(())
+    }
+
+    /// Bytes of `Region` storage held by or still needed for unit `index`, assuming existing
+    /// mappings plus an optional `candidate` `(file_index, file_len)`.
+    fn non_mapped_unit_bytes(&self, index: usize, candidate: Option<(usize, usize)>) -> usize {
+        let Some(unit) = self.charged(index) else {
+            return 0;
+        };
+        if self.loaded[index] && !self.sliced[index] {
+            return unit.bytes();
+        }
+        let mut fallback = crate::streaming::unit(&unit.name);
+        for tensor in unit.tensors() {
+            let covered_by_existing = self.tensor_is_mapped(tensor);
+            let covered_by_candidate = !self.loaded[index]
+                && candidate.is_some_and(|(file_idx, file_len)| {
+                    tensor_can_map(
+                        tensor.dtype,
+                        tensor.arrangement,
+                        &tensor.pieces,
+                        file_idx,
+                        file_len,
+                    )
+                    .is_some()
+                });
+            if !covered_by_existing && !covered_by_candidate {
+                copy_tensor(&mut fallback, tensor);
+            }
+        }
+        fallback.bytes()
+    }
+
+    fn prepare_mapped(&mut self, weights: &Weights, room: usize) {
+        if !self.keeps || !self.kept.iter().all(|&keep| keep) || !mmap_enabled() {
+            self.drop_mapped(weights);
+            return;
+        }
+        let count = self.files.paths().len();
+        if self.mapped.len() < count {
+            self.mapped.resize(count, None);
+        }
+        let mut already_mapped: usize = self
+            .mapped
+            .iter()
+            .flatten()
+            .map(|mf| mf.aligned_bytes())
+            .sum();
+        if already_mapped > 0 {
+            let non_mapped: usize = (0..self.units.len())
+                .map(|i| self.non_mapped_unit_bytes(i, None))
+                .sum();
+            if already_mapped.saturating_add(non_mapped) > room {
+                self.drop_mapped(weights);
+                self.mapped.resize(count, None);
+                already_mapped = 0;
+            }
+        }
+        let max_buffer_length = weights.device.max_buffer_length();
+        for file_idx in 0..count {
+            if self.mapped[file_idx].is_some() {
+                continue;
+            }
+            let Ok(checkpoint) = SafeTensors::open_version(
+                &self.files.paths()[file_idx],
+                self.files.identities()[file_idx],
+            ) else {
+                continue;
+            };
+            let file_len = checkpoint.mapped_bytes().len();
+            // Count only not-yet-loaded units: units already resident in Regions are not re-sliced.
+            let unloaded_eligible: usize = (0..self.units.len())
+                .filter(|&i| !self.loaded[i])
+                .filter_map(|i| self.charged(i))
+                .flat_map(Unit::tensors)
+                .filter(|t| {
+                    tensor_can_map(t.dtype, t.arrangement, &t.pieces, file_idx, file_len).is_some()
+                })
+                .map(UnitTensor::bytes)
+                .sum();
+            if unloaded_eligible == 0 {
+                continue;
+            }
+            let non_mapped: usize = (0..self.units.len())
+                .map(|i| self.non_mapped_unit_bytes(i, Some((file_idx, file_len))))
+                .sum();
+            if !should_map_file(MappingDecisionInput {
+                enabled: true,
+                file_len,
+                min_file_bytes: self.min_mapped_bytes,
+                mapped_tensor_bytes: unloaded_eligible,
+                non_mapped_bytes: already_mapped.saturating_add(non_mapped),
+                max_buffer_length,
+                available_room: room,
+                page_size: PAGE,
+            }) {
+                continue;
+            }
+            if let Ok(mf) = weights.device.wrap_mapped(&checkpoint) {
+                already_mapped = already_mapped.saturating_add(mf.aligned_bytes());
+                self.mapped[file_idx] = Some(mf);
+            }
+        }
+    }
+
+    fn unit_mapped_fallback(&self, index: usize) -> Option<Option<Unit>> {
+        if !self.kept[index] || !self.mapped.iter().any(Option::is_some) {
+            return None;
+        }
+        let unit = &self.units[index];
+        let mut fallback = crate::streaming::unit(&unit.name);
+        let mut any_mapped = false;
+        for tensor in unit.tensors() {
+            let is_mapped = tensor.pieces.first().is_some_and(|piece| {
+                let Some(mf) = self.mapped.get(piece.file).and_then(Option::as_ref) else {
+                    return false;
+                };
+                tensor_can_map(
+                    tensor.dtype,
+                    tensor.arrangement,
+                    &tensor.pieces,
+                    piece.file,
+                    mf.bytes(),
+                )
+                .is_some()
+            });
+            if is_mapped {
+                any_mapped = true;
+            } else {
+                copy_tensor(&mut fallback, tensor);
+            }
+        }
+        if !any_mapped {
+            return None;
+        }
+        Some((!fallback.tensors().is_empty()).then_some(fallback))
+    }
+
+    fn mapped_buffers(
+        &self,
+        weights: &Weights,
+        unit: &Unit,
+        fallback: Option<&(Unit, Arc<Region>)>,
+        rows: Option<[Range<usize>; 3]>,
+    ) -> Result<Vec<(String, Loaded)>> {
+        let mut out = Vec::with_capacity(unit.tensors().len());
+        for tensor in unit.tensors() {
+            if let Some((mf, (offset, bytes))) = tensor.pieces.first().and_then(|piece| {
+                let mf = self.mapped.get(piece.file)?.as_ref()?;
+                let span = tensor_can_map(
+                    tensor.dtype,
+                    tensor.arrangement,
+                    &tensor.pieces,
+                    piece.file,
+                    mf.bytes(),
+                )?;
+                Some((mf, span))
+            }) {
+                out.push((
+                    tensor.name.clone(),
+                    Loaded {
+                        weight: Weight {
+                            buffer: weights.device.slice(mf, offset, bytes)?,
+                            shape: tensor.shape.clone(),
+                            dtype: tensor.dtype,
+                        },
+                        rows: rows.clone(),
+                    },
+                ));
+            }
+        }
+        if let Some((fallback_unit, region)) = fallback {
+            out.extend(Self::buffers(weights, fallback_unit, region, rows)?);
+        }
+        Ok(out)
     }
 
     fn charged(&self, part: usize) -> Option<&Unit> {
@@ -503,16 +779,32 @@ impl Stream {
         weights.device.synchronize()?;
         self.start()?;
         let room = if self.keeps {
-            // The allocation limit counts the tensor bytes, excluding the region's page padding.
-            let held = self
+            // Mapped files reserve their whole aligned length in `ALLOCATED` and `currentAllocatedSize`.
+            // Count them once alongside non-mapped Region tensor bytes.
+            let mapped_held: usize = self
+                .mapped
+                .iter()
+                .flatten()
+                .map(|mf| mf.aligned_bytes())
+                .sum();
+            let region_held: usize = self
                 .loaded
                 .iter()
+                .zip(&self.sliced)
                 .enumerate()
-                .filter(|&(_, &loaded)| loaded)
-                .filter_map(|(i, _)| self.charged(i))
-                .flat_map(Unit::tensors)
-                .map(|tensor| tensor.bytes())
+                .filter(|&(_, (&loaded, _))| loaded)
+                .filter_map(|(i, (_, &sliced))| {
+                    let unit = self.charged(i)?;
+                    Some(
+                        unit.tensors()
+                            .iter()
+                            .filter(|t| !sliced || !self.tensor_is_mapped(t))
+                            .map(UnitTensor::bytes)
+                            .sum::<usize>(),
+                    )
+                })
                 .sum();
+            let held = mapped_held.saturating_add(region_held);
             let total = self.total();
             loop {
                 let (free, budget) = memory_budget()?;
@@ -526,6 +818,7 @@ impl Stream {
             0
         };
         self.keep_fitting(weights, room);
+        self.prepare_mapped(weights, room);
         println!(
             "keeping {} of {} {} on the device and reading the rest as they run",
             self.kept[..self.give_up.len()]
@@ -545,6 +838,7 @@ impl Stream {
             return;
         }
         // Units read on the way share REGIONS buffers, plus one Metal may still hold.
+        self.drop_mapped(weights);
         let mut room = room.saturating_sub(self.largest().saturating_mul(REGIONS + 1));
         self.kept.fill(false);
         for &index in self.give_up.iter().rev() {
@@ -570,6 +864,7 @@ impl Stream {
         weights: &'a Weights,
         order: impl IntoIterator<Item = usize>,
     ) -> Result<Pass<'a>> {
+        self.check_mapped_versions()?;
         self.start()?;
         let queue = order
             .into_iter()
@@ -601,7 +896,7 @@ pub(crate) struct Pass<'a> {
     /// Units asked for whose answers have not come yet, oldest first.
     loading: VecDeque<usize>,
     /// Units read and not run yet.
-    ready: HashMap<usize, Arc<Region>>,
+    ready: HashMap<usize, ReadyUnit>,
 }
 
 impl Pass<'_> {
@@ -615,35 +910,44 @@ impl Pass<'_> {
 
     fn request(&mut self) -> Result<()> {
         while let Some(index) = self.next_read() {
-            let region = match self.stream.kept[index] {
-                true => Region::new(self.stream.units[index].bytes())?,
-                false => match self.stream.free_region()? {
-                    Some(region) => region,
-                    None => break,
-                },
+            let job = if let Some(fallback) = self.stream.unit_mapped_fallback(index) {
+                let fallback = match fallback {
+                    Some(unit) => Some((unit.clone(), Region::new(unit.bytes())?)),
+                    None => None,
+                };
+                ReadJob::Mapped { fallback }
+            } else {
+                let region = match self.stream.kept[index] {
+                    true => Region::new(self.stream.units[index].bytes())?,
+                    false => match self.stream.free_region()? {
+                        Some(region) => region,
+                        None => break,
+                    },
+                };
+                ReadJob::Region(self.stream.units[index].clone(), region)
             };
-            self.send(index, region)?;
+            self.send(index, job)?;
         }
         Ok(())
     }
 
     /// Takes back the region of a unit read and not run, or counts it lost with a read that
     /// failed. A kept unit's region goes with it.
-    fn take_back(&mut self, index: usize, region: Option<Arc<Region>>) {
-        match (region, self.stream.kept[index]) {
-            (Some(region), false) => self.stream.spare.push(region),
+    fn take_back(&mut self, index: usize, ready: Option<ReadyUnit>) {
+        match (ready, self.stream.kept[index]) {
+            (Some(ReadyUnit::Region(region)), false) => self.stream.spare.push(region),
             (None, false) => self.stream.regions -= 1,
-            (_, true) => {}
+            (_, true) | (Some(ReadyUnit::Mapped { .. }), false) => {}
         }
     }
 
-    fn send(&mut self, index: usize, region: Arc<Region>) -> Result<()> {
+    fn send(&mut self, index: usize, job: ReadJob) -> Result<()> {
         let loader = self
             .stream
             .loader
             .as_ref()
             .expect("a pass starts the loader");
-        if let Err(error) = loader.send(&self.stream.units[index], region) {
+        if let Err(error) = loader.send(job) {
             self.take_back(index, None);
             return Err(error);
         }
@@ -655,6 +959,7 @@ impl Pass<'_> {
     /// Brings `index`'s tensors to the device, before the work that reads them is encoded.
     pub(crate) fn enter(&mut self, index: usize) -> Result<()> {
         self.leave();
+        self.stream.check_mapped_versions()?;
         self.current = Some(index);
         for part in self.stream.parts(index) {
             if let Err(e) = self.enter_part(part) {
@@ -678,7 +983,8 @@ impl Pass<'_> {
             // Every region holds a unit that has run, so the next one waits for one of them.
             if self.loading.is_empty() && self.queue.get(self.next) == Some(&index) {
                 let region = self.stream.wait_for_region(self.weights)?;
-                self.send(index, region)?;
+                let job = ReadJob::Region(self.stream.units[index].clone(), region);
+                self.send(index, job)?;
             }
             let Some(answered) = self.loading.pop_front() else {
                 return Err(Error::new(format!(
@@ -692,8 +998,8 @@ impl Pass<'_> {
                 .as_ref()
                 .expect("a pass starts the loader");
             match loader.answer() {
-                Ok(region) => {
-                    self.ready.insert(answered, region);
+                Ok(ready) => {
+                    self.ready.insert(answered, ready);
                 }
                 // A read that failed loses its region, which the next one makes again.
                 Err(error) => {
@@ -702,20 +1008,35 @@ impl Pass<'_> {
                 }
             }
         }
-        let region = self.ready.remove(&index).expect("read above");
+        let ready = self.ready.remove(&index).expect("read above");
         let rows = self
             .stream
             .projections
             .as_ref()
             .filter(|_| index >= self.stream.give_up.len())
             .and_then(|p| p.rows.clone());
-        let buffers = Stream::buffers(self.weights, &self.stream.units[index], &region, rows);
-        // A failed wrap can still leave earlier buffers referencing the region.
-        if !self.stream.kept[index] {
-            self.stream.used.push_back(region);
-        }
-        let buffers = buffers?;
+        let (buffers, is_sliced) = match ready {
+            ReadyUnit::Region(region) => {
+                let buffers =
+                    Stream::buffers(self.weights, &self.stream.units[index], &region, rows);
+                // A failed wrap can still leave earlier buffers referencing the region.
+                if !self.stream.kept[index] {
+                    self.stream.used.push_back(region);
+                }
+                (buffers?, false)
+            }
+            ReadyUnit::Mapped { fallback } => {
+                let buffers = self.stream.mapped_buffers(
+                    self.weights,
+                    &self.stream.units[index],
+                    fallback.as_ref(),
+                    rows,
+                )?;
+                (buffers, true)
+            }
+        };
         self.stream.loaded[index] = self.stream.kept[index];
+        self.stream.sliced[index] = self.stream.kept[index] && is_sliced;
         self.weights.load_unit(buffers);
         self.request()
     }
@@ -1063,5 +1384,194 @@ mod tests {
         assert_eq!(stream.loaded, stream.kept);
         assert_eq!(stream.loaded.iter().filter(|&&loaded| loaded).count(), 1);
         assert!(stream.loaded[count - 1]);
+    }
+
+    #[test]
+    fn mapped_stream_slices_aligned_and_falls_back_for_unaligned_and_drops_on_eviction() {
+        use std::io::Write;
+
+        // Construct a valid safetensors file with:
+        // - "big_i8": 4096 bytes of I8 (1-byte aligned, > 50% of file)
+        // - "aligned_f32": 16 F32 values at a 4-byte aligned offset
+        // - "odd_byte": 1 byte of U8 to force the next tensor onto an odd offset
+        // - "odd_f32": 8 F32 values at an unaligned (offset % 4 == 1) offset -> must fall back
+        let big_i8: Vec<u8> = (0..4096).map(|i| (i % 127) as u8).collect();
+        let aligned_f32: Vec<f32> = (0..16).map(|i| i as f32 * 1.25 - 4.0).collect();
+        let odd_f32: Vec<f32> = (0..8).map(|i| i as f32 * -0.5 + 3.0).collect();
+
+        let path = std::env::temp_dir().join(format!(
+            "mmh3-metal-mixed-align-{}.safetensors",
+            std::process::id()
+        ));
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _guard = TempFile(path.clone());
+        // Build header padded to a multiple of 4 so data_offset % 4 == 0.
+        let make_header = |pad_len: usize| {
+            let pad = "x".repeat(pad_len);
+            let o0 = 0usize;
+            let o1 = o0 + big_i8.len();
+            let o2 = o1 + aligned_f32.len() * 4;
+            let o3 = o2 + 1;
+            let o4 = o3 + odd_f32.len() * 4;
+            format!(
+                "{{\"__metadata__\":{{\"p\":\"{pad}\"}},\
+                 \"big_i8\":{{\"dtype\":\"I8\",\"shape\":[16,256],\"data_offsets\":[{o0},{o1}]}},\
+                 \"aligned_f32\":{{\"dtype\":\"F32\",\"shape\":[16],\"data_offsets\":[{o1},{o2}]}},\
+                 \"odd_byte\":{{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[{o2},{o3}]}},\
+                 \"odd_f32\":{{\"dtype\":\"F32\",\"shape\":[8],\"data_offsets\":[{o3},{o4}]}}}}",
+            )
+        };
+        let base_len = make_header(0).len();
+        let pad_len = (4 - (base_len % 4)) % 4;
+        let header = make_header(pad_len);
+        assert_eq!((8 + header.len()) % 4, 0);
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(header.as_bytes()).unwrap();
+            f.write_all(&big_i8).unwrap();
+            for &v in &aligned_f32 {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+            f.write_all(&[99u8]).unwrap();
+            for &v in &odd_f32 {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+            f.flush().unwrap();
+        }
+
+        let file = SafeTensors::open(&path).unwrap();
+        assert_eq!(file.file_offset(file.get("aligned_f32").unwrap()) % 4, 0);
+        assert_eq!(file.file_offset(file.get("odd_f32").unwrap()) % 4, 1);
+
+        let weights = Weights::load_selected(&file, "", |_| false).unwrap();
+        let mut files = Files::default();
+        let mut u0 = unit("block.0");
+        for name in ["big_i8", "aligned_f32", "odd_byte", "odd_f32"] {
+            let info = file.get(name).unwrap();
+            u0.insert(
+                name,
+                info.dtype,
+                info.shape.clone(),
+                vec![files.piece(&file, info)],
+                Arrangement::Contiguous,
+            );
+        }
+        let mut stream = Stream::new("blocks", files, vec![u0], vec![0]);
+        stream.min_mapped_bytes = 0;
+        stream.settle(&weights, 0).unwrap();
+        assert!(stream.mapped.first().and_then(Option::as_ref).is_some());
+        {
+            let mut pass = stream.pass(&weights, [0]).unwrap();
+            pass.enter(0).unwrap();
+            assert_eq!(
+                weights.array("aligned_f32").unwrap().to_f32().unwrap(),
+                aligned_f32
+            );
+            assert_eq!(weights.array("odd_f32").unwrap().to_f32().unwrap(), odd_f32);
+            pass.leave();
+        }
+        assert!(stream.loaded[0]);
+        assert!(stream.sliced[0]);
+        // Shrinking room below `aligned_mapped + fallback` drops existing mapping even when
+        // `total() <= room`.
+        let aligned_len = stream.mapped[0].as_ref().unwrap().aligned_bytes();
+        stream.prepare_mapped(&weights, aligned_len);
+        assert!(stream.mapped.iter().all(Option::is_none));
+        assert!(!stream.loaded[0]);
+        assert!(!stream.sliced[0]);
+        assert!(weights.array("aligned_f32").is_err());
+
+        // Re-map, load, and verify in-place file mutation fails the next pass.
+        stream.settled = None;
+        stream.settle(&weights, 0).unwrap();
+        assert!(stream.mapped.first().and_then(Option::as_ref).is_some());
+        {
+            let mut pass = stream.pass(&weights, [0]).unwrap();
+            pass.enter(0).unwrap();
+            pass.leave();
+        }
+        {
+            use std::io::{Seek, SeekFrom};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.seek(SeekFrom::Start(
+                file.file_offset(file.get("big_i8").unwrap()),
+            ))
+            .unwrap();
+            f.write_all(&[1, 2, 3, 4]).unwrap();
+            f.sync_data().unwrap();
+        }
+        assert!(stream.pass(&weights, [0]).is_err());
+
+        // Evicting drops the whole-file mapping and unloads sliced units cleanly.
+        stream.keep_fitting(&weights, 0);
+        assert!(stream.mapped.is_empty());
+        assert!(!stream.loaded[0]);
+        assert!(!stream.sliced[0]);
+        assert!(weights.array("aligned_f32").is_err());
+    }
+
+    #[test]
+    fn prepare_mapped_respects_loaded_regions_and_partial_heads_budget() {
+        let file = SafeTensors::open(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/dit_tiny.safetensors"
+        )))
+        .unwrap();
+        let weights = Weights::load_selected(&file, "", |_| false).unwrap();
+        let mut files = Files::default();
+        let mut u0 = unit("block.0");
+        let mut u1 = unit("block.1");
+        for info in file.tensors() {
+            if !info.name.starts_with("weight.blocks.0.") {
+                continue;
+            }
+            if info.name.ends_with(".comfy_quant") {
+                continue;
+            }
+            u0.insert(
+                &info.name,
+                info.dtype,
+                info.shape.clone(),
+                vec![files.piece(&file, info)],
+                Arrangement::Contiguous,
+            );
+        }
+        for info in file.tensors() {
+            if !info.name.starts_with("weight.blocks.1.") {
+                continue;
+            }
+            if info.name.ends_with(".comfy_quant") {
+                continue;
+            }
+            u1.insert(
+                &info.name,
+                info.dtype,
+                info.shape.clone(),
+                vec![files.piece(&file, info)],
+                Arrangement::Contiguous,
+            );
+        }
+        let mut stream = Stream::new("blocks", files, vec![u0, u1], vec![0, 1]);
+        stream.min_mapped_bytes = 0;
+
+        // Pre-load both units into Regions first; prepare_mapped must NOT also map the file when
+        // no unloaded eligible units remain.
+        stream.kept.fill(true);
+        {
+            let mut pass = stream.pass(&weights, 0..2).unwrap();
+            pass.enter(0).unwrap();
+            pass.enter(1).unwrap();
+            pass.leave();
+        }
+        assert!(stream.loaded.iter().all(|&l| l));
+        assert!(stream.sliced.iter().all(|&s| !s));
+        stream.prepare_mapped(&weights, usize::MAX / 2);
+        assert!(stream.mapped.iter().all(Option::is_none));
     }
 }

@@ -295,8 +295,26 @@ impl SafeTensors {
         Ok(())
     }
 
+    /// Checks the open file descriptor's metadata against the version captured when this mapping
+    /// was opened, catching in-place writes or truncation even if the path was renamed.
+    pub fn check_open_version(&self) -> Result<(), Error> {
+        if !self.inner.file.check_open_version()? {
+            return Err(io::Error::other(format!(
+                "mapped checkpoint was modified in place: {}",
+                self.path().display()
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn file_size(&self) -> usize {
         self.inner.file.len()
+    }
+
+    /// Read-only view of the whole memory-mapped checkpoint file.
+    pub fn mapped_bytes(&self) -> &[u8] {
+        self.inner.file.as_bytes()
     }
 
     pub fn header_size(&self) -> usize {

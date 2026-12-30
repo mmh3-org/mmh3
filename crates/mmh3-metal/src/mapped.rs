@@ -1,0 +1,371 @@
+//! Pure control-plane policy for zero-copy memory-mapped Metal weight buffers.
+//!
+//! All eligibility, alignment, and budget checks live here without touching Metal or FFI so they
+//! can be exhaustively verified with deterministic unit tests.
+
+use mmh3_core::safetensors::DType;
+use mmh3_core::streaming::{Arrangement, Piece};
+
+/// Minimum checkpoint size to wrap zero-copy in production. Below this threshold `pread` into a
+/// `Region` takes under a millisecond and avoids pinning extra non-weight bytes in small fixtures.
+pub(crate) const MIN_MAPPED_FILE_BYTES: usize = 16 << 20;
+
+/// Whether zero-copy memory-mapped Metal weight buffers are enabled.
+///
+/// Enabled by default; set `MMH3_METAL_MMAP=0` (or `false`) to force the `Region` + `UnitReader`
+/// path for diagnostics or benchmarking.
+pub(crate) fn mmap_enabled() -> bool {
+    match std::env::var_os("MMH3_METAL_MMAP") {
+        Some(value) => value != "0" && !value.eq_ignore_ascii_case("false"),
+        None => true,
+    }
+}
+
+/// Minimum byte alignment required on Apple Silicon Metal `setBuffer(offset:)` and `MPSMatrix`
+/// bindings for a tensor of `dtype`.
+///
+/// Verified against `ops.metal`, `matmul.metal`, and `runtime.swift`:
+/// - `I8` / 1-byte types are read via `int8_t` / `char` pointers and work at any byte offset.
+/// - `BF16` / 2-byte integer types are read via `ushort` pointers and never enter `MPSMatrix`.
+/// - `F16` may be passed directly to `MPSMatrix(buffer:offset:)`, so we require 4-byte alignment
+///   alongside `F32` / 4-byte types (`convert_float` reads `float *`, which fails at `% 4 != 0`).
+/// - 8-byte types require 8-byte alignment.
+pub(crate) const fn required_alignment(dtype: DType) -> usize {
+    match dtype {
+        DType::Bool | DType::U8 | DType::I8 | DType::F8E4M3 | DType::F8E5M2 => 1,
+        DType::U16 | DType::I16 | DType::BF16 => 2,
+        DType::F16 | DType::U32 | DType::I32 | DType::F32 => 4,
+        DType::U64 | DType::I64 | DType::F64 => 8,
+    }
+}
+
+/// Whole-page byte length required by Metal `makeBuffer(bytesNoCopy:)` for a file of `file_len`
+/// bytes. Returns `None` on empty files, invalid page sizes, or overflow.
+pub(crate) const fn aligned_file_bytes(file_len: usize, page_size: usize) -> Option<usize> {
+    if file_len == 0 || page_size == 0 {
+        return None;
+    }
+    file_len.checked_next_multiple_of(page_size)
+}
+
+/// Returns `Some((file_offset, bytes))` when a unit tensor can be served directly as a zero-copy
+/// slice of mapped file `file_index` (whose total length is `file_len`).
+pub(crate) fn tensor_can_map(
+    dtype: DType,
+    arrangement: Arrangement,
+    pieces: &[Piece],
+    file_index: usize,
+    file_len: usize,
+) -> Option<(usize, usize)> {
+    if arrangement != Arrangement::Contiguous {
+        return None;
+    }
+    let [piece] = pieces else {
+        return None;
+    };
+    if piece.file != file_index || piece.bytes == 0 {
+        return None;
+    }
+    let offset = usize::try_from(piece.offset).ok()?;
+    let end = offset.checked_add(piece.bytes)?;
+    if end > file_len {
+        return None;
+    }
+    let align = required_alignment(dtype);
+    if !offset.is_multiple_of(align) {
+        return None;
+    }
+    Some((offset, piece.bytes))
+}
+
+/// Inputs to the pure whole-file zero-copy mapping policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MappingDecisionInput {
+    pub enabled: bool,
+    pub file_len: usize,
+    pub min_file_bytes: usize,
+    /// Eligible not-yet-loaded tensor bytes in this file that will be sliced zero-copy.
+    pub mapped_tensor_bytes: usize,
+    /// Bytes already held in or still required for `Region` allocations alongside this mapping.
+    pub non_mapped_bytes: usize,
+    pub max_buffer_length: usize,
+    pub available_room: usize,
+    pub page_size: usize,
+}
+
+/// Decides whether a checkpoint file should be wrapped once via `makeBuffer(bytesNoCopy:)` and
+/// sliced per tensor, rather than copied through `UnitReader` into `Region` buffers.
+///
+/// Enforces the combined memory rule:
+/// `aligned_file_bytes + non_mapped_bytes <= available_room`
+/// alongside `aligned_file_bytes <= max_buffer_length`, `file_len >= min_file_bytes`, and at
+/// least 50% coverage by eligible not-yet-loaded tensors.
+pub(crate) const fn should_map_file(input: MappingDecisionInput) -> bool {
+    if !input.enabled || input.mapped_tensor_bytes == 0 || input.file_len < input.min_file_bytes {
+        return false;
+    }
+    let Some(aligned) = aligned_file_bytes(input.file_len, input.page_size) else {
+        return false;
+    };
+    if aligned > input.max_buffer_length {
+        return false;
+    }
+    let Some(combined) = aligned.checked_add(input.non_mapped_bytes) else {
+        return false;
+    };
+    if combined > input.available_room {
+        return false;
+    }
+    input.mapped_tensor_bytes.saturating_mul(2) >= input.file_len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: usize = 16 << 10;
+
+    #[test]
+    fn alignment_rules_match_metal_and_mps_requirements() {
+        for dtype in [
+            DType::Bool,
+            DType::U8,
+            DType::I8,
+            DType::F8E4M3,
+            DType::F8E5M2,
+        ] {
+            assert_eq!(required_alignment(dtype), 1, "{dtype}");
+        }
+        for dtype in [DType::U16, DType::I16, DType::BF16] {
+            assert_eq!(required_alignment(dtype), 2, "{dtype}");
+        }
+        for dtype in [DType::F16, DType::U32, DType::I32, DType::F32] {
+            assert_eq!(required_alignment(dtype), 4, "{dtype}");
+        }
+        for dtype in [DType::U64, DType::I64, DType::F64] {
+            assert_eq!(required_alignment(dtype), 8, "{dtype}");
+        }
+    }
+
+    #[test]
+    fn tensor_can_map_checks_alignment_bounds_arrangement_and_single_piece() {
+        let piece = |file, offset, bytes| Piece {
+            file,
+            offset,
+            bytes,
+        };
+
+        for offset in 0..8 {
+            assert_eq!(
+                tensor_can_map(
+                    DType::I8,
+                    Arrangement::Contiguous,
+                    &[piece(0, offset, 32)],
+                    0,
+                    128
+                ),
+                Some((offset as usize, 32))
+            );
+        }
+
+        assert_eq!(
+            tensor_can_map(
+                DType::BF16,
+                Arrangement::Contiguous,
+                &[piece(0, 2, 16)],
+                0,
+                64
+            ),
+            Some((2, 16))
+        );
+        assert_eq!(
+            tensor_can_map(
+                DType::BF16,
+                Arrangement::Contiguous,
+                &[piece(0, 3, 16)],
+                0,
+                64
+            ),
+            None
+        );
+
+        for dtype in [DType::F16, DType::F32] {
+            assert_eq!(
+                tensor_can_map(dtype, Arrangement::Contiguous, &[piece(0, 0, 16)], 0, 64),
+                Some((0, 16))
+            );
+            assert_eq!(
+                tensor_can_map(dtype, Arrangement::Contiguous, &[piece(0, 4, 16)], 0, 64),
+                Some((4, 16))
+            );
+            for bad in [1, 2, 3, 5, 6, 7] {
+                assert_eq!(
+                    tensor_can_map(dtype, Arrangement::Contiguous, &[piece(0, bad, 16)], 0, 64),
+                    None,
+                    "{dtype} at {bad}"
+                );
+            }
+        }
+
+        assert_eq!(
+            tensor_can_map(
+                DType::F64,
+                Arrangement::Contiguous,
+                &[piece(0, 4, 16)],
+                0,
+                64
+            ),
+            None
+        );
+        assert_eq!(
+            tensor_can_map(
+                DType::F64,
+                Arrangement::Contiguous,
+                &[piece(0, 8, 16)],
+                0,
+                64
+            ),
+            Some((8, 16))
+        );
+
+        assert_eq!(
+            tensor_can_map(
+                DType::I8,
+                Arrangement::InterleavedHalves {
+                    row_bytes: 16,
+                    group: 1
+                },
+                &[piece(0, 0, 32)],
+                0,
+                64
+            ),
+            None
+        );
+        assert_eq!(
+            tensor_can_map(
+                DType::I8,
+                Arrangement::Contiguous,
+                &[piece(0, 0, 16), piece(0, 16, 16)],
+                0,
+                64
+            ),
+            None
+        );
+        assert_eq!(
+            tensor_can_map(DType::I8, Arrangement::Contiguous, &[], 0, 64),
+            None
+        );
+        assert_eq!(
+            tensor_can_map(DType::I8, Arrangement::Contiguous, &[piece(0, 0, 0)], 0, 64),
+            None
+        );
+        assert_eq!(
+            tensor_can_map(
+                DType::I8,
+                Arrangement::Contiguous,
+                &[piece(1, 0, 16)],
+                0,
+                64
+            ),
+            None
+        );
+        assert_eq!(
+            tensor_can_map(
+                DType::I8,
+                Arrangement::Contiguous,
+                &[piece(0, 49, 16)],
+                0,
+                64
+            ),
+            None
+        );
+        assert_eq!(
+            tensor_can_map(
+                DType::I8,
+                Arrangement::Contiguous,
+                &[piece(0, u64::MAX, 16)],
+                0,
+                64
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn should_map_file_enforces_enable_min_size_combined_budget_and_coverage() {
+        let base = MappingDecisionInput {
+            enabled: true,
+            file_len: 100 << 20,
+            min_file_bytes: MIN_MAPPED_FILE_BYTES,
+            mapped_tensor_bytes: 99 << 20,
+            non_mapped_bytes: 0,
+            max_buffer_length: 80 << 30,
+            available_room: 64 << 30,
+            page_size: PAGE,
+        };
+        assert!(should_map_file(base));
+
+        assert!(!should_map_file(MappingDecisionInput {
+            enabled: false,
+            ..base
+        }));
+        assert!(!should_map_file(MappingDecisionInput {
+            file_len: 0,
+            min_file_bytes: 0,
+            ..base
+        }));
+        assert!(!should_map_file(MappingDecisionInput {
+            file_len: MIN_MAPPED_FILE_BYTES - 1,
+            mapped_tensor_bytes: MIN_MAPPED_FILE_BYTES - 1,
+            ..base
+        }));
+        assert!(!should_map_file(MappingDecisionInput {
+            page_size: 0,
+            ..base
+        }));
+        assert!(!should_map_file(MappingDecisionInput {
+            file_len: usize::MAX,
+            ..base
+        }));
+        assert!(!should_map_file(MappingDecisionInput {
+            mapped_tensor_bytes: 0,
+            ..base
+        }));
+        assert!(!should_map_file(MappingDecisionInput {
+            mapped_tensor_bytes: (50 << 20) - 1,
+            ..base
+        }));
+        assert!(should_map_file(MappingDecisionInput {
+            mapped_tensor_bytes: 50 << 20,
+            ..base
+        }));
+
+        // Combined budget rule: aligned_file_bytes + non_mapped_bytes <= available_room.
+        let unaligned_len = PAGE + 1;
+        let aligned_len = 2 * PAGE;
+        let fallback = PAGE;
+        let tight = MappingDecisionInput {
+            enabled: true,
+            file_len: unaligned_len,
+            min_file_bytes: 0,
+            mapped_tensor_bytes: unaligned_len,
+            non_mapped_bytes: fallback,
+            max_buffer_length: aligned_len,
+            available_room: aligned_len + fallback,
+            page_size: PAGE,
+        };
+        assert!(should_map_file(tight));
+        assert!(!should_map_file(MappingDecisionInput {
+            available_room: aligned_len + fallback - 1,
+            ..tight
+        }));
+        assert!(!should_map_file(MappingDecisionInput {
+            non_mapped_bytes: usize::MAX,
+            ..tight
+        }));
+        assert!(!should_map_file(MappingDecisionInput {
+            max_buffer_length: aligned_len - 1,
+            ..tight
+        }));
+    }
+}

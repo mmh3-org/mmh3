@@ -487,8 +487,26 @@ private func locked<T>(_ pointer: UnsafeMutableRawPointer, _ body: (Context) -> 
     return body(ctx)
 }
 
-private func buffer(_ pointer: UnsafeMutableRawPointer) -> MTLBuffer {
-    Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue() as! MTLBuffer
+/// A read-only byte range inside a shared `MTLBuffer`, such as one tensor inside a memory-mapped
+/// checkpoint. Retains its parent `MTLBuffer` until the slice and every command reading it finish.
+private final class SubBuffer {
+    let buffer: MTLBuffer
+    let offset: Int
+    let length: Int
+
+    init(buffer: MTLBuffer, offset: Int, length: Int) {
+        self.buffer = buffer
+        self.offset = offset
+        self.length = length
+    }
+}
+
+private func resolveBuffer(_ pointer: UnsafeMutableRawPointer) -> (MTLBuffer, Int) {
+    let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+    if let sub = object as? SubBuffer {
+        return (sub.buffer, sub.offset)
+    }
+    return (object as! MTLBuffer, 0)
 }
 
 private func complete(_ command: MTLCommandBuffer) throws {
@@ -729,15 +747,50 @@ func metalWrap(
 @_cdecl("mmh3_metal_free")
 func metalFree(_ ctx: UnsafeMutableRawPointer, _ pointer: UnsafeMutableRawPointer) {
     autoreleasepool {
-        let allocation = Unmanaged<AnyObject>.fromOpaque(pointer).takeRetainedValue() as! MTLBuffer
-        locked(ctx) { $0.recycle(allocation) }
+        let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeRetainedValue()
+        if let allocation = object as? MTLBuffer {
+            locked(ctx) { $0.recycle(allocation) }
+        }
+    }
+}
+
+@_cdecl("mmh3_metal_max_buffer_length")
+func metalMaxBufferLength(_ pointer: UnsafeMutableRawPointer) -> UInt64 {
+    UInt64(context(pointer).device.maxBufferLength)
+}
+
+@_cdecl("mmh3_metal_slice")
+func metalSlice(
+    _ pointer: UnsafeMutableRawPointer, _ offset: Int, _ bytes: Int
+) -> UnsafeMutableRawPointer? {
+    autoreleasepool {
+        let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+        let base: MTLBuffer
+        let baseOffset: Int
+        let parentLength: Int
+        if let sub = object as? SubBuffer {
+            base = sub.buffer
+            baseOffset = sub.offset
+            parentLength = sub.length
+        } else {
+            base = object as! MTLBuffer
+            baseOffset = 0
+            parentLength = base.length
+        }
+        guard offset >= 0, bytes > 0, offset <= parentLength, bytes <= parentLength - offset else {
+            _ = fail(BridgeError.message("Invalid Metal buffer slice (\(bytes) bytes at \(offset))"))
+            return nil
+        }
+        let sub = SubBuffer(buffer: base, offset: baseOffset + offset, length: bytes)
+        return Unmanaged.passRetained(sub as AnyObject).toOpaque()
     }
 }
 
 @_cdecl("mmh3_metal_read")
 func metalRead(_ pointer: UnsafeMutableRawPointer, _ output: UnsafeMutableRawPointer, _ bytes: Int) {
     autoreleasepool {
-        output.copyMemory(from: buffer(pointer).contents(), byteCount: bytes)
+        let (buf, offset) = resolveBuffer(pointer)
+        output.copyMemory(from: buf.contents().advanced(by: offset), byteCount: bytes)
     }
 }
 
@@ -824,7 +877,8 @@ func metalDispatch(
                     ctx.activePipeline = pipeline
                 }
                 for i in 0 ..< count {
-                    encoder.setBuffer(buffer(buffers[i]), offset: 0, index: i)
+                    let (buf, offset) = resolveBuffer(buffers[i])
+                    encoder.setBuffer(buf, offset: offset, index: i)
                 }
 
                 encoder.setBytes(parameters, length: bytes, index: count)
@@ -856,20 +910,23 @@ func metalMatmul(
             do {
                 let elementBytes = halfInputs ? 2 : 4
                 let inputType: MPSDataType = halfInputs ? .float16 : .float32
+                let (aBuf, aOff) = resolveBuffer(a)
+                let (bBuf, bOff) = resolveBuffer(b)
+                let (cBuf, cOff) = resolveBuffer(c)
                 let left = MPSMatrix(
-                    buffer: buffer(a),
+                    buffer: aBuf, offset: aOff,
                     descriptor: MPSMatrixDescriptor(
                         rows: m, columns: k, rowBytes: k * elementBytes, dataType: inputType
                     )
                 )
                 let right = MPSMatrix(
-                    buffer: buffer(b),
+                    buffer: bBuf, offset: bOff,
                     descriptor: MPSMatrixDescriptor(
                         rows: n, columns: k, rowBytes: k * elementBytes, dataType: inputType
                     )
                 )
                 let result = MPSMatrix(
-                    buffer: buffer(c), offset: offset * 4,
+                    buffer: cBuf, offset: cOff + offset * 4,
                     descriptor: MPSMatrixDescriptor(
                         rows: m, columns: n, rowBytes: stride * 4, dataType: .float32
                     )

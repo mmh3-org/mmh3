@@ -146,16 +146,25 @@ The Metal CLI supports `generate`, `image`, `latent`, `device` and checkpoint in
 
 ## Checkpoint reads
 
-The Rust loader uses up to eight threads per reader, including the calling thread. Set
-`MMH3_READ_WORKERS` to a number from 1 to 64 to change that limit. The loader also caps
-it at the available CPU parallelism and the number of read requests. Use
-`MMH3_READ_WORKERS=1` to read on the calling thread alone when other jobs are busy.
-This setting applies to weights read straight into place. Aligned reads through a staging
-buffer still run in sequence.
+When a checkpoint of at least 16 MiB fits in Metal's working set and eligible tensors cover at
+least half of the file, the Rust Metal backend wraps the read-only `MAP_SHARED` file mapping once
+with `MTLDevice.makeBuffer(bytesNoCopy:)` and slices aligned tensors directly instead of copying
+them into anonymous host regions. Set `MMH3_METAL_MMAP=0` (or `false`) to disable zero-copy
+mapping and force `Region` reads. Live checkpoints must be replaced by atomic rename rather than
+modified or truncated in place.
 
-By default, Rust asks macOS to bypass the page cache. Set `MMH3_USE_PAGE_CACHE=1` to
-use it. The [Blood host](../blood/README.md) defaults to one reader and uses the page
-cache unless `MMH3_NOCACHE=1` is set.
+For non-mapped reads (streaming blocks, unaligned/multi-piece fallback tensors, small checkpoints,
+or `MMH3_METAL_MMAP=0`), the Rust loader uses up to eight threads per reader, including the
+calling thread. Set `MMH3_READ_WORKERS` to a number from 1 to 64 to change that limit. The loader
+also caps it at the available CPU parallelism and the number of read requests. Use
+`MMH3_READ_WORKERS=1` to read on the calling thread alone when other jobs are busy. This setting
+applies to weights read straight into place; aligned reads through a staging buffer still run in
+sequence.
+
+By default, non-mapped Rust reads ask macOS to bypass the page cache. Set `MMH3_USE_PAGE_CACHE=1`
+to use it. Neither `MMH3_READ_WORKERS` nor `MMH3_USE_PAGE_CACHE` affects zero-copy mapped tensors.
+The [Blood host](../blood/README.md) defaults to one reader and uses the page cache unless
+`MMH3_NOCACHE=1` is set.
 
 ## Multiple seeds
 

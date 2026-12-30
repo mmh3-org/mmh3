@@ -174,6 +174,10 @@ impl Files {
         &self.paths
     }
 
+    pub fn identities(&self) -> &[u64] {
+        &self.identities
+    }
+
     /// The piece of `file` that holds `tensor`.
     pub fn piece(&mut self, file: &SafeTensors, tensor: &TensorInfo) -> Piece {
         Piece {
