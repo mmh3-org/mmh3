@@ -1,10 +1,13 @@
 # Blood and Rust on the same Metal device
 
 This experiment builds separately from mmh3. Use an Apple silicon Mac with Metal tensor
-operations, Rust and Blood 0.0.25 on your PATH. Run these commands from the repository root.
+operations, Rust and the [Blood compiler used by mmh3](../../blood/README.md#build-and-run).
+Set `BLOOD` to the compiler's absolute path or put `blood` on your PATH.
+Run these commands from the repository root.
 
 ```sh
-blood version
+compiler="${BLOOD:-blood}"
+"$compiler" version
 cargo build --release --locked --manifest-path tools/blood-metal/Cargo.toml
 probe=tools/blood-metal/target/release/mmh3-blood-metal
 "$probe" cpu > cpu.csv
@@ -12,7 +15,8 @@ probe=tools/blood-metal/target/release/mmh3-blood-metal
 ```
 
 If you set `CARGO_TARGET_DIR`, use its `release/mmh3-blood-metal` instead. To run Blood's
-checks, run `blood check`, `blood lint` and `blood test` in `tools/blood-metal/blood`.
+checks, run `"$compiler" check`, `"$compiler" lint` and `"$compiler" test` in
+`tools/blood-metal/blood` from the same shell.
 
 ## What the timings include
 

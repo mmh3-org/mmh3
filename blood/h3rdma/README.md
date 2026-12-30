@@ -1,6 +1,6 @@
 # h3rdma
 
-Blood 0.0.25 host bindings for the existing mmh3 RoCE transport. The package
+Blood host bindings for the existing mmh3 RoCE transport. The package
 uses C and Blood only. Run the commands below from the repository root.
 
 ## Worker transport
@@ -54,7 +54,7 @@ frames and does not negotiate a chunk link.
 ## Hardware-free tests
 
 ```sh
-export BLOOD="$PWD/target/tenx/blood/blood" BLOOD_TOOLCHAIN=local BLOOD_JOBS=1
+export BLOOD_TOOLCHAIN=local BLOOD_JOBS=1
 bash blood/h3rdma/test-host.sh
 make -C blood test
 ```
