@@ -2271,9 +2271,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mixed.mapped.len(), 1);
-        let before = crate::allocated_bytes();
-        mixed.interleave_swiglu("ff.w1").unwrap();
-        assert_eq!(crate::allocated_bytes(), before);
+        let interleave_in_place = |weights: &mut Weights| {
+            // Other tests allocate on this device while the kernel runs.
+            let before = weights.fixed_bytes();
+            let buffers = ["ff.w1.weight", "ff.w1.weight_scale"]
+                .map(|key| (key, weights.tensors[key].buffer.clone()));
+            weights.interleave_swiglu("ff.w1").unwrap();
+            assert_eq!(weights.fixed_bytes(), before);
+            for (key, buffer) in buffers {
+                assert!(
+                    Arc::ptr_eq(&buffer.0, &weights.tensors[key].buffer.0),
+                    "{key}"
+                );
+            }
+        };
+        interleave_in_place(&mut mixed);
 
         let mut region = Weights::load_concatenating_with_options(
             &file,
@@ -2286,9 +2298,7 @@ mod tests {
         )
         .unwrap();
         assert!(region.mapped.is_empty());
-        let before_region = crate::allocated_bytes();
-        region.interleave_swiglu("ff.w1").unwrap();
-        assert_eq!(crate::allocated_bytes(), before_region);
+        interleave_in_place(&mut region);
 
         assert_eq!(
             mixed.tensors["ff.w1.weight"].buffer.to_bytes().unwrap(),
