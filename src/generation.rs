@@ -1298,6 +1298,33 @@ impl<'a> SamplingStep<'a> {
         noise: &mut mmh3_core::random::NormalSampler,
         options: &HashMap<&str, &str>,
     ) -> Result<f64, Box<dyn Error>> {
+        self.video_with(latent, velocity, noise, |latent, height, width| {
+            enlarge_draft(options, latent, height, width)
+        })
+    }
+
+    /// Updates the video, consuming an optional preloaded latent upscaler on the draft boundary.
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    pub fn video_with_upscaler(
+        &self,
+        latent: &mut Tensor,
+        velocity: &[f32],
+        noise: &mut mmh3_core::random::NormalSampler,
+        options: &HashMap<&str, &str>,
+        ahead: Option<UpscalerAhead>,
+    ) -> Result<f64, Box<dyn Error>> {
+        self.video_with(latent, velocity, noise, |latent, height, width| {
+            enlarge_draft_with(options, latent, height, width, ahead)
+        })
+    }
+
+    fn video_with(
+        &self,
+        latent: &mut Tensor,
+        velocity: &[f32],
+        noise: &mut mmh3_core::random::NormalSampler,
+        enlarge: impl FnOnce(&Tensor, usize, usize) -> Result<Tensor, Box<dyn Error>>,
+    ) -> Result<f64, Box<dyn Error>> {
         if self.step + 1 != self.draft_steps {
             // The DWD refiner takes the final video features in place of a velocity.
             if !velocity.is_empty() {
@@ -1307,7 +1334,7 @@ impl<'a> SamplingStep<'a> {
         }
         let started = std::time::Instant::now();
         self.clean(latent, velocity)?;
-        self.restart(latent, noise, options)?;
+        self.restart_with(latent, noise, enlarge)?;
         Ok(started.elapsed().as_secs_f64())
     }
 
@@ -1330,14 +1357,110 @@ impl<'a> SamplingStep<'a> {
         noise: &mut mmh3_core::random::NormalSampler,
         options: &HashMap<&str, &str>,
     ) -> Result<(), Box<dyn Error>> {
+        self.restart_with(latent, noise, |latent, height, width| {
+            enlarge_draft(options, latent, height, width)
+        })
+    }
+
+    fn restart_with(
+        &self,
+        latent: &mut Tensor,
+        noise: &mut mmh3_core::random::NormalSampler,
+        enlarge: impl FnOnce(&Tensor, usize, usize) -> Result<Tensor, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
         if self.draft.spatial {
-            *latent = enlarge_draft(options, latent, 2 * latent.shape[2], 2 * latent.shape[3])?;
+            *latent = enlarge(latent, 2 * latent.shape[2], 2 * latent.shape[3])?;
         }
         let next = self.sigmas[self.step + 1];
         for value in &mut latent.data {
             *value = (1.0 - next) * *value + next * noise.sample();
         }
         Ok(())
+    }
+}
+
+/// A background thread preloading `--latent-upscaler` while a draft step runs on the GPU.
+#[cfg(any(feature = "cuda", feature = "metal"))]
+pub(crate) struct UpscalerAhead {
+    device: usize,
+    thread: Option<std::thread::JoinHandle<Option<crate::resident::LatentUpscaler>>>,
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+impl UpscalerAhead {
+    /// Starts reading `--latent-upscaler` on a background thread so the load overlaps sampling.
+    /// Returns `Ok(None)` when no upscaler is requested, the device does not support one, or the
+    /// thread cannot be spawned, leaving `enlarge_draft` to take the normal path.
+    pub fn start(
+        options: &HashMap<&str, &str>,
+        device: usize,
+        kept: bool,
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        #[cfg(feature = "cuda")]
+        use mmh3_cuda::latent_upscaler::CudaLatentUpscaler as LatentUpscaler;
+        #[cfg(feature = "metal")]
+        use mmh3_metal::latent_upscaler::MetalLatentUpscaler as LatentUpscaler;
+
+        let Some(path) =
+            crate::models::model_file(options, "latent-upscaler", &["latent_upscale_models"])?
+        else {
+            return Ok(None);
+        };
+        if !LatentUpscaler::supported() {
+            return Ok(None);
+        }
+        let thread = match std::thread::Builder::new()
+            .name("latent upscaler".to_owned())
+            .spawn(move || {
+                let result: Result<Option<crate::resident::LatentUpscaler>, Box<dyn Error>> =
+                    crate::resident::bind_device(device).and_then(|()| {
+                        let path = Path::new(&path);
+                        let file = SafeTensors::open(path)?;
+                        if kept {
+                            let key = file.local_identity();
+                            crate::resident::Table::new(device).with_room(|models| {
+                                models.latent_upscaler(path, key).map(|_| ())
+                            })?;
+                            Ok(None)
+                        } else {
+                            Ok(Some(LatentUpscaler::load(&file)?))
+                        }
+                    });
+                match result {
+                    Ok(upscaler) => upscaler,
+                    Err(error) => {
+                        eprintln!("warning: reading the latent upscaler during the steps: {error}");
+                        None
+                    }
+                }
+            }) {
+            Ok(thread) => thread,
+            Err(error) => {
+                eprintln!("warning: starting the latent upscaler preload thread: {error}");
+                return Ok(None);
+            }
+        };
+        Ok(Some(Self {
+            device,
+            thread: Some(thread),
+        }))
+    }
+
+    fn join(mut self) -> (usize, Option<crate::resident::LatentUpscaler>) {
+        let upscaler = self
+            .thread
+            .take()
+            .and_then(|thread| thread.join().ok().flatten());
+        (self.device, upscaler)
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+impl Drop for UpscalerAhead {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -1349,12 +1472,31 @@ pub fn enlarge_draft(
     height: usize,
     width: usize,
 ) -> Result<Tensor, Box<dyn Error>> {
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    return enlarge_draft_with(options, latent, height, width, None);
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    {
+        if options.contains_key("latent-upscaler") {
+            return Err("this build runs no latent upscaler".into());
+        }
+        println!("enlarged the draft bilinearly");
+        Ok(mmh3_core::dit::latent::resize_video(latent, height, width))
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn enlarge_draft_with(
+    options: &HashMap<&str, &str>,
+    latent: &Tensor,
+    height: usize,
+    width: usize,
+    ahead: Option<UpscalerAhead>,
+) -> Result<Tensor, Box<dyn Error>> {
     #[cfg(feature = "cuda")]
     use mmh3_cuda::latent_upscaler::CudaLatentUpscaler as LatentUpscaler;
     #[cfg(feature = "metal")]
     use mmh3_metal::latent_upscaler::MetalLatentUpscaler as LatentUpscaler;
 
-    #[cfg(any(feature = "cuda", feature = "metal"))]
     if let Some(path) =
         crate::models::model_file(options, "latent-upscaler", &["latent_upscale_models"])?
     {
@@ -1363,11 +1505,17 @@ pub fn enlarge_draft(
         }
         let path = Path::new(&path);
         let started = std::time::Instant::now();
+        let (table_device, preloaded) = match ahead {
+            Some(ahead) => ahead.join(),
+            None => (crate::resident::current_device(), None),
+        };
         // A process that keeps its models keeps the upscaler with them, in the table of the device
         // this run computes on.
-        let enlarged = if KEEPS_MODELS.load(std::sync::atomic::Ordering::Relaxed) {
+        let enlarged = if let Some(upscaler) = preloaded {
+            upscaler.upscale(latent)?
+        } else if KEEPS_MODELS.load(std::sync::atomic::Ordering::Relaxed) {
             let key = SafeTensors::open(path)?.local_identity();
-            crate::resident::Table::new(crate::resident::current_device())
+            crate::resident::Table::new(table_device)
                 .with_room(|models| Ok(models.latent_upscaler(path, key)?.upscale(latent)?))?
         } else {
             LatentUpscaler::load(&SafeTensors::open(path)?)?.upscale(latent)?
@@ -1377,10 +1525,6 @@ pub fn enlarge_draft(
             started.elapsed().as_secs_f64()
         );
         return Ok(enlarged);
-    }
-    #[cfg(not(any(feature = "cuda", feature = "metal")))]
-    if options.contains_key("latent-upscaler") {
-        return Err("this build runs no latent upscaler".into());
     }
     println!("enlarged the draft bilinearly");
     Ok(mmh3_core::dit::latent::resize_video(latent, height, width))
