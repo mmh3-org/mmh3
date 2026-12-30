@@ -133,6 +133,81 @@ priv fn check_submissions(d: h3gpu.Device, path: str, bytes: u64)
     }
 }
 
+priv fn check_pool_prepared(mut d: h3gpu.Device)
+    needs { std.sys.Fs, std.sys.Env, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("mmh3-pool-prepared")?
+    defer tmp.close_quiet()
+    let path = tmp.join("weights")?
+    // Two large (> READ_CHUNK) BF16 weights with a small BF16 convert_float between them.
+    let n = 4194306u64
+    let large = n * 2 // 8,388,612 B > 8 MiB READ_CHUNK
+    let small = 32u64 // 16 BF16 elements
+    let data = Vec.zeroed_u8(2 * large + small)
+    // First large tensor: element 0 = 1.0 (0x3f80), last element = 2.0 (0x4000)
+    data[0] = 0x80
+    data[1] = 0x3f
+    data[large - 2] = 0x00
+    data[large - 1] = 0x40
+    // Small middle tensor: 16 elements of 0.5 (0x3f00)
+    for i in 0..16u64 {
+        data[large + i * 2] = 0x00
+        data[large + i * 2 + 1] = 0x3f
+    }
+    // Second large tensor: element 0 = -1.0 (0xbf80), last element = 3.0 (0x4040)
+    let off2 = large + small
+    data[off2] = 0x80
+    data[off2 + 1] = 0xbf
+    data[off2 + large - 2] = 0x40
+    data[off2 + large - 1] = 0x40
+    std.sys.Fs.write(path, data)?
+
+    let kept = h3gpu.Weights.new(d, h3gpu.Files.new())
+    defer h3gpu.Weights.close(move kept)
+    let file = kept.files.add(path)?
+    let g = h3graph.Graph.new()
+    let w1 = g.bind(1, n, large, .Checkpoint { file, offset: 0, key: "lora.a.up" })?
+    let w1_h = g.bind(1, n, large, .Empty)?
+    g.run("scaled_half_weight", [w1, w1_h], [n.to_u32(), 2, (0.5f32).to_bits()], n, false)?
+    let mid = g.bind(1, 16, small, .Checkpoint { file, offset: large, key: "norm.weight" })?
+    let mid_f = g.empty(1, 16)?
+    g.run("convert_float", [mid, mid_f], [16, 2, 0], 16, false)?
+    let w2 = g.bind(1, n, large, .Checkpoint { file, offset: off2, key: "lora.b.up" })?
+    let w2_h = g.bind(1, n, large, .Empty)?
+    g.run("scaled_half_weight", [w2, w2_h], [n.to_u32(), 2, (2.0f32).to_bits()], n, false)?
+    let w1_f = g.empty(1, n)?
+    g.run("convert_float", [w1_h, w1_f], [n.to_u32(), 1, 0], n, false)?
+    let w2_f = g.empty(1, n)?
+    g.run("convert_float", [w2_h, w2_f], [n.to_u32(), 1, 0], n, false)?
+    let s1 = g.slice(w1_f, 0, 1, 0, 16)?
+    let s2 = g.slice(w2_f, 0, 1, 0, 16)?
+    let s3 = g.slice(w1_f, 0, 1, n - 16, 16)?
+    let s4 = g.slice(w2_f, 0, 1, n - 16, 16)?
+    let sum1 = g.add(g.add(s1, mid_f)?, s2)?
+    let sum2 = g.add(s3, s4)?
+    let out = g.add(sum1, sum2)?
+
+    let previous = d.budget
+    defer { d.budget = previous }
+    d.budget = 0
+    let expected = d.execute(kept.files, g, Map.new(), [out])?
+    let step1 = kept.execute(d, g, Map.new(), [out])?
+    assert step1 == expected
+    let retained_all = 2 * large + 64
+    let raw_all = 2 * large + small
+    assert kept.stats().0 == retained_all && kept.stats().1 == 0 && kept.stats().2 == raw_all
+    let step2 = kept.execute(d, g, Map.new(), [out])?
+    assert step2 == expected
+    assert kept.stats().0 == retained_all && kept.stats().1 == 3 && kept.stats().2 == raw_all
+
+    // Tighten budget so trim evicts prepared entries and one large weight runs uncached.
+    let plan = g.schedule([out])?
+    d.budget = plan.peak + large + 1024
+    let step3 = kept.execute(d, g, Map.new(), [out])?
+    assert step3 == expected
+    assert kept.stats().0 <= large + 1024
+    assert kept.stats().2 > raw_all
+}
+
 priv fn check_pool(d: h3gpu.Device) needs { std.sys.Fs, std.sys.Env, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader }
     fails { h3graph.Problem, std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("mmh3-reads")?
@@ -237,6 +312,55 @@ priv fn check_adjacent_graphs(mut d: h3gpu.Device)
     assert (try kept.decode(d,decoder,video,Map.new(),pixel)).is_err()
 }
 
+priv fn check_prepared(mut d: h3gpu.Device)
+    needs { std.sys.Fs, std.sys.Env, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("mmh3-prepared")?
+    defer tmp.close_quiet()
+    let path = tmp.join("weights")?
+    // 64x256 BF16 (32768 B) + 1x16 BF16 (32 B) + 1x16 BF16 (32 B) = 32832 B
+    let raw = Vec.with_capacity<u8>(32832)
+    for i in 0..16416u64 {
+        let bits: u16 = if i % 3 == 0 { 0x3f80 } else if i % 3 == 1 { 0xbf00 } else { 0x3e80 }
+        raw.push((bits & 0xff).to_u8())
+        raw.push((bits >> 8).to_u8())
+    }
+    std.sys.Fs.write(path, raw)?
+    let kept = h3gpu.Weights.new(d, h3gpu.Files.new())
+    defer h3gpu.Weights.close(move kept)
+    let file = kept.files.add(path)?
+    let g = h3graph.Graph.new()
+    // 1. rotate_pack_int8: 32768 B BF16 -> 16384 B INT8 + 256 B FP32 scales = 16640 B
+    let down = g.bind(64, 256, 32768, .Checkpoint { file, offset: 0, key: "lora.a.down" })?
+    let vals = g.bind(64, 256, 16384, .Empty)?
+    let sc = g.empty(64, 1)?
+    g.run("rotate_pack_int8", [down, vals, sc], [256, 2, 0], 64, true)?
+    let vals_f = g.empty(64, 256)?
+    g.run("convert_float", [vals, vals_f], [16384, 3, 0], 16384, false)?
+    let sc_out = g.unary(sc, 0, 1.0)?
+    // 2. scaled_half_weight: 32 B BF16 -> 32 B FP16
+    let up = g.bind(1, 16, 32, .Checkpoint { file, offset: 32768, key: "lora.a.up" })?
+    let up_h = g.bind(1, 16, 32, .Empty)?
+    g.run("scaled_half_weight", [up, up_h], [16, 2, (0.5f32).to_bits()], 16, false)?
+    let up_f = g.empty(1, 16)?
+    g.run("convert_float", [up_h, up_f], [16, 1, 0], 16, false)?
+    // 3. small convert_float: 32 B BF16 -> 64 B FP32
+    let vec = g.bind(1, 16, 32, .Checkpoint { file, offset: 32800, key: "norm.weight" })?
+    let vec_f = g.empty(1, 16)?
+    g.run("convert_float", [vec, vec_f], [16, 2, 0], 16, false)?
+    let vec_out = g.unary(vec_f, 0, 1.0)?
+
+    let expected = d.execute(kept.files, g, Map.new(), [vals_f, sc_out, up_f, vec_out])?
+    let step1 = kept.execute(d, g, Map.new(), [vals_f, sc_out, up_f, vec_out])?
+    assert step1 == expected
+    // Retained prepared bytes = 16640 + 32 + 64 = 16736 (almost half of 32832 raw bytes).
+    assert kept.stats().0 == 16736 && kept.stats().1 == 0 && kept.stats().2 == 32832
+    let step2 = kept.execute(d, g, Map.new(), [vals_f, sc_out, up_f, vec_out])?
+    assert step2 == expected
+    assert kept.stats().0 == 16736 && kept.stats().1 == 3 && kept.stats().2 == 32832
+    kept.forget(file, file + 1)
+    assert kept.held() == 0
+}
+
 priv fn check_encoder(mut d: h3gpu.Device)
     needs { std.sys.Fs, std.sys.Env, h3gpu.Disk, h3gpu.Gpu, h3gpu.Reader } fails { h3graph.Problem, std.sys.IoError } {
     let temp = std.r#test.TempDir.with_prefix("mmh3-language")?
@@ -304,6 +428,7 @@ pub fn main() fails { h3graph.Problem, std.sys.IoError } {
         assert values[0] == [52.0, -19.0, -19.0, -14.0]
         assert values[1] == [26.0, 7.0, -26.0, -7.0]
         check_adjacent_graphs(mut d)?
+        check_prepared(mut d)?
         check_encoder(mut d)?
         if h3gpu.Gpu.backend() == 1 {
             check_capacity(mut d,files)?
@@ -330,7 +455,10 @@ pub fn main() fails { h3graph.Problem, std.sys.IoError } {
                     lanes.close()
                     std.tasks.Task.join(move pool)
                 }
-                provide { h3gpu.Pooled(lanes) } { check_pool(d)? }
+                provide { h3gpu.Pooled(lanes) } {
+                    check_pool(d)?
+                    check_pool_prepared(mut d)?
+                }
             }
         }
         let stats = d.stats()
