@@ -707,6 +707,14 @@ impl Weights {
         self.loaded.borrow_mut().extend(tensors);
     }
 
+    /// A mapped slice is already counted in the whole file. A region view owns
+    /// its prefix as well as its values, even when only the values are visible.
+    pub(crate) fn region_reservation(&self, name: &str) -> Option<usize> {
+        let loaded = self.loaded.borrow();
+        let allocation = &loaded.get(name)?.weight.buffer.0;
+        allocation.mapped.is_none().then_some(allocation.reserved)
+    }
+
     pub(crate) fn unload_unit<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
         let mut loaded = self.loaded.borrow_mut();
         for name in names {

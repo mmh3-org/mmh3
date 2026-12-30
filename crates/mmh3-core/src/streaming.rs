@@ -9,13 +9,13 @@
 //! are the same on every backend, so they live here. How the bytes reach the device, and how a
 //! backend knows that a region is free again, are its own business.
 
-use crate::direct_file::{DIRECT_ALIGNMENT, DirectFile};
+use crate::direct_file::{DIRECT_ALIGNMENT, DirectFile, PAGE};
 use crate::safetensors::{DType, SafeTensors, TensorInfo};
 use std::alloc::{Layout, alloc, dealloc};
 use std::io;
 use std::path::PathBuf;
 
-/// Tensors of a unit start at multiples of this, which every kernel's vector loads accept.
+/// Default alignment for tensor allocations, sufficient for each kernel's vector loads.
 pub const UNIT_ALIGNMENT: usize = 256;
 
 /// Bytes a reader holds between the file and the unit, for a file that takes only aligned reads.
@@ -27,6 +27,8 @@ const DEFAULT_READ_THREADS: usize = 8;
 const READ_BYTES: usize = 16 << 20;
 /// Pieces closer than this are read in one pass rather than seeking over the gap.
 const MERGE_GAP: u64 = 4 << 20;
+// Avoid two extra reads for tensors too small to pollute the page cache.
+const PAGE_BIAS_MIN_BYTES: usize = 1 << 20;
 
 /// The bytes of one tensor, or of one part of a tensor, in a checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,7 +91,7 @@ pub struct Unit {
     pub name: String,
     tensors: Vec<UnitTensor>,
     bytes: usize,
-    /// What the tensors' offsets and the region's size are multiples of.
+    /// The alignment of each tensor's allocation, before any page offset for its values.
     alignment: usize,
 }
 
@@ -98,11 +100,10 @@ impl Unit {
         Self::aligned(name, UNIT_ALIGNMENT)
     }
 
-    /// A unit whose tensors start at multiples of `alignment`, a multiple of `UNIT_ALIGNMENT`,
-    /// such as a page, so that a backend can hand each tensor to the device where it lies.
+    /// Align allocations to a multiple of `UNIT_ALIGNMENT`, such as a device page.
     pub fn aligned(name: &str, alignment: usize) -> Self {
         assert!(
-            alignment.is_multiple_of(UNIT_ALIGNMENT),
+            alignment != 0 && alignment.is_multiple_of(UNIT_ALIGNMENT),
             "{name}: an alignment of {alignment} bytes"
         );
         Unit {
@@ -117,6 +118,14 @@ impl Unit {
         &self.tensors
     }
 
+    /// Each allocation's start and the tensor it holds. A prefix before the tensor
+    /// can align its reads without changing the alignment of the allocation.
+    pub fn allocations(&self) -> impl Iterator<Item = (usize, &UnitTensor)> {
+        self.tensors
+            .iter()
+            .map(|t| (t.offset - t.offset % self.alignment, t))
+    }
+
     pub fn get(&self, name: &str) -> Option<&UnitTensor> {
         self.tensors.iter().find(|tensor| tensor.name == name)
     }
@@ -124,6 +133,31 @@ impl Unit {
     /// Bytes of the unit's region.
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// A compact copy of the selected allocations. Keep any padding within each
+    /// allocation so omitting a mapped tensor cannot misalign another one's reads.
+    pub fn subset(&self, mut include: impl FnMut(&UnitTensor) -> bool) -> Self {
+        let mut subset = Self::aligned(&self.name, self.alignment);
+        subset.tensors = self
+            .tensors
+            .iter()
+            .filter(|t| include(t))
+            .cloned()
+            .collect();
+        subset.lay_out();
+        subset
+    }
+
+    /// Match each eligible tensor's file position within a page, subject to the
+    /// device's alignment for its type. Apply after inserting or replacing tensors.
+    pub fn align_file_pages(&mut self, required: impl Fn(DType) -> usize) {
+        if self.alignment == PAGE {
+            for tensor in &mut self.tensors {
+                tensor.offset = page_offset(tensor, required(tensor.dtype));
+            }
+            self.lay_out();
+        }
     }
 
     /// Adds a tensor, or replaces the one of the same name, and lays the unit out again.
@@ -153,13 +187,63 @@ impl Unit {
             Some(kept) => *kept = tensor,
             None => self.tensors.push(tensor),
         }
+        self.lay_out();
+    }
+
+    fn lay_out(&mut self) {
+        let alignment = self.alignment;
         let mut offset = 0;
         for tensor in &mut self.tensors {
-            tensor.offset = offset;
-            offset = (offset + tensor.bytes()).next_multiple_of(self.alignment);
+            tensor.offset = offset + tensor.offset % alignment;
+            offset = (tensor.offset + tensor.bytes()).next_multiple_of(alignment);
         }
         self.bytes = offset;
     }
+}
+
+// Darwin may cache the rest of a large F_NOCACHE read if either end is unaligned.
+// Separate the two partial pages so the body can go straight into the destination.
+fn page_body(
+    offset: u64,
+    address: usize,
+    len: usize,
+    chunk: usize,
+    page: Option<usize>,
+) -> std::ops::Range<usize> {
+    let Some(page) = page else { return 0..len };
+    if address % page != offset as usize % page || !chunk.is_multiple_of(page) {
+        return 0..len;
+    }
+    let start = address.wrapping_neg() % page;
+    let body = len.saturating_sub(start) / page * page;
+    if body == 0 {
+        0..len
+    } else {
+        start..start + body
+    }
+}
+
+fn page_offset(tensor: &UnitTensor, alignment: usize) -> usize {
+    if tensor.arrangement != Arrangement::Contiguous || tensor.bytes() < PAGE_BIAS_MIN_BYTES {
+        return 0;
+    }
+    if !alignment.is_power_of_two() || alignment > PAGE {
+        return 0;
+    }
+    // A joined matrix can use this layout only when every piece lands at its file offset
+    // modulo a page. All pieces of the tensor still share one contiguous device view.
+    let bias = tensor.pieces[0].offset as usize % PAGE;
+    if !bias.is_multiple_of(alignment) {
+        return 0;
+    }
+    let mut offset = bias;
+    for piece in &tensor.pieces {
+        if piece.bytes == 0 || piece.offset as usize % PAGE != offset {
+            return 0;
+        }
+        offset = (offset + piece.bytes % PAGE) % PAGE;
+    }
+    bias
 }
 
 /// The checkpoints the pieces of a model's units come from.
@@ -362,6 +446,7 @@ impl UnitReader {
 
         // The runs never overlap in the unit, so each takes its own part of the destination.
         runs.sort_by_key(|run| run.2);
+        let page = crate::direct_file::page_aligned_reads();
         let mut reads = Vec::new();
         let mut rest = destination;
         let mut start = 0;
@@ -370,8 +455,17 @@ impl UnitReader {
             let (place, tail) = tail.split_at_mut(bytes);
             rest = tail;
             start = target + bytes;
-            for (index, chunk) in place.chunks_mut(read_bytes).enumerate() {
-                reads.push((file, offset + (index * read_bytes) as u64, chunk));
+            let body = page_body(offset, place.as_ptr() as usize, bytes, read_bytes, page);
+            let (head, rest) = place.split_at_mut(body.start);
+            let (middle, tail) = rest.split_at_mut(body.len());
+            let mut at = offset;
+            for chunk in [head, middle, tail]
+                .into_iter()
+                .flat_map(|part| part.chunks_mut(read_bytes))
+            {
+                let length = chunk.len();
+                reads.push((file, at, chunk));
+                at += length as u64;
             }
         }
         // Taken from the end, so the files are read from their starts.
@@ -772,5 +866,162 @@ mod tests {
         let mut first: Vec<usize> = order[..6].to_vec();
         first.sort_unstable();
         assert!(first.windows(2).all(|pair| pair[1] - pair[0] >= 4));
+    }
+
+    #[test]
+    fn only_matching_pages_split_into_edges_and_an_aligned_body() {
+        let n = 3 * PAGE + 1;
+        let body = |at, to, len| page_body(at, to, len, READ_BYTES, Some(PAGE));
+        assert_eq!(body(0, PAGE, n), 0..3 * PAGE);
+        assert_eq!(body(8, PAGE + 8, n), PAGE - 8..3 * PAGE - 8);
+        assert_eq!(body(8, 8, PAGE), 0..PAGE);
+        assert_eq!(body(8, 0, n), 0..n);
+        assert_eq!(page_body(8, 8, n, PAGE - 1, Some(PAGE)), 0..n);
+        assert_eq!(page_body(8, 8, n, READ_BYTES, None), 0..n);
+    }
+
+    #[test]
+    fn page_biased_reads_cover_non_page_offsets_with_edges() {
+        const BIAS: usize = 8536;
+        let path = std::env::temp_dir().join(format!("mmh3-file-pages-{}", std::process::id()));
+        let bytes = PAGE_BIAS_MIN_BYTES + 2 * PAGE + 123;
+        let file_offset = 3 * PAGE + BIAS;
+        let end = file_offset + bytes;
+        let contents: Vec<u8> = (0..end.next_multiple_of(PAGE))
+            .map(|index| (index * 37 + index / 251) as u8)
+            .collect();
+        let mut input = std::fs::File::create_new(&path).unwrap();
+        std::io::Write::write_all(&mut input, &contents).unwrap();
+        let files = Files {
+            paths: vec![path.clone()],
+            identities: vec![crate::mapped_file::identity_of(&input.metadata().unwrap())],
+        };
+        let mut reader = UnitReader::new(&files).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut unit = Unit::aligned("layer", PAGE);
+        unit.insert(
+            "big",
+            DType::U8,
+            vec![bytes],
+            vec![Piece {
+                file: 0,
+                offset: file_offset as u64,
+                bytes,
+            }],
+            Arrangement::Contiguous,
+        );
+        unit.align_file_pages(|_| 8);
+        let tensor = unit.get("big").unwrap();
+        assert_eq!(tensor.offset, BIAS);
+        assert_eq!(unit.bytes(), (BIAS + bytes).next_multiple_of(PAGE));
+        let mut storage = vec![0; unit.bytes() + PAGE];
+        let start = storage.as_ptr().addr().wrapping_neg() % PAGE;
+        for shift in [0, 1] {
+            let at = start + shift;
+            let out = &mut storage[at..at + unit.bytes()];
+            out.fill(0);
+            reader.read(&unit, out).unwrap();
+            assert_eq!(&out[BIAS..BIAS + bytes], &contents[file_offset..end]);
+        }
+        input.set_len((end / PAGE * PAGE) as u64).unwrap();
+        let error = reader.read(&unit, &mut storage[start..]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn contiguous_pieces_must_agree_on_the_page_offset() {
+        const BIAS: usize = 8536;
+        const BIG: usize = PAGE_BIAS_MIN_BYTES;
+        let mut unit = Unit::aligned("layer", PAGE);
+        let piece = |offset, bytes| Piece {
+            file: 0,
+            offset,
+            bytes,
+        };
+        let add = |unit: &mut Unit, name, pieces: Vec<Piece>, order| {
+            let bytes = pieces.iter().map(|p| p.bytes).sum();
+            unit.insert(name, DType::I8, vec![bytes], pieces, order);
+        };
+        let contiguous = Arrangement::Contiguous;
+        let joined = vec![piece(BIAS as u64, BIG), piece((BIAS + 3 * BIG) as u64, BIG)];
+        add(&mut unit, "joined", joined.clone(), contiguous);
+        add(
+            &mut unit,
+            "uneven",
+            vec![joined[0].clone(), piece(0, BIG)],
+            contiguous,
+        );
+        add(&mut unit, "odd", vec![piece(1, BIG)], contiguous);
+        add(&mut unit, "small", vec![piece(8, 12)], contiguous);
+        add(
+            &mut unit,
+            "split",
+            joined,
+            Arrangement::InterleavedHalves {
+                row_bytes: 32,
+                group: 8,
+            },
+        );
+        unit.align_file_pages(|_| 8);
+        assert_eq!(unit.get("joined").unwrap().offset, BIAS);
+        let mut next = 0;
+        for (base, tensor) in unit.allocations() {
+            assert_eq!(base, next);
+            next = (tensor.offset + tensor.bytes()).next_multiple_of(PAGE);
+        }
+        assert_eq!(next, unit.bytes());
+        for name in ["uneven", "odd", "small", "split"] {
+            assert_eq!(unit.get(name).unwrap().offset % PAGE, 0, "{name}");
+        }
+        add(&mut unit, "odd", vec![piece(8, BIG)], contiguous);
+        unit.align_file_pages(|_| 8);
+        assert_eq!(unit.get("joined").unwrap().offset, BIAS);
+        assert_eq!(unit.get("odd").unwrap().offset % PAGE, 8);
+    }
+
+    #[test]
+    fn page_alignment_policy_is_typed_and_survives_layout_changes() {
+        const BIG: usize = PAGE_BIAS_MIN_BYTES;
+        let permitted = |dtype: DType| match dtype {
+            DType::I8 => 1,
+            DType::F32 => 8,
+            DType::BF16 => 3,
+            _ => 0,
+        };
+        let piece = |bias: usize| Piece {
+            file: 0,
+            offset: (3 * PAGE + bias) as u64,
+            bytes: BIG,
+        };
+        let add = |unit: &mut Unit, name: &str, dtype: DType, bias: usize| {
+            unit.insert(
+                name,
+                dtype,
+                vec![BIG],
+                vec![piece(bias)],
+                Arrangement::Contiguous,
+            );
+        };
+        let mut unit = Unit::aligned("layer", PAGE);
+        add(&mut unit, "i8", DType::I8, 5);
+        add(&mut unit, "f32", DType::F32, 5);
+        add(&mut unit, "bf16", DType::BF16, 8);
+        add(&mut unit, "u8", DType::U8, 8);
+        unit.align_file_pages(permitted);
+        for (name, bias) in [("i8", 5), ("f32", 0), ("bf16", 0), ("u8", 0)] {
+            assert_eq!(unit.get(name).unwrap().offset % PAGE, bias, "{name}");
+        }
+        let subset = unit.subset(|t| t.name == "i8");
+        assert_eq!(subset.get("i8").unwrap().offset % PAGE, 5);
+        add(&mut unit, "i8", DType::I8, 7);
+        unit.align_file_pages(permitted);
+        assert_eq!(unit.get("i8").unwrap().offset % PAGE, 7);
+        add(&mut unit, "i8", DType::F32, 8);
+        unit.align_file_pages(permitted);
+        assert_eq!(unit.get("i8").unwrap().offset % PAGE, 8);
+        let mut smaller = Unit::aligned("smaller", 4096);
+        add(&mut smaller, "i8", DType::I8, 5);
+        smaller.align_file_pages(permitted);
+        assert_eq!(smaller.get("i8").unwrap().offset, 0);
     }
 }

@@ -75,10 +75,15 @@ fn advise_parts(hints: &[MappedHint]) {
     }
 }
 
-/// A unit laid out so that each of its tensors starts on a page, where a buffer can be made over
-/// it.
+/// Metal can wrap an allocation directly when it starts on a page boundary.
 pub(crate) fn unit(name: &str) -> Unit {
     Unit::aligned(name, PAGE)
+}
+
+fn align_reads(unit: &mut Unit) {
+    if mmh3_core::direct_file::page_aligned_reads().is_some() {
+        unit.align_file_pages(crate::mapped::required_alignment);
+    }
 }
 
 /// Whether `bytes` more fit in the GPU's share of memory beside the headroom.
@@ -299,10 +304,13 @@ impl Stream {
     pub(crate) fn new(
         what: &'static str,
         files: Files,
-        units: Vec<Unit>,
+        mut units: Vec<Unit>,
         give_up: Vec<usize>,
     ) -> Self {
         assert_eq!(give_up.len(), units.len(), "every unit has a place to go");
+        for unit in &mut units {
+            align_reads(unit);
+        }
         Stream {
             what,
             files,
@@ -356,6 +364,7 @@ impl Stream {
             vec![piece],
             Arrangement::Contiguous,
         );
+        align_reads(&mut self.units[index]);
     }
 
     pub(crate) fn select_rows(
@@ -383,12 +392,13 @@ impl Stream {
                     copy_tensor(&mut projection, tensor);
                 }
             }
-            if projection.bytes() == 0 || projection.bytes() == block.bytes() {
+            if projection.bytes() == 0 || projection.tensors().len() == block.tensors().len() {
                 return Err(Error::new(format!(
                     "{}: expected a projection and block weights",
                     block.name
                 )));
             }
+            align_reads(&mut projection);
             extra.push(projection);
         }
         if let Some(plan) = &mut self.projections {
@@ -399,11 +409,7 @@ impl Stream {
         } else {
             let full = self.units.split_off(first);
             for block in &full {
-                let mut rest = unit(&block.name);
-                for tensor in block.tensors().iter().filter(|t| !applies(t)) {
-                    copy_tensor(&mut rest, tensor);
-                }
-                self.units.push(rest);
+                self.units.push(block.subset(|t| !applies(t)));
             }
             let joined = self.loaded[first..].to_vec();
             let joined_sliced = self.sliced[first..].to_vec();
@@ -517,18 +523,27 @@ impl Stream {
 
     /// Bytes of `Region` storage held by or still needed for unit `index`, assuming existing
     /// mappings plus an optional `candidate` `(file_index, file_len)`.
-    fn non_mapped_unit_bytes(&self, index: usize, candidate: Option<(usize, usize)>) -> usize {
+    fn non_mapped_unit_bytes(
+        &self,
+        weights: &Weights,
+        index: usize,
+        candidate: Option<(usize, usize)>,
+    ) -> usize {
         let Some(unit) = self.charged(index) else {
             return 0;
         };
-        if self.loaded[index] && !self.sliced[index] {
-            return unit.bytes();
+        // A mapping added after a unit was loaded cannot replace its existing buffers.
+        if self.loaded[index] {
+            return unit
+                .tensors()
+                .iter()
+                .filter_map(|t| weights.region_reservation(&t.name))
+                .map(|bytes| bytes.next_multiple_of(PAGE))
+                .sum();
         }
-        let mut fallback = crate::streaming::unit(&unit.name);
-        for tensor in unit.tensors() {
-            let covered_by_existing = self.mapped_tensor(tensor).is_some();
-            let covered_by_candidate = !self.loaded[index]
-                && candidate.is_some_and(|(file_idx, file_len)| {
+        unit.subset(|tensor| {
+            self.mapped_tensor(tensor).is_none()
+                && !candidate.is_some_and(|(file_idx, file_len)| {
                     tensor_can_map(
                         tensor.dtype,
                         tensor.arrangement,
@@ -537,12 +552,9 @@ impl Stream {
                         file_len,
                     )
                     .is_some()
-                });
-            if !covered_by_existing && !covered_by_candidate {
-                copy_tensor(&mut fallback, tensor);
-            }
-        }
-        fallback.bytes()
+                })
+        })
+        .bytes()
     }
 
     fn prepare_mapped(&mut self, weights: &Weights, room: usize) {
@@ -562,7 +574,7 @@ impl Stream {
             .sum();
         if already_mapped > 0 {
             let non_mapped: usize = (0..self.units.len())
-                .map(|i| self.non_mapped_unit_bytes(i, None))
+                .map(|i| self.non_mapped_unit_bytes(weights, i, None))
                 .sum();
             if already_mapped.saturating_add(non_mapped) > room {
                 self.drop_mapped(weights);
@@ -596,7 +608,7 @@ impl Stream {
                 continue;
             }
             let non_mapped: usize = (0..self.units.len())
-                .map(|i| self.non_mapped_unit_bytes(i, Some((file_idx, file_len))))
+                .map(|i| self.non_mapped_unit_bytes(weights, i, Some((file_idx, file_len))))
                 .sum();
             let other = already_mapped.saturating_add(non_mapped);
             if !should_map_file(MappingDecisionInput {
@@ -632,10 +644,8 @@ impl Stream {
             return Ok(None);
         }
         let unit = &self.units[index];
-        let mut fallback = crate::streaming::unit(&unit.name);
         let mut hints = Vec::new();
-        let mut any_mapped = false;
-        for tensor in unit.tensors() {
+        let fallback = unit.subset(|tensor| {
             if let Some(MappedTensor {
                 buffer,
                 file,
@@ -643,7 +653,6 @@ impl Stream {
                 bytes,
             }) = self.mapped_tensor(tensor)
             {
-                any_mapped = true;
                 if let Some((_, part)) = buffer.part_containing(offset, bytes)
                     && let Some(range) = claim_advice(advised, file, part, buffer.bytes())
                 {
@@ -652,11 +661,12 @@ impl Stream {
                         range,
                     });
                 }
+                false
             } else {
-                copy_tensor(&mut fallback, tensor);
+                true
             }
-        }
-        if !any_mapped {
+        });
+        if fallback.tensors().len() == unit.tensors().len() {
             return Ok(None);
         }
         let fallback = if fallback.tensors().is_empty() {
@@ -784,14 +794,17 @@ impl Stream {
         region: &Arc<Region>,
         rows: Option<[Range<usize>; 3]>,
     ) -> Result<Vec<(String, Loaded)>> {
-        unit.tensors()
-            .iter()
-            .map(|tensor| {
+        unit.allocations()
+            .map(|(base, tensor)| {
+                let (offset, bytes) = (tensor.offset - base, tensor.bytes());
+                let buffer = weights
+                    .device
+                    .wrap_view(region, base, offset, bytes, tensor.dtype)?;
                 Ok((
                     tensor.name.clone(),
                     Loaded {
                         weight: Weight {
-                            buffer: weights.device.wrap(region, tensor.offset, tensor.bytes())?,
+                            buffer,
                             shape: tensor.shape.clone(),
                             dtype: tensor.dtype,
                         },
@@ -836,6 +849,25 @@ impl Stream {
         Ok(())
     }
 
+    fn held_bytes(&self, weights: &Weights) -> usize {
+        let mappings: usize = self
+            .mapped
+            .iter()
+            .flatten()
+            .map(|file| file.aligned_bytes())
+            .sum();
+        let regions: usize = self
+            .loaded
+            .iter()
+            .enumerate()
+            .filter(|&(_, loaded)| *loaded)
+            .filter_map(|(index, _)| self.charged(index))
+            .flat_map(Unit::tensors)
+            .filter_map(|tensor| weights.region_reservation(&tensor.name))
+            .sum();
+        mappings.saturating_add(regions)
+    }
+
     fn plan(
         &mut self,
         weights: &Weights,
@@ -846,32 +878,7 @@ impl Stream {
         weights.device.synchronize()?;
         self.start()?;
         let room = if self.keeps {
-            // Mapped files reserve their whole aligned length in `ALLOCATED` and `currentAllocatedSize`.
-            // Count them once alongside non-mapped Region tensor bytes.
-            let mapped_held: usize = self
-                .mapped
-                .iter()
-                .flatten()
-                .map(|mf| mf.aligned_bytes())
-                .sum();
-            let region_held: usize = self
-                .loaded
-                .iter()
-                .zip(&self.sliced)
-                .enumerate()
-                .filter(|&(_, (&loaded, _))| loaded)
-                .filter_map(|(i, (_, &sliced))| {
-                    let unit = self.charged(i)?;
-                    Some(
-                        unit.tensors()
-                            .iter()
-                            .filter(|t| !sliced || self.mapped_tensor(t).is_none())
-                            .map(UnitTensor::bytes)
-                            .sum::<usize>(),
-                    )
-                })
-                .sum();
-            let held = mapped_held.saturating_add(region_held);
+            let held = self.held_bytes(weights);
             let total = self.total();
             loop {
                 let (free, budget) = memory_budget()?;
@@ -1452,6 +1459,168 @@ mod tests {
         assert!(stream.loaded[count - 1]);
     }
 
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn mixed_and_unmapped_units_keep_the_page_bias_in_their_budget() {
+        const MIB: usize = 1 << 20;
+        let path = std::env::temp_dir().join(format!(
+            "mmh3-region-budget-{}.safetensors",
+            std::process::id()
+        ));
+        let output = std::fs::File::create_new(&path).unwrap();
+        let _guard = TempFile(path.clone());
+        let values = vec![1.5; MIB / 4];
+        mmh3_core::safetensors::write_f32_with(
+            || Ok(output),
+            &[
+                ("mapped", &[MIB / 2], &vec![2.0; MIB / 2]),
+                ("joined", &[MIB / 4], &values),
+            ],
+            &[],
+        )
+        .unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+        let mut files = Files::default();
+        let mut mixed = unit("both");
+        for info in file.tensors() {
+            let mut piece = files.piece(&file, info);
+            let pieces = if info.name == "joined" {
+                piece.bytes /= 2;
+                let mut second = piece.clone();
+                second.offset += piece.bytes as u64;
+                vec![piece, second]
+            } else {
+                vec![piece]
+            };
+            mixed.insert(
+                &info.name,
+                info.dtype,
+                info.shape.clone(),
+                pieces,
+                Arrangement::Contiguous,
+            );
+        }
+        mixed.align_file_pages(crate::mapped::required_alignment);
+        let mapped = mixed.subset(|t| t.name == "mapped");
+        let joined = mixed.subset(|t| t.name == "joined");
+        let bias = file.file_offset(file.get("joined").unwrap()) as usize % PAGE;
+        assert!(bias > 0);
+        assert_eq!(joined.get("joined").unwrap().offset, bias);
+        assert_eq!(joined.bytes(), MIB + PAGE);
+        let aligned = file.mapped_bytes().len().next_multiple_of(PAGE);
+        let budget = aligned + joined.bytes();
+        for units in [vec![mapped, joined], vec![mixed]] {
+            let weights = Weights::load_selected(&file, "", |_| false).unwrap();
+            let count = units.len();
+            let mut stream = Stream::new("blocks", files.clone(), units, (0..count).collect());
+            stream.min_mapped_bytes = 1;
+            stream.kept.fill(true);
+            stream.prepare_mapped(&weights, budget - 1);
+            assert!(stream.mapped.iter().all(Option::is_none));
+            stream.prepare_mapped(&weights, budget);
+            assert!(stream.mapped[0].is_some());
+            {
+                let mut pass = stream.pass(&weights, 0..count).unwrap();
+                for index in 0..count {
+                    pass.enter(index).unwrap();
+                    pass.leave();
+                }
+            }
+            assert_eq!(weights.array("joined").unwrap().to_f32().unwrap(), values);
+            let held = stream.held_bytes(&weights);
+            assert_eq!(held, aligned + MIB + bias);
+            let (room, _) = rank_room(PAGE - bias, held, budget, None);
+            assert_eq!(room, budget);
+            stream.prepare_mapped(&weights, room);
+            assert!(stream.mapped[0].is_some());
+            assert!(stream.loaded.iter().all(|&loaded| loaded));
+        }
+    }
+
+    #[test]
+    fn page_alignment_follows_direct_reads_and_survives_projection_and_rest_rebuilds() {
+        use mmh3_core::safetensors::DType;
+
+        const MIB: usize = 1 << 20;
+        const BIAS: usize = 8536;
+        let piece = |offset: usize, bytes: usize| Piece {
+            file: 0,
+            offset: offset as u64,
+            bytes,
+        };
+        let mut block = unit("block");
+        block.insert(
+            "norm",
+            DType::I8,
+            vec![16],
+            vec![piece(8, 16)],
+            Arrangement::Contiguous,
+        );
+        block.insert(
+            "rest",
+            DType::I8,
+            vec![MIB],
+            vec![piece(4 * PAGE + 16, MIB)],
+            Arrangement::Contiguous,
+        );
+        block.insert(
+            "projection",
+            DType::I8,
+            vec![2048, 1024],
+            vec![piece(3 * PAGE + BIAS, 2 * MIB)],
+            Arrangement::Contiguous,
+        );
+        assert_eq!(block.get("projection").unwrap().offset % PAGE, 0);
+        let mut stream = Stream::new("blocks", Files::default(), vec![block], vec![0]);
+        let direct = mmh3_core::direct_file::page_aligned_reads().is_some();
+        let bias = if direct { BIAS } else { 0 };
+        let rest = if direct { 16 } else { 0 };
+        assert_eq!(
+            stream.units[0].get("projection").unwrap().offset % PAGE,
+            bias
+        );
+        assert_eq!(stream.units[0].get("rest").unwrap().offset % PAGE, rest);
+        let file = SafeTensors::open(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/dit_tiny.safetensors"
+        )))
+        .unwrap();
+        let weights = Weights::load_selected(&file, "", |_| false).unwrap();
+        stream
+            .select_rows(&weights, 0, Some([0..512, 512..1024, 1024..2048]), |t| {
+                t.name == "projection"
+            })
+            .unwrap();
+        assert_eq!(stream.units.len(), 2);
+        assert_eq!(
+            stream.units[1].get("projection").unwrap().offset % PAGE,
+            bias
+        );
+        assert_eq!(
+            stream.units[1].bytes(),
+            (bias + 2 * MIB).next_multiple_of(PAGE)
+        );
+        assert_eq!(stream.units[0].get("rest").unwrap().offset % PAGE, rest);
+        assert_eq!(stream.units[0].get("norm").unwrap().offset % PAGE, 0);
+        stream
+            .select_rows(&weights, 0, Some([0..512, 600..1024, 1024..2048]), |t| {
+                t.name == "projection"
+            })
+            .unwrap();
+        assert_eq!(stream.units[1].get("projection").unwrap().offset % PAGE, 0);
+        assert_eq!(
+            stream.units[1].bytes(),
+            (1960 * 1024usize).next_multiple_of(PAGE)
+        );
+        assert_eq!(stream.units[0].get("rest").unwrap().offset % PAGE, rest);
+    }
+
     #[test]
     fn mapped_stream_slices_aligned_and_falls_back_for_unaligned_and_drops_on_eviction() {
         use std::io::Write;
@@ -1469,12 +1638,6 @@ mod tests {
             "mmh3-metal-mixed-align-{}.safetensors",
             std::process::id()
         ));
-        struct TempFile(std::path::PathBuf);
-        impl Drop for TempFile {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
         let _guard = TempFile(path.clone());
         // Build header padded to a multiple of 4 so data_offset % 4 == 0.
         let make_header = |pad_len: usize| {

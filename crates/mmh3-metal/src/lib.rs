@@ -21,6 +21,7 @@ pub mod veda;
 pub mod video_encoder;
 pub mod vision;
 
+pub(crate) use mmh3_core::direct_file::PAGE;
 use mmh3_core::safetensors::{SafeTensors, TensorInfo};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
@@ -274,9 +275,6 @@ fn reserve(bytes: usize) -> Result<()> {
             ))
         })
 }
-
-/// The pages of Apple silicon, which a buffer over host memory starts on and spans whole.
-pub(crate) const PAGE: usize = 16 << 10;
 
 /// Host memory the GPU reads where it lies, through the buffers `Device::wrap` makes over it.
 /// It is whole pages, and it counts against the device only while a buffer is over it.
@@ -561,6 +559,45 @@ impl Device {
             mapped: None,
             device: self.clone(),
         })))
+    }
+
+    /// The device takes aligned allocations. Expose only the tensor after any padding
+    /// used to align the reads, while accounting for the entire allocation.
+    pub(crate) fn wrap_view(
+        &self,
+        region: &Arc<Region>,
+        base: usize,
+        bias: usize,
+        bytes: usize,
+        dtype: mmh3_core::safetensors::DType,
+    ) -> Result<Buffer> {
+        if bias == 0 {
+            return self.wrap(region, base, bytes);
+        }
+        if bias >= PAGE
+            || !bias.is_multiple_of(crate::mapped::required_alignment(dtype))
+            || bytes == 0
+            || bytes > region.bytes.saturating_sub(bias)
+        {
+            return Err(Error::new(format!(
+                "invalid view of {bytes} bytes after {bias} bytes of padding"
+            )));
+        }
+        let mut buffer = self.wrap(region, base, bias + bytes)?;
+        let allocation = Arc::get_mut(&mut buffer.0).expect("a newly wrapped buffer has one owner");
+        // SAFETY: `allocation` owns a live native buffer over whole pages of `region` spanning
+        // `bias + bytes`, so the slice is inside it. The native call returns a retained SubBuffer
+        // that retains its parent MTLBuffer, or null with the error set.
+        let view =
+            NonNull::new(unsafe { mmh3_metal_slice(allocation.pointer.as_ptr(), bias, bytes) })
+                .ok_or_else(native_error)?;
+        let parent = std::mem::replace(&mut allocation.pointer, view);
+        // SAFETY: `mmh3_metal_wrap` retained the parent once, and `parent` is no longer owned by
+        // `allocation`; the view keeps the MTLBuffer alive.
+        unsafe { mmh3_metal_free(self.0.0.as_ptr(), parent.as_ptr()) };
+        allocation.bytes = bytes;
+        allocation.read_only = true;
+        Ok(buffer)
     }
 
     /// Wraps an entire read-only memory-mapped `SafeTensors` checkpoint, reserving the
@@ -1130,5 +1167,87 @@ mod tests {
             f.sync_data().unwrap();
         }
         assert!(mapped2.check_open_version().is_err());
+    }
+
+    #[test]
+    fn biased_views_are_read_only_and_keep_their_region_alive() {
+        use mmh3_core::safetensors::DType;
+
+        let device = Device::new().unwrap();
+        let mut region = Region::new(2 * PAGE).unwrap();
+        let pattern: Vec<u8> = (0..2 * PAGE).map(|index| (index * 29 + 7) as u8).collect();
+        Region::bytes_mut(&mut region)
+            .unwrap()
+            .copy_from_slice(&pattern);
+        let (offset, bytes) = (5, PAGE + 100);
+        let bias = offset % PAGE;
+        assert!(device.wrap(&region, offset, bytes).is_err());
+        let view = device
+            .wrap_view(&region, 0, bias, bytes, DType::I8)
+            .unwrap();
+        assert!(view.0.read_only);
+        assert_eq!(view.0.bytes, bytes);
+        assert_eq!(view.0.reserved, bias + bytes);
+        assert!(!Region::unused(&region), "a live view retains its region");
+        let expected = &pattern[offset..offset + bytes];
+        assert_eq!(view.to_bytes().unwrap(), expected);
+        let values =
+            super::ops::convert(&device, &view, 1, bytes, mmh3_core::safetensors::DType::I8)
+                .unwrap()
+                .to_f32()
+                .unwrap();
+        assert!(
+            values
+                .iter()
+                .zip(expected)
+                .all(|(&value, &byte)| value == (byte as i8) as f32)
+        );
+        let out = device.alloc(bytes, None).unwrap();
+        out.copy_range(&view, 0, 0, bytes).unwrap();
+        assert!(view.copy_range(&out, 0, 0, 4).is_err());
+        device.synchronize().unwrap();
+        assert_eq!(out.to_bytes().unwrap(), expected);
+        drop(view);
+        drop(out);
+        let start = std::time::Instant::now();
+        while !Region::unused(&region) {
+            assert!(start.elapsed().as_secs() < 10, "Metal kept the region");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let mut small = Region::new(PAGE).unwrap();
+        Region::bytes_mut(&mut small).unwrap().fill(3);
+        for (offset, bytes) in [
+            (0, 0),
+            (1, PAGE),
+            (PAGE, PAGE + 1),
+            (PAGE + 1, 1),
+            (usize::MAX, 1),
+        ] {
+            assert!(
+                device
+                    .wrap_view(&small, 0, offset, bytes, DType::I8)
+                    .is_err(),
+                "{offset} {bytes}"
+            );
+        }
+        assert!(device.wrap_view(&small, 8, 8, 16, DType::I8).is_err());
+        assert!(
+            device
+                .wrap_view(&small, 0, 8, usize::MAX, DType::I8)
+                .is_err()
+        );
+        let aligned = device.wrap_view(&small, 0, 0, 100, DType::I8).unwrap();
+        assert!(!aligned.0.read_only);
+        assert_eq!((aligned.0.bytes, aligned.0.reserved), (100, 100));
+        assert_eq!(aligned.to_bytes().unwrap(), vec![3; 100]);
+        assert!(
+            device
+                .wrap_view(&small, 0, 1, PAGE - 1, DType::F32)
+                .is_err()
+        );
+        let edge = device.wrap_view(&small, 0, 8, PAGE - 8, DType::I8).unwrap();
+        assert_eq!((edge.0.bytes, edge.0.reserved), (PAGE - 8, PAGE));
+        assert_eq!(edge.to_bytes().unwrap(), vec![3; PAGE - 8]);
     }
 }
