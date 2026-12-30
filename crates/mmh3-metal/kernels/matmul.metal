@@ -38,17 +38,18 @@ void packed_product(device Input *a, device Weight *b, device float *c, device c
     const int col = (in_band / band_rows) * TN, row = (band * BAND + in_band % band_rows) * TM;
     constexpr auto desc = matmul2d_descriptor(TM, TN, dynamic_length_v<int>, false, true, false);
 
+    // Declared outside the branch that fills it: the M6's compiler refuses to make a pipeline of a
+    // kernel that declares a cooperative tensor inside one.
+    tensor<device float, dextents<int, 2>, tensor_inline> Mid(mid, dextents<int, 2>(rank, M),
+                                                              array<int, 2>{1, rank});
+    tensor<device half, dextents<int, 2>, tensor_inline> Up(up, dextents<int, 2>(rank, N),
+                                                            array<int, 2>{1, rank});
+    auto mt = Mid.slice(0, row);
+    auto ut = Up.slice(0, col);
+    matmul2d<desc, execution_simdgroups<GROUPS>> lora_op;
+    auto added =
+        lora_op.template get_destination_cooperative_tensor<decltype(mt), decltype(ut), float>();
     if (flags & ADD_LORA) {
-        tensor<device float, dextents<int, 2>, tensor_inline> Mid(mid, dextents<int, 2>(rank, M),
-                                                                  array<int, 2>{1, rank});
-        tensor<device half, dextents<int, 2>, tensor_inline> Up(up, dextents<int, 2>(rank, N),
-                                                                array<int, 2>{1, rank});
-        auto mt = Mid.slice(0, row);
-        auto ut = Up.slice(0, col);
-        matmul2d<desc, execution_simdgroups<GROUPS>> lora_op;
-        auto added =
-            lora_op
-                .template get_destination_cooperative_tensor<decltype(mt), decltype(ut), float>();
         lora_op.run(mt, ut, added);
 #pragma unroll
         for (uint i = 0; i < added.get_capacity(); ++i) {
