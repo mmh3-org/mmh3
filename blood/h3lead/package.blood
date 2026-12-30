@@ -1,7 +1,6 @@
 Package {
     name: "h3lead"
-    entry: "h3lead.main"
-    ffi: Ffi { symbols: ["exit"] }
+    ffi: Ffi {}
     deps: [
         Dep { name: "h3cli" }
         Dep { name: "h3file" }

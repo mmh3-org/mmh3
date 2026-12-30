@@ -1,6 +1,5 @@
 Package {
     name: "h3gpu"
-    entry: "h3gpu.probe.main"
     deps: [Dep { name: "h3graph" }]
     ffi: Ffi {
         symbols: ["mmh3_gpu_*", "mmh3_bench_mma_peak", "mmh3_bench_memory_copy", "open", "pread", "close"]

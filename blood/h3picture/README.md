@@ -1,6 +1,6 @@
 # h3picture
 
-Pure Blood 0.0.25 CPU preparation for H3 conditioning, Qwen vision and PNG output.
+Pure Blood CPU preparation for H3 conditioning, Qwen vision and PNG output.
 Workspace dependencies are `h3media`, `h3tokens` and `h3layout`.
 
 ## Pictures
