@@ -147,9 +147,11 @@ The Metal CLI supports `generate`, `image`, `latent`, `device` and checkpoint in
 ## Checkpoint reads
 
 When a checkpoint of at least 16 MiB fits in Metal's working set and eligible tensors cover at
-least half of the file, the Rust Metal backend wraps the read-only `MAP_SHARED` file mapping once
-with `MTLDevice.makeBuffer(bytesNoCopy:)` and slices aligned tensors directly instead of copying
-them into anonymous host regions. Set `MMH3_METAL_MMAP=0` (or `false`) to disable zero-copy
+least half of the file, the Rust Metal backend slices aligned tensors directly from a read-only
+`MAP_SHARED` mapping. For models read block by block, Metal receives separate buffers at tensor
+boundaries so that the first block can run before every page is resident. Each buffer is charged
+in whole pages, including any page shared by neighbouring buffers. A tight budget can keep more
+blocks together. Set `MMH3_METAL_MMAP=0` (or `false`) to disable zero-copy
 mapping and force `Region` reads. Live checkpoints must be replaced by atomic rename rather than
 modified or truncated in place.
 

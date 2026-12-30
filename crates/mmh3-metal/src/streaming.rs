@@ -33,6 +33,8 @@ const HEADROOM: usize = 1 << 30;
 /// The regions units read on the way take turns in: one the GPU reads, one ready for it, and one
 /// the reader fills.
 const REGIONS: usize = 3;
+/// Aim for a block's worth of pages per buffer, so first use need not fault in later blocks.
+const MAPPED_BLOCK_BYTES: usize = 256 << 20;
 /// How long a unit waits for Metal to let go of a region after the work over it has completed.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -545,19 +547,24 @@ impl Stream {
             let non_mapped: usize = (0..self.units.len())
                 .map(|i| self.non_mapped_unit_bytes(i, Some((file_idx, file_len))))
                 .sum();
+            let other = already_mapped.saturating_add(non_mapped);
             if !should_map_file(MappingDecisionInput {
                 enabled: true,
                 file_len,
                 min_file_bytes: self.min_mapped_bytes,
                 mapped_tensor_bytes: unloaded_eligible,
-                non_mapped_bytes: already_mapped.saturating_add(non_mapped),
+                non_mapped_bytes: other,
                 max_buffer_length,
                 available_room: room,
                 page_size: PAGE,
             }) {
                 continue;
             }
-            if let Ok(mf) = weights.device.wrap_mapped(&checkpoint) {
+            if let Ok(mf) =
+                weights
+                    .device
+                    .wrap_mapped_chunks(&checkpoint, MAPPED_BLOCK_BYTES, room - other)
+            {
                 already_mapped = already_mapped.saturating_add(mf.aligned_bytes());
                 self.mapped[file_idx] = Some(mf);
             }

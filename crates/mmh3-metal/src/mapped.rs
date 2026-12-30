@@ -5,6 +5,7 @@
 
 use mmh3_core::safetensors::DType;
 use mmh3_core::streaming::{Arrangement, Piece};
+use std::ops::Range;
 
 /// Minimum checkpoint size to wrap zero-copy in production. Below this threshold `pread` into a
 /// `Region` takes under a millisecond and avoids pinning extra non-weight bytes in small fixtures.
@@ -46,6 +47,42 @@ pub(crate) const fn aligned_file_bytes(file_len: usize, page_size: usize) -> Opt
         return None;
     }
     file_len.checked_next_multiple_of(page_size)
+}
+
+/// Metal wires a buffer's pages on first use. Stop at tensor boundaries so the first block
+/// need not wait for the rest of a large checkpoint. The file supplies tensors in offset order.
+pub(crate) fn buffer_ranges(
+    tensors: impl Iterator<Item = Range<usize>>,
+    aligned: usize,
+    page: usize,
+    target: usize,
+    room: usize,
+) -> (Vec<Range<usize>>, usize) {
+    debug_assert!(target >= page);
+    let mut ranges = Vec::new();
+    let mut reserved = aligned;
+    let mut start = 0;
+    let mut through = 0;
+    for tensor in tensors {
+        if tensor.is_empty() {
+            continue;
+        }
+        if through != 0 && tensor.start >= through && tensor.start - start >= target {
+            let next = tensor.start / page * page;
+            let end = tensor.start.next_multiple_of(page);
+            // Two read-only views may share a boundary page. Charge it to both, or keep
+            // the rest in a single buffer when the extra page would displace other weights.
+            if end == aligned || end - next > room.saturating_sub(reserved) {
+                break;
+            }
+            ranges.push(start..end);
+            reserved += end - next;
+            start = next;
+        }
+        through = through.max(tensor.end);
+    }
+    ranges.push(start..aligned);
+    (ranges, reserved)
 }
 
 /// Returns `Some((file_offset, bytes))` when a unit tensor can be served directly as a zero-copy
@@ -93,7 +130,7 @@ pub(crate) struct MappingDecisionInput {
     pub page_size: usize,
 }
 
-/// Decides whether a checkpoint file should be wrapped once via `makeBuffer(bytesNoCopy:)` and
+/// Decides whether a checkpoint file should be wrapped via `makeBuffer(bytesNoCopy:)` and
 /// sliced per tensor, rather than copied through `UnitReader` into `Region` buffers.
 ///
 /// Enforces the combined memory rule:
@@ -124,6 +161,40 @@ mod tests {
     use super::*;
 
     const PAGE: usize = 16 << 10;
+
+    #[test]
+    fn mapped_blocks_keep_overlapping_tensors_whole_and_charge_shared_pages() {
+        let tensors = [12..49, 32..50, 48..48, 48..57, 57..70, 96..127];
+        let plan = |room| buffer_ranges(tensors.iter().cloned(), 128, 16, 32, room);
+        let (parts, reserved) = plan(144);
+        assert_eq!(parts, [0..64, 48..96, 96..128]);
+        assert_eq!(reserved, 144);
+        let (tight, bytes) = plan(143);
+        assert_eq!(bytes, 128);
+        assert_eq!(tight.len(), 1);
+        assert_eq!(tight[0], 0..128);
+        for target in [16, 32, 48, 128, usize::MAX] {
+            for room in [128, 143, 144, 160, usize::MAX] {
+                let (parts, bytes) = buffer_ranges(tensors.iter().cloned(), 128, 16, target, room);
+                assert_eq!(bytes, parts.iter().map(Range::len).sum::<usize>());
+                assert!(bytes <= room);
+                for part in &parts {
+                    assert!(!part.is_empty() && part.end <= 128);
+                    assert!(part.start.is_multiple_of(16) && part.end.is_multiple_of(16));
+                }
+                for t in &tensors {
+                    assert!(parts.iter().any(|p| p.start <= t.start && t.end <= p.end));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_boundaries_cost_no_extra_pages() {
+        let (parts, bytes) = buffer_ranges([1..32, 32..80, 80..96].into_iter(), 96, 16, 32, 96);
+        assert_eq!(parts, [0..32, 32..80, 80..96]);
+        assert_eq!(bytes, 96);
+    }
 
     #[test]
     fn alignment_rules_match_metal_and_mps_requirements() {
