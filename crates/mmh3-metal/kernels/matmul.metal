@@ -740,8 +740,9 @@ void lora_up(thread fragment_float (&result)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAG
 // a depth of whole PRODUCT_DEPTHs. A group whose outputs run past the last row or column moves back
 // until they end there and writes only those of its own outputs it did not move over, so it reads
 // whole fragments and the product needs no checked loads, which slow the loop down by a tenth even
-// where they never run. With SHORT fewer rows than a group takes are available. Place all
-// eight groups side by side and repeat the last row for lanes that never write.
+// where they never run. With SHORT fewer rows than a group takes are available: repeat the last
+// row for lanes that never write, placing all eight groups side by side in the 256-thread entry
+// point or one group per threadgroup in the 32-thread split variant.
 // Narrow projections such as LoRA down have few column tiles. Give each SIMD group
 // its own threadgroup so it can run independently and skip empty columns.
 template <bool INSIDE, bool HALVES, bool SHORT, int THREADS>
@@ -761,6 +762,10 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
     const int M = p[0], N = p[1], K = p[2], rank = p[4];
     const uint flags = p[3];
     const int tiles = (N + TN - 1) / TN;
+    if constexpr (SHORT && NARROW) {
+        if (g >= uint(tiles))
+            return;
+    }
     const int row_tiles = (M + TM - 1) / TM, BAND = NARROW ? 1 : max(int(p[5]), 1);
     const int band = g / (BAND * tiles), in_band = g % (BAND * tiles);
     const int band_rows = min(BAND, row_tiles - band * BAND);
@@ -890,6 +895,8 @@ INT8_PRODUCT(mpp_int8_halves_short, false, true, true, 256)
 #if !FRAGMENT_PAIRS
 INT8_PRODUCT(mpp_int8_inside_split, true, false, false, 64)
 INT8_PRODUCT(mpp_int8_halves_inside_split, true, true, false, 64)
+INT8_PRODUCT(mpp_int8_short_split, false, false, true, 32)
+INT8_PRODUCT(mpp_int8_halves_short_split, false, true, true, 32)
 #endif
 #undef INT8_PRODUCT
 
