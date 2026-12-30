@@ -1,6 +1,6 @@
 # h3media
 
-Standalone Blood 0.0.25 package. Add `h3media` to the consuming workspace and dependencies. Provide `std.sys.Host` or supply `std.sys.Fs` and `std.sys.Process`. All three calls can fail with `h3media.Error { message: str }` or `std.sys.IoError`. Install FFmpeg on PATH with PNG, libx264, AAC, libvpx-vp9 and libopus support.
+Standalone Blood package. Add `h3media` to the consuming workspace and dependencies. Provide `std.sys.Host` or supply `std.sys.Fs` and `std.sys.Process`. All three calls can fail with `h3media.Error { message: str }` or `std.sys.IoError`. Install FFmpeg on PATH with PNG, libx264, AAC, libvpx-vp9 and libopus support.
 
 ```blood
 h3media.image("frame.png", rgb, width, height)?
@@ -20,8 +20,8 @@ let picture = h3media.still("frame.png")?
 From the repository root, run the checks in a scratch copy.
 
 ```sh
-export BLOOD_JOBS=1 PATH="$PWD/target/tenx/tools/bin:$PATH"
-compiler="$PWD/target/tenx/blood/blood"
+export BLOOD_JOBS=1
+compiler="${BLOOD:-blood}"
 mkdir -p target/tenx/media-work
 work=$(mktemp -d "$PWD/target/tenx/media-work/check.XXXXXX")
 cp -R blood/h3media "$work/"

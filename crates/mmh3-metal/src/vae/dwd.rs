@@ -89,14 +89,6 @@ impl MetalDwdDecoder {
         Self::validate(file)?;
         let mut weights = Weights::load(file, PREFIX)?;
         weights.set_precision((linear, attention))?;
-        if linear == LinearPrecision::Int8 {
-            for layer in 0..LAYERS {
-                let name = format!("blocks.{layer}.ff.w1");
-                if weights.is_int8(&name) {
-                    weights.interleave_swiglu(&name)?;
-                }
-            }
-        }
         Ok(Self { weights })
     }
 

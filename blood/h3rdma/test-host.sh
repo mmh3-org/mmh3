@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")"
 work="$PWD/../../target/tenx/rdma-work"
 export BLOOD_TOOLCHAIN=local BLOOD_JOBS=1
-blood="${BLOOD:-$PWD/../../target/tenx/blood/blood}"
+blood="${BLOOD:-blood}"
 for mode in unavailable fixture; do
     dir="$work/$mode"
     mkdir -p "$dir/src" "$dir/tests"

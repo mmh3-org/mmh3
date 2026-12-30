@@ -1,6 +1,6 @@
 # Blood model tools
 
-Build with `make -C blood tools` after setting `BLOOD` to Blood 0.0.25. Run from the repository root or set `MMH3_ROOT` to that directory for Metal source and tokenizer data. Pass `--models DIR` or set `MMH3_MODELS`. A check or encoder benchmark can select a specific checkpoint with `--weights FILE`.
+Set `BLOOD` to the [workspace compiler](../../../README.md#build-and-run) and run `make -C blood tools`. Run from the repository root or set `MMH3_ROOT` to that directory for Metal source and tokenizer data. Pass `--models DIR` or set `MMH3_MODELS`. A check or encoder benchmark can select a specific checkpoint with `--weights FILE`.
 
 ```sh
 blood/build/mmh3-tools-blood inspect file.safetensors --all
