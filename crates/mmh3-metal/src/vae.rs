@@ -313,13 +313,6 @@ impl MetalVideoDecoder {
             name.starts_with("decoder.") || name.starts_with("post_quant_conv.")
         })?;
         weights.set_precision(self.precision)?;
-        // An INT8 MLP's gate and up rows alternate, so that its product writes SwiGLU itself.
-        for layer in 0..self.layers {
-            let w1 = format!("decoder.transformer_blocks.{layer}.ff.w1");
-            if weights.is_int8(&w1) {
-                weights.interleave_swiglu(&w1)?;
-            }
-        }
         Ok(self.weights.get_or_init(|| weights))
     }
 
@@ -661,7 +654,7 @@ impl MetalVideoDecoder {
         remote: &mut dyn FnMut(usize) -> RemoteCanvas,
         mut emit: impl FnMut(&MetalVideoFrames) -> Result<()>,
     ) -> Result<()> {
-        self.decode_chunks(latent, false, remote, &mut emit)?;
+        self.decode_chunks(latent, false, remote, WriteTarget::Stream(&mut emit))?;
         Ok(())
     }
 
@@ -693,39 +686,12 @@ impl MetalVideoDecoder {
         remote: &mut dyn FnMut(usize) -> RemoteCanvas,
     ) -> Result<(MetalVideoFrames, Option<Tensor>)> {
         let mut output: Option<MetalVideoFrames> = None;
-        let first = self.decode_chunks(latent, capture_first_tile, remote, &mut |part| {
-            let total = if latent.shape[1] == 1 {
-                1
-            } else {
-                TemporalPlan::new(latent.shape[1]).frames
-            };
-
-            let plane = part.height * part.width;
-            if output.is_none() {
-                output = Some(MetalVideoFrames {
-                    start: 0,
-                    pixels: Array::empty(&self.device, 3, total * plane)?,
-                    frames: total,
-                    height: part.height,
-                    width: part.width,
-                });
-            }
-
-            let out = output.as_ref().unwrap();
-            self.device.run(
-                "copy_rows",
-                &[&part.pixels.buffer, &out.pixels.buffer],
-                &[
-                    part.pixels.len() as u32,
-                    part.pixels.cols as u32,
-                    out.pixels.cols as u32,
-                    0,
-                    (part.start * plane) as u32,
-                ],
-                part.pixels.len(),
-                false,
-            )
-        })?;
+        let first = self.decode_chunks(
+            latent,
+            capture_first_tile,
+            remote,
+            WriteTarget::Whole(&mut output),
+        )?;
         Ok((
             output.ok_or_else(|| Error::new("decoder produced no frames".into()))?,
             first,
@@ -896,6 +862,7 @@ impl MetalVideoDecoder {
             }
         }
 
+        self.weights()?.check_mapped_versions()?;
         Ok((canvas, first_tile))
     }
 
@@ -927,7 +894,7 @@ impl MetalVideoDecoder {
         latent: &Tensor,
         capture_first_tile: bool,
         remote: &mut dyn FnMut(usize) -> RemoteCanvas,
-        emit: &mut impl FnMut(&MetalVideoFrames) -> Result<()>,
+        mut target: WriteTarget<'_>,
     ) -> Result<Option<Tensor>> {
         let geometry = self.geometry(latent)?;
         let (height, width, plane) = (geometry.height, geometry.width, geometry.plane);
@@ -968,31 +935,55 @@ impl MetalVideoDecoder {
                         return Ok(());
                     }
 
-                    let output = Array::empty(device, 3, count * plane)?;
-                    let n = output.len();
+                    let n = 3 * count * plane;
+                    let (out_frames, out_offset, streamed) = match &mut target {
+                        WriteTarget::Whole(slot) => {
+                            if slot.is_none() {
+                                **slot = Some(MetalVideoFrames {
+                                    start: 0,
+                                    pixels: Array::empty(device, 3, output_frames * plane)?,
+                                    frames: output_frames,
+                                    height,
+                                    width,
+                                });
+                            }
+                            (output_frames, position, None)
+                        }
+                        WriteTarget::Stream(_) => {
+                            (count, 0, Some(Array::empty(device, 3, count * plane)?))
+                        }
+                    };
+                    let out_buffer = match (&target, &streamed) {
+                        (WriteTarget::Whole(slot), _) => &slot.as_ref().unwrap().pixels.buffer,
+                        (WriteTarget::Stream(_), Some(output)) => &output.buffer,
+                        _ => unreachable!(),
+                    };
                     device.run(
                         "video_write_frames",
-                        &[&canvas.buffer, &tail.buffer, &output.buffer],
+                        &[&canvas.buffer, &tail.buffer, out_buffer],
                         &[
                             n as u32,
                             plane as u32,
                             canvas_frames as u32,
-                            count as u32,
+                            out_frames as u32,
                             first as u32,
                             count as u32,
                             blend as u32,
-                            0,
+                            out_offset as u32,
                         ],
                         n,
                         false,
                     )?;
-                    emit(&MetalVideoFrames {
-                        start: position,
-                        pixels: output,
-                        frames: count,
-                        height,
-                        width,
-                    })
+                    if let (WriteTarget::Stream(emit), Some(pixels)) = (&mut target, streamed) {
+                        emit(&MetalVideoFrames {
+                            start: position,
+                            pixels,
+                            frames: count,
+                            height,
+                            width,
+                        })?;
+                    }
+                    Ok(())
                 };
             // A single latent frame keeps the last frame it decodes into.
             if latent_frames == 1 {
@@ -1010,6 +1001,12 @@ impl MetalVideoDecoder {
 
         Ok(first_tile)
     }
+}
+
+/// Where `decode_chunks` writes each decoded frame range.
+enum WriteTarget<'a> {
+    Whole(&'a mut Option<MetalVideoFrames>),
+    Stream(&'a mut dyn FnMut(&MetalVideoFrames) -> Result<()>),
 }
 
 /// How a latent divides across machines: the chunks and the canvas each one leaves.

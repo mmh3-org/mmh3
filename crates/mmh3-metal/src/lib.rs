@@ -9,6 +9,7 @@ pub mod bench;
 mod convolution;
 pub mod dit;
 pub mod latent_upscaler;
+mod mapped;
 mod model;
 pub mod ops;
 pub mod shard;
@@ -20,10 +21,12 @@ pub mod veda;
 pub mod video_encoder;
 pub mod vision;
 
+pub(crate) use mmh3_core::direct_file::PAGE;
 use mmh3_core::safetensors::{SafeTensors, TensorInfo};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     fmt,
+    ops::Range,
     ptr::NonNull,
     sync::{
         Arc, Mutex, PoisonError,
@@ -125,6 +128,7 @@ impl AttentionPrecision {
 pub type Result<T> = std::result::Result<T, Error>;
 
 unsafe extern "C" {
+    fn getpagesize() -> std::ffi::c_int;
     fn mmh3_metal_error() -> *const c_char;
     fn mmh3_metal_out_of_memory() -> bool;
     fn mmh3_metal_create(source: *const c_char, tensor_source: *const c_char) -> *mut c_void;
@@ -159,6 +163,8 @@ unsafe extern "C" {
         limit: u64,
     ) -> *mut c_void;
     fn mmh3_metal_free(context: *mut c_void, buffer: *mut c_void);
+    fn mmh3_metal_max_buffer_length(context: *mut c_void) -> u64;
+    fn mmh3_metal_slice(buffer: *mut c_void, offset: usize, bytes: usize) -> *mut c_void;
     fn mmh3_metal_stats(context: *mut c_void, output: *mut u64);
     fn mmh3_metal_memory_info(output: *mut u64) -> i32;
     fn mmh3_metal_read(buffer: *mut c_void, output: *mut c_void, bytes: usize);
@@ -236,6 +242,12 @@ fn memory_budget() -> Result<(usize, usize)> {
     Ok((free.min(left), total.min(limit)))
 }
 
+fn os_page_size() -> usize {
+    // SAFETY: POSIX `getpagesize` takes no arguments and returns a positive page size.
+    let size = unsafe { getpagesize() };
+    usize::try_from(size).unwrap_or(0)
+}
+
 /// Bytes in live allocations and reservations for allocations in progress in this process.
 pub fn allocated_bytes() -> usize {
     ALLOCATED.load(Ordering::Relaxed)
@@ -263,9 +275,6 @@ fn reserve(bytes: usize) -> Result<()> {
             ))
         })
 }
-
-/// The pages of Apple silicon, which a buffer over host memory starts on and spans whole.
-pub(crate) const PAGE: usize = 16 << 10;
 
 /// Host memory the GPU reads where it lies, through the buffers `Device::wrap` makes over it.
 /// It is whole pages, and it counts against the device only while a buffer is over it.
@@ -354,6 +363,12 @@ impl Device {
         unsafe { mmh3_metal_supports_tensor_ops(self.0.0.as_ptr()) }
     }
 
+    pub(crate) fn max_buffer_length(&self) -> usize {
+        // SAFETY: this device owns the live native context.
+        let max = unsafe { mmh3_metal_max_buffer_length(self.0.0.as_ptr()) };
+        usize::try_from(max).unwrap_or(usize::MAX)
+    }
+
     pub fn stats(&self) -> DeviceStats {
         let mut values = [0; 4];
         // SAFETY: the native function writes exactly four counters and retains no pointer.
@@ -397,6 +412,8 @@ impl Device {
     pub fn new() -> Result<Self> {
         let source = CString::new(concat!(
             include_str!("../kernels/ops.metal"),
+            "\n",
+            include_str!("../kernels/rotate_pack.metal"),
             "\n",
             include_str!("../kernels/int4.metal"),
             "\n",
@@ -470,6 +487,8 @@ impl Device {
             pointer,
             bytes,
             reserved: bytes,
+            read_only: false,
+            mapped: None,
             device: self.clone(),
         };
         // Keep the logical length for reads and copies. Charge the whole buffer while live,
@@ -538,6 +557,193 @@ impl Device {
             pointer,
             bytes,
             reserved: bytes,
+            read_only: false,
+            mapped: None,
+            device: self.clone(),
+        })))
+    }
+
+    /// The device takes aligned allocations. Expose only the tensor after any padding
+    /// used to align the reads, while accounting for the entire allocation.
+    pub(crate) fn wrap_view(
+        &self,
+        region: &Arc<Region>,
+        base: usize,
+        bias: usize,
+        bytes: usize,
+        dtype: mmh3_core::safetensors::DType,
+    ) -> Result<Buffer> {
+        if bias == 0 {
+            return self.wrap(region, base, bytes);
+        }
+        if bias >= PAGE
+            || !bias.is_multiple_of(crate::mapped::required_alignment(dtype))
+            || bytes == 0
+            || bytes > region.bytes.saturating_sub(bias)
+        {
+            return Err(Error::new(format!(
+                "invalid view of {bytes} bytes after {bias} bytes of padding"
+            )));
+        }
+        let mut buffer = self.wrap(region, base, bias + bytes)?;
+        let allocation = Arc::get_mut(&mut buffer.0).expect("a newly wrapped buffer has one owner");
+        // SAFETY: `allocation` owns a live native buffer over whole pages of `region` spanning
+        // `bias + bytes`, so the slice is inside it. The native call returns a retained SubBuffer
+        // that retains its parent MTLBuffer, or null with the error set.
+        let view =
+            NonNull::new(unsafe { mmh3_metal_slice(allocation.pointer.as_ptr(), bias, bytes) })
+                .ok_or_else(native_error)?;
+        let parent = std::mem::replace(&mut allocation.pointer, view);
+        // SAFETY: `mmh3_metal_wrap` retained the parent once, and `parent` is no longer owned by
+        // `allocation`; the view keeps the MTLBuffer alive.
+        unsafe { mmh3_metal_free(self.0.0.as_ptr(), parent.as_ptr()) };
+        allocation.bytes = bytes;
+        allocation.read_only = true;
+        Ok(buffer)
+    }
+
+    /// Wraps an entire read-only memory-mapped `SafeTensors` checkpoint, reserving the
+    /// page-aligned Metal buffers against `ALLOCATED` / `LIMIT`.
+    ///
+    /// Individual tensor slices created via [`Device::slice`] retain the `MappedFileBuffer` so the
+    /// full mapping and its `ALLOCATED` reservation stay alive until the last slice drops, while
+    /// each slice records its logical tensor byte count in `Allocation.reserved` for
+    /// `Weights::fixed_bytes()`.
+    ///
+    /// Callers must never pass a `MappedFileBuffer` or its slices to `mmh3_metal_storage` or
+    /// writing kernels (`Allocation.read_only` enforces this on `Buffer::copy_range`, and
+    /// `mmh3_metal_storage` rejects `SubBuffer`). External in-place truncation of the backing file
+    /// can still raise `SIGBUS` or fault a GPU command; checkpoints must be replaced by rename.
+    pub(crate) fn wrap_mapped(&self, file: &SafeTensors) -> Result<Arc<MappedFileBuffer>> {
+        self.wrap_mapped_chunks(file, usize::MAX, usize::MAX)
+    }
+
+    fn wrap_mapped_chunks(
+        &self,
+        file: &SafeTensors,
+        target: usize,
+        room: usize,
+    ) -> Result<Arc<MappedFileBuffer>> {
+        let raw = file.mapped_bytes();
+        let bytes = raw.len();
+        let Some(length) = mapped::aligned_file_bytes(bytes, PAGE) else {
+            return Err(Error::new(
+                "cannot map an empty or oversized checkpoint".into(),
+            ));
+        };
+        let os_page = os_page_size();
+        let Some(os_mapped_len) = mapped::aligned_file_bytes(bytes, os_page) else {
+            return Err(Error::new(
+                "invalid OS page size for mapped checkpoint".into(),
+            ));
+        };
+        if !(raw.as_ptr() as usize).is_multiple_of(PAGE)
+            || length > os_mapped_len
+            || length > self.max_buffer_length()
+        {
+            return Err(Error::new(format!(
+                "checkpoint of {bytes} bytes cannot be wrapped as a Metal buffer"
+            )));
+        }
+
+        let tensors = file.tensors().iter().map(|info| {
+            let start = file.file_offset(info) as usize;
+            start..start + info.byte_count()
+        });
+        let (ranges, reserved) = mapped::buffer_ranges(tensors, length, PAGE, target, room);
+        if reserved > room {
+            return Err(Error::new(
+                "mapped checkpoint exceeds available memory".into(),
+            ));
+        }
+        reserve(reserved)?;
+        let mut mapped = MappedFileBuffer {
+            parts: Vec::with_capacity(ranges.len()),
+            file: file.clone(),
+            bytes,
+            aligned_bytes: reserved,
+            extra_reserved: AtomicUsize::new(reserved),
+            device: self.clone(),
+        };
+
+        extern "C" fn release_checkpoint(owner: *const c_void) {
+            // SAFETY: `owner` came from `Box::into_raw` below and Metal calls the deallocator once
+            // (or `mmh3_metal_wrap` calls it immediately on failure).
+            drop(unsafe { Box::from_raw(owner.cast::<SafeTensors>().cast_mut()) });
+        }
+
+        for range in ranges {
+            let owner = Box::into_raw(Box::new(file.clone())).cast::<c_void>();
+            // SAFETY: each range starts inside the read-only mapping and spans whole pages
+            // up to its OS-rounded length. Each owner keeps the mapping alive until Metal
+            // releases that buffer after all commands using its read-only slices complete.
+            let pointer = NonNull::new(unsafe {
+                mmh3_metal_wrap(
+                    self.0.0.as_ptr(),
+                    raw.as_ptr().add(range.start).cast_mut().cast(),
+                    range.len(),
+                    release_checkpoint,
+                    owner,
+                    LIMIT.load(Ordering::Relaxed) as u64,
+                )
+            })
+            .ok_or_else(native_error)?;
+            mapped.parts.push((range, pointer));
+        }
+        Ok(Arc::new(mapped))
+    }
+
+    /// Creates a zero-copy read-only [`Buffer`] slice over `offset..offset + bytes` inside
+    /// `mapped`, transferring `bytes` from `mapped`'s reservation so `ALLOCATED` stays exact.
+    pub(crate) fn slice(
+        &self,
+        mapped: &Arc<MappedFileBuffer>,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<Buffer> {
+        if !Arc::ptr_eq(&self.0, &mapped.device.0) {
+            return Err(Error::new(
+                "Metal buffers belong to different devices".into(),
+            ));
+        }
+        if bytes == 0
+            || offset
+                .checked_add(bytes)
+                .is_none_or(|end| end > mapped.bytes)
+        {
+            return Err(Error::new(format!(
+                "{bytes} bytes at {offset} lie outside a {}-byte mapped checkpoint",
+                mapped.bytes
+            )));
+        }
+        let Some((index, range)) = mapped.part_containing(offset, bytes) else {
+            return Err(Error::new("tensor crosses mapped Metal buffers".into()));
+        };
+        let (_, parent) = &mapped.parts[index];
+        let local = offset - range.start;
+        let claimed = mapped.claim_reservation(bytes);
+        let deficit = bytes - claimed;
+        if deficit > 0
+            && let Err(error) = reserve(deficit)
+        {
+            mapped.return_reservation(claimed);
+            return Err(error);
+        }
+        // SAFETY: `mapped` retains the parent covering the whole slice on this device.
+        let pointer = NonNull::new(unsafe { mmh3_metal_slice(parent.as_ptr(), local, bytes) })
+            .ok_or_else(|| {
+                if deficit > 0 {
+                    ALLOCATED.fetch_sub(deficit, Ordering::Relaxed);
+                }
+                mapped.return_reservation(claimed);
+                native_error()
+            })?;
+        Ok(Buffer(Arc::new(Allocation {
+            pointer,
+            bytes,
+            reserved: bytes,
+            read_only: true,
+            mapped: Some(Arc::clone(mapped)),
             device: self.clone(),
         })))
     }
@@ -599,10 +805,81 @@ enum Storage<'a> {
     Scratch,
 }
 
+/// Read-only Metal buffers over one memory-mapped `SafeTensors` checkpoint, in file order.
+pub(crate) struct MappedFileBuffer {
+    parts: Vec<(Range<usize>, NonNull<c_void>)>,
+    file: SafeTensors,
+    bytes: usize,
+    aligned_bytes: usize,
+    /// Portion of this mapping's `ALLOCATED` reservation not currently held by live slices.
+    extra_reserved: AtomicUsize,
+    device: Device,
+}
+
+impl MappedFileBuffer {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn aligned_bytes(&self) -> usize {
+        self.aligned_bytes
+    }
+
+    /// Index and range of the mapped part covering `offset..offset + bytes`, if it lies in one.
+    pub(crate) fn part_containing(
+        &self,
+        offset: usize,
+        bytes: usize,
+    ) -> Option<(usize, &Range<usize>)> {
+        mapped::containing_part(&self.parts, self.bytes, offset, bytes)
+    }
+
+    pub(crate) fn check_open_version(&self) -> Result<()> {
+        self.file
+            .check_open_version()
+            .map_err(|error| Error::new(error.to_string()))
+    }
+
+    fn claim_reservation(&self, bytes: usize) -> usize {
+        let mut claimed = 0;
+        let _ = self
+            .extra_reserved
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |extra| {
+                let take = extra.min(bytes);
+                claimed = take;
+                Some(extra - take)
+            });
+        claimed
+    }
+
+    fn return_reservation(&self, bytes: usize) {
+        self.extra_reserved.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: the pointers refer to immutable Metal buffers on `device`. All calls using or
+// releasing them go through the thread-safe native context.
+unsafe impl Send for MappedFileBuffer {}
+unsafe impl Sync for MappedFileBuffer {}
+
+impl Drop for MappedFileBuffer {
+    fn drop(&mut self) {
+        let remaining = self.extra_reserved.swap(0, Ordering::Relaxed);
+        ALLOCATED.fetch_sub(remaining, Ordering::Relaxed);
+        for (_, pointer) in &self.parts {
+            // SAFETY: each pointer was retained once by `mmh3_metal_wrap`. In-flight commands
+            // retain their own reference, including when a later part could not be wrapped.
+            unsafe { mmh3_metal_free(self.device.0.0.as_ptr(), pointer.as_ptr()) }
+        }
+    }
+}
+
 struct Allocation {
     pointer: NonNull<c_void>,
     bytes: usize,
     reserved: usize,
+    read_only: bool,
+    mapped: Option<Arc<MappedFileBuffer>>,
     device: Device,
 }
 
@@ -617,7 +894,11 @@ unsafe impl Sync for Allocation {}
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        ALLOCATED.fetch_sub(self.reserved, Ordering::Relaxed);
+        if let Some(mapped) = &self.mapped {
+            mapped.return_reservation(self.reserved);
+        } else {
+            ALLOCATED.fetch_sub(self.reserved, Ordering::Relaxed);
+        }
         // SAFETY: this is the final Rust buffer owner. Pending commands retain the Metal buffer.
         unsafe { mmh3_metal_free(self.device.0.0.as_ptr(), self.pointer.as_ptr()) }
     }
@@ -634,6 +915,11 @@ impl Buffer {
         into: usize,
         bytes: usize,
     ) -> Result<()> {
+        if self.0.read_only {
+            return Err(Error::new(
+                "cannot write into a read-only mapped Metal buffer".into(),
+            ));
+        }
         if from + bytes > source.0.bytes || into + bytes > self.0.bytes {
             return Err(Error::new("a copy outside a buffer".into()));
         }
@@ -740,5 +1026,230 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(Region::bytes_mut(&mut region).is_some());
+    }
+
+    #[test]
+    fn slices_on_either_side_of_a_shared_page_keep_their_buffers_alive() {
+        use mmh3_core::safetensors::{SafeTensors, write_f32};
+
+        let path = std::env::temp_dir().join(format!(
+            "mmh3-metal-mapped-parts-{}.safetensors",
+            std::process::id()
+        ));
+        let a = vec![1.25; PAGE / 2];
+        let b = vec![-34.5; PAGE / 2];
+        write_f32(&path, &[("a", &[a.len()], &a), ("b", &[b.len()], &b)], &[]).unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let device = Device::new().unwrap();
+        let target = 2 * PAGE;
+        let whole = 5 * PAGE;
+        assert!(device.wrap_mapped_chunks(&file, target, whole - 1).is_err());
+        let tight = device.wrap_mapped_chunks(&file, target, whole).unwrap();
+        assert_eq!(tight.parts.len(), 1);
+        drop(tight);
+
+        let mapped = device
+            .wrap_mapped_chunks(&file, target, whole + PAGE)
+            .unwrap();
+        assert_eq!(mapped.parts.len(), 2);
+        assert_eq!(mapped.aligned_bytes(), whole + PAGE);
+        assert!(device.slice(&mapped, 0, file.file_size()).is_err());
+        let slice = |name| {
+            let t = file.get(name).unwrap();
+            device
+                .slice(&mapped, file.file_offset(t) as usize, t.byte_count())
+                .unwrap()
+        };
+        let (left, right) = (slice("a"), slice("b"));
+        drop(mapped);
+        drop(file);
+        let as_array = |buffer| {
+            super::ops::convert(
+                &device,
+                buffer,
+                1,
+                a.len(),
+                mmh3_core::safetensors::DType::F32,
+            )
+            .unwrap()
+        };
+        let sum = as_array(&left).add(&as_array(&right)).unwrap();
+        assert_eq!(sum.to_f32().unwrap(), vec![a[0] + b[0]; a.len()]);
+    }
+
+    #[test]
+    fn mapped_slices_read_compute_and_validate_bounds() {
+        use mmh3_core::safetensors::{SafeTensors, write_f32};
+
+        let path = std::env::temp_dir().join(format!(
+            "mmh3-metal-mapped-slice-{}.safetensors",
+            std::process::id()
+        ));
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _guard = TempFile(path.clone());
+        let a: Vec<f32> = (0..64).map(|i| i as f32 * 0.5 - 8.0).collect();
+        let b: Vec<f32> = (0..64).map(|i| (i % 7) as f32 - 3.0).collect();
+        write_f32(&path, &[("a", &[8, 8], &a), ("b", &[8, 8], &b)], &[]).unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+
+        let device = Device::new().unwrap();
+        let mapped = device.wrap_mapped(&file).unwrap();
+        assert!(mapped.bytes() > 0 && mapped.aligned_bytes().is_multiple_of(PAGE));
+
+        let info_a = file.get("a").unwrap();
+        let info_b = file.get("b").unwrap();
+        let off_a = file.file_offset(info_a) as usize;
+        let off_b = file.file_offset(info_b) as usize;
+        assert!(off_a.is_multiple_of(4) && off_b.is_multiple_of(4));
+
+        // Reject invalid ranges and cross-device slices.
+        assert!(device.slice(&mapped, off_a, 0).is_err());
+        assert!(device.slice(&mapped, mapped.bytes(), 4).is_err());
+        assert!(device.slice(&mapped, usize::MAX - 3, 4).is_err());
+        let other = Device::new().unwrap();
+        assert!(other.slice(&mapped, off_a, info_a.byte_count()).is_err());
+
+        let slice_a = device.slice(&mapped, off_a, info_a.byte_count()).unwrap();
+        let slice_b = device.slice(&mapped, off_b, info_b.byte_count()).unwrap();
+        // Read-only slices must refuse GPU writes through `copy_range`.
+        assert!(slice_a.copy_range(&slice_b, 0, 0, 4).is_err());
+        // Whole mapped file stays reserved in `ALLOCATED` even after the parent handle drops.
+        let aligned = mapped.aligned_bytes();
+        assert!(super::allocated_bytes() >= aligned);
+        // Drop parent handle early; slices must keep the underlying mapping and reservation alive.
+        drop(mapped);
+        assert!(super::allocated_bytes() >= aligned);
+
+        assert_eq!(slice_a.to_f32().unwrap(), a);
+        assert_eq!(slice_b.to_f32().unwrap(), b);
+
+        // Compute kernel (convert_float) and MPSMatrix matmul over SubBuffer slices.
+        let arr_a = super::ops::convert(&device, &slice_a, 8, 8, info_a.dtype).unwrap();
+        let arr_b = super::ops::convert(&device, &slice_b, 8, 8, info_b.dtype).unwrap();
+        let prod = arr_a.linear(&arr_b).unwrap().to_f32().unwrap();
+        for row in 0..8 {
+            for col in 0..8 {
+                let expected: f32 = (0..8).map(|k| a[row * 8 + k] * b[col * 8 + k]).sum();
+                assert!((prod[row * 8 + col] - expected).abs() < 1e-4);
+            }
+        }
+
+        // Atomic rename replacement over the path must keep the open mapping valid and readable.
+        let replacement = std::env::temp_dir().join(format!(
+            "mmh3-metal-mapped-slice-repl-{}.safetensors",
+            std::process::id()
+        ));
+        let _repl_guard = TempFile(replacement.clone());
+        let c: Vec<f32> = vec![42.0; 64];
+        write_f32(&replacement, &[("a", &[8, 8], &c), ("b", &[8, 8], &c)], &[]).unwrap();
+        let mapped_rename = device.wrap_mapped(&file).unwrap();
+        let slice_rename = device
+            .slice(&mapped_rename, off_a, info_a.byte_count())
+            .unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        mapped_rename.check_open_version().unwrap();
+        assert_eq!(slice_rename.to_f32().unwrap(), a);
+
+        // In-place file mutation (without truncating) must be detected by `check_open_version`.
+        let file2 = SafeTensors::open(&path).unwrap();
+        let off_a2 = file2.file_offset(file2.get("a").unwrap()) as usize;
+        let mapped2 = device.wrap_mapped(&file2).unwrap();
+        mapped2.check_open_version().unwrap();
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.seek(SeekFrom::Start(off_a2 as u64)).unwrap();
+            f.write_all(&[0, 0, 0, 0]).unwrap();
+            f.sync_data().unwrap();
+        }
+        assert!(mapped2.check_open_version().is_err());
+    }
+
+    #[test]
+    fn biased_views_are_read_only_and_keep_their_region_alive() {
+        use mmh3_core::safetensors::DType;
+
+        let device = Device::new().unwrap();
+        let mut region = Region::new(2 * PAGE).unwrap();
+        let pattern: Vec<u8> = (0..2 * PAGE).map(|index| (index * 29 + 7) as u8).collect();
+        Region::bytes_mut(&mut region)
+            .unwrap()
+            .copy_from_slice(&pattern);
+        let (offset, bytes) = (5, PAGE + 100);
+        let bias = offset % PAGE;
+        assert!(device.wrap(&region, offset, bytes).is_err());
+        let view = device
+            .wrap_view(&region, 0, bias, bytes, DType::I8)
+            .unwrap();
+        assert!(view.0.read_only);
+        assert_eq!(view.0.bytes, bytes);
+        assert_eq!(view.0.reserved, bias + bytes);
+        assert!(!Region::unused(&region), "a live view retains its region");
+        let expected = &pattern[offset..offset + bytes];
+        assert_eq!(view.to_bytes().unwrap(), expected);
+        let values =
+            super::ops::convert(&device, &view, 1, bytes, mmh3_core::safetensors::DType::I8)
+                .unwrap()
+                .to_f32()
+                .unwrap();
+        assert!(
+            values
+                .iter()
+                .zip(expected)
+                .all(|(&value, &byte)| value == (byte as i8) as f32)
+        );
+        let out = device.alloc(bytes, None).unwrap();
+        out.copy_range(&view, 0, 0, bytes).unwrap();
+        assert!(view.copy_range(&out, 0, 0, 4).is_err());
+        device.synchronize().unwrap();
+        assert_eq!(out.to_bytes().unwrap(), expected);
+        drop(view);
+        drop(out);
+        let start = std::time::Instant::now();
+        while !Region::unused(&region) {
+            assert!(start.elapsed().as_secs() < 10, "Metal kept the region");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let mut small = Region::new(PAGE).unwrap();
+        Region::bytes_mut(&mut small).unwrap().fill(3);
+        for (offset, bytes) in [
+            (0, 0),
+            (1, PAGE),
+            (PAGE, PAGE + 1),
+            (PAGE + 1, 1),
+            (usize::MAX, 1),
+        ] {
+            assert!(
+                device
+                    .wrap_view(&small, 0, offset, bytes, DType::I8)
+                    .is_err(),
+                "{offset} {bytes}"
+            );
+        }
+        assert!(device.wrap_view(&small, 8, 8, 16, DType::I8).is_err());
+        assert!(
+            device
+                .wrap_view(&small, 0, 8, usize::MAX, DType::I8)
+                .is_err()
+        );
+        let aligned = device.wrap_view(&small, 0, 0, 100, DType::I8).unwrap();
+        assert!(!aligned.0.read_only);
+        assert_eq!((aligned.0.bytes, aligned.0.reserved), (100, 100));
+        assert_eq!(aligned.to_bytes().unwrap(), vec![3; 100]);
+        assert!(
+            device
+                .wrap_view(&small, 0, 1, PAGE - 1, DType::F32)
+                .is_err()
+        );
+        let edge = device.wrap_view(&small, 0, 8, PAGE - 8, DType::I8).unwrap();
+        assert_eq!((edge.0.bytes, edge.0.reserved), (PAGE - 8, PAGE));
+        assert_eq!(edge.to_bytes().unwrap(), vec![3; PAGE - 8]);
     }
 }

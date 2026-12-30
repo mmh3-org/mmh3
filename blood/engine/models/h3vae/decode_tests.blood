@@ -338,3 +338,82 @@ test "video limits respect attention precision, packed products and adapter row 
     tensor(mut g, "decoder.transformer_blocks.0.attn.to_out.weight", [256, 256])
     assert d.tile_limit(g, 8)? == 1
 }
+
+test "accelerated FP16 picture decoder fuses SwiGLU into pack_linear_input" {
+    let g = fixture(1)
+    let p = "decoder.transformer_blocks.0"
+    for (name, r, c) in [
+        ("${p}.attn.to_qkv.weight", 192u64, 64u64),
+        ("${p}.attn.to_out.weight", 64u64, 64u64),
+        ("${p}.ff.w1.weight", 256u64, 64u64),
+        ("${p}.ff.w2.weight", 64u64, 128u64),
+    ] {
+        g.tensors.insert(name.clone(), h3graph.Tensor { shape: [r, c], dtype: "F16", offset: 0, bytes: r * c * 2 })
+    }
+    let latent = g.input("latent", 24, 17 * 18)?
+    let mode = Precision { accelerated: true, half_attention: true, fused_qkv: false, available: std.u64.MAX }
+    let rgb = decode_using(mut g, latent, 1, 17, 18, 256, 16, mode)?
+    let _ = g.schedule([rgb])?
+    let gated_packs: u64 = 0
+    let swiglus: u64 = 0
+    for op in g.ops {
+        if op is .Kernel { name, params, .. } {
+            if name == "pack_linear_input" && params[2] == 1 { gated_packs += 1 }
+            if name == "swiglu" { swiglus += 1 }
+        }
+    }
+    assert gated_packs == 1 && swiglus == 0
+}
+
+test "non-fused accelerated decoder selects gated INT8 for I8 w1 and keeps swiglu for F16 video" {
+    let mode = Precision { accelerated: true, half_attention: true, fused_qkv: false, available: std.u64.MAX }
+    // Non-fused I8 w1 (to_qkv is F32 so can_fuse is false) uses gated INT8 product without swiglu.
+    let g = fixture(4)
+    let p = "decoder.transformer_blocks.0"
+    tensor(mut g, "decoder.x_embedder.weight", [256, 24])
+    tensor(mut g, "decoder.register_tokens", [1, 4, 256])
+    for part in ["norm1.weight", "norm2.weight", "scale1", "scale2", "norm_out.weight", "norm_out.bias"] {
+        if part.starts_with("norm_out") { tensor(mut g, "decoder.${part}", [256]) }
+        else { tensor(mut g, "${p}.${part}", [256]) }
+    }
+    tensor(mut g, "${p}.attn.to_qkv.weight", [768, 256])
+    tensor(mut g, "${p}.attn.to_out.weight", [256, 256])
+    packed_layer(mut g, "${p}.ff.w1", 2048, 256)
+    tensor(mut g, "${p}.ff.w2.weight", [256, 1024])
+    tensor(mut g, "decoder.proj_out.weight", [3072, 256])
+    let x = g.input("latent", 24, 1)?
+    let y = decode_using(mut g, x, 1, 1, 1, 256, 32, mode)?
+    let _ = g.schedule([y])?
+    let gated_int8: u64 = 0
+    let swiglus: u64 = 0
+    for op in g.ops {
+        if op is .Kernel { name, params, .. } {
+            if name.starts_with("mpp_int8_halves") && (params[3] & 16) != 0 { gated_int8 += 1 }
+            if name == "swiglu" { swiglus += 1 }
+        }
+    }
+    assert gated_int8 == 1 && swiglus == 0
+
+    // patch == 4 with F16 weights keeps swiglu and does not use gated pack_linear_input.
+    let v = fixture(4)
+    for (name, r, c) in [
+        ("${p}.attn.to_qkv.weight", 192u64, 64u64),
+        ("${p}.attn.to_out.weight", 64u64, 64u64),
+        ("${p}.ff.w1.weight", 256u64, 64u64),
+        ("${p}.ff.w2.weight", 64u64, 128u64),
+    ] {
+        v.tensors.insert(name.clone(), h3graph.Tensor { shape: [r, c], dtype: "F16", offset: 0, bytes: r * c * 2 })
+    }
+    let vx = v.input("latent", 24, 1)?
+    let vy = decode_using(mut v, vx, 1, 1, 1, 256, 32, mode)?
+    let _ = v.schedule([vy])?
+    let gated_packs: u64 = 0
+    let v_swiglus: u64 = 0
+    for op in v.ops {
+        if op is .Kernel { name, params, .. } {
+            if name == "pack_linear_input" && params[2] == 1 { gated_packs += 1 }
+            if name == "swiglu" { v_swiglus += 1 }
+        }
+    }
+    assert gated_packs == 0 && v_swiglus == 1
+}

@@ -1139,6 +1139,7 @@ impl Array {
     }
 
     /// `swiglu` of rows whose values alternate 16 gates and their 16 up values.
+    #[cfg(test)]
     pub(crate) fn swiglu_interleaved(&self) -> Result<Self> {
         if !self.cols.is_multiple_of(32) {
             return Err(Error::new(
@@ -1499,8 +1500,8 @@ pub(crate) struct PackedRows {
 }
 
 impl PackedRows {
-    // One group per row underfills the GPU on small ranks. Above seven
-    // blocks per SIMD group the rotation would have to run twice.
+    // One group per row underfills the GPU on small ranks. Above seven blocks per SIMD group
+    // the base 256-thread fallback would have to run the rotation twice.
     pub(crate) fn direct_rotation(rows: usize, cols: usize) -> bool {
         rows >= 64 && cols <= 7 * 8 * 256
     }
@@ -2764,7 +2765,10 @@ mod tests {
             return;
         }
         for (rows, outputs, cols, rank) in [
+            (1, 288, 256, 0),
             (37, 96, 256, 20),
+            (47, 576, 256, 17),
+            (63, 288, 512, 0),
             (129, 64, 256, 17),
             (151, 160, 512, 32),
             (128, 256, 768, 0),
@@ -3059,11 +3063,123 @@ mod tests {
     }
 
     #[test]
+    fn rotation_keeps_the_signs_and_rounding_of_each_lane() {
+        let device = Device::new().unwrap();
+        let cols = 256;
+        let mut values = vec![0.0; cols * cols];
+        for row in 0..cols {
+            values[row * cols + row] = 1.0;
+        }
+        // Adding one epsilon to 2 rounds back to 2. Grouping two epsilons first
+        // changes the row maximum and hence the scale used by both packers.
+        for stride in [1, 4, 16, 64] {
+            let pattern = [0.0, f32::EPSILON, 2.0, f32::EPSILON];
+            for shift in 0..4 {
+                values.extend((0..cols).map(|i| pattern[(i / stride + shift) % 4]));
+            }
+        }
+        let input = Array::from_f32(&device, values.len() / cols, cols, &values).unwrap();
+        let rotated = input.rotate().unwrap();
+        for precision in [LinearPrecision::Fp16, LinearPrecision::Int8] {
+            let expected = rotated.pack(Packing::Plain, precision).unwrap();
+            let actual = input.pack(Packing::Rotate, precision).unwrap();
+            assert_eq!(
+                actual.buffer.to_bytes().unwrap(),
+                expected.buffer.to_bytes().unwrap()
+            );
+            assert_eq!(
+                actual.scales.buffer.to_bytes().unwrap(),
+                expected.scales.buffer.to_bytes().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn rotate_pack_specializations_match_unfused_rotation_and_packing() {
+        let device = Device::new().unwrap();
+        for cols in [256usize, 2048, 2304, 5376, 14336, 16384, 16640] {
+            let rows = 3;
+            let values: Vec<f32> = (0..rows * cols)
+                .map(|i| {
+                    if i < cols {
+                        0.0
+                    } else {
+                        ((i * 29 + 7) % 197) as f32 / 98.0 - 1.0
+                    }
+                })
+                .collect();
+            let x = Array::from_f32(&device, rows, cols, &values).unwrap();
+            let rotated = x.rotate().unwrap();
+            for precision in [LinearPrecision::Fp16, LinearPrecision::Int8] {
+                let expected = rotated.pack(Packing::Plain, precision).unwrap();
+                let actual = x.pack(Packing::Rotate, precision).unwrap();
+                assert_eq!(
+                    actual.buffer.to_bytes().unwrap(),
+                    expected.buffer.to_bytes().unwrap(),
+                    "rotate packed bytes mismatch (cols={cols}, precision={precision:?})"
+                );
+                assert_eq!(
+                    actual.scales.buffer.to_bytes().unwrap(),
+                    expected.scales.buffer.to_bytes().unwrap(),
+                    "rotate scales mismatch (cols={cols}, precision={precision:?})"
+                );
+            }
+            let gated_values: Vec<f32> = (0..rows * 2 * cols)
+                .map(|i| ((i * 31 + 3) % 193) as f32 / 96.0 - 1.0)
+                .collect();
+            let gx = Array::from_f32(&device, rows, 2 * cols, &gated_values).unwrap();
+            let expected_rotated = gx.swiglu().unwrap().rotate().unwrap();
+            for precision in [LinearPrecision::Fp16, LinearPrecision::Int8] {
+                let expected = expected_rotated.pack(Packing::Plain, precision).unwrap();
+                let actual = gx.pack(Packing::GatedRotate, precision).unwrap();
+                assert_eq!(
+                    actual.buffer.to_bytes().unwrap(),
+                    expected.buffer.to_bytes().unwrap(),
+                    "gated rotate packed bytes mismatch (cols={cols}, precision={precision:?})"
+                );
+                assert_eq!(
+                    actual.scales.buffer.to_bytes().unwrap(),
+                    expected.scales.buffer.to_bytes().unwrap(),
+                    "gated rotate scales mismatch (cols={cols}, precision={precision:?})"
+                );
+            }
+            let expected_int8 = rotated.pack(Packing::Plain, LinearPrecision::Int8).unwrap();
+            let offset = 13usize;
+            let mut sentinels = vec![0x71u8; rows * cols + offset + 9];
+            let out_buf = device.alloc(sentinels.len(), Some(&sentinels)).unwrap();
+            let out_scales = Array::empty(&device, rows, 1).unwrap();
+            device
+                .run(
+                    "rotate_pack_int8",
+                    &[&x.buffer, &out_buf, &out_scales.buffer],
+                    &[cols as u32, 0, offset as u32],
+                    rows,
+                    true,
+                )
+                .unwrap();
+            sentinels[offset..offset + rows * cols]
+                .copy_from_slice(&expected_int8.buffer.to_bytes().unwrap());
+            assert_eq!(
+                out_buf.to_bytes().unwrap(),
+                sentinels,
+                "rotate_pack_int8 bytes mismatch (cols={cols})"
+            );
+            assert_eq!(
+                out_scales.buffer.to_bytes().unwrap(),
+                expected_int8.scales.buffer.to_bytes().unwrap(),
+                "rotate_pack_int8 scales mismatch (cols={cols})"
+            );
+        }
+    }
+
+    #[test]
     fn packing_stored_rows_preserves_scales_and_neighbouring_ranges() {
         let device = Device::new().unwrap();
         for (rows, cols, direct) in [
             (63, 256, false),
             (64, 256, true),
+            (64, 2048, true),
+            (64, 2304, true),
             (65, 5376, true),
             (64, 14336, true),
             (64, 14592, false),
@@ -3371,7 +3487,9 @@ mod tests {
             (65, 73, 257),
             (3, 7, 5376),
             (1, 32, 256),
+            (13, 300, 512),
             (19, 259, 512),
+            (47, 544, 512),
             (63, 257, 256),
             (64, 32, 256),
             (65, 64, 512),

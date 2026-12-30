@@ -1,13 +1,117 @@
 namespace h3gpu
 
+@derive(Copy, Eq)
+struct Prepared {
+    first: u64
+    second: u64
+    bytes: u64
+}
+
+struct PreparedOp {
+    file: u64
+    offset: u64
+    key: str
+    raw: h3graph.Buffer
+    first: h3graph.Buffer
+    second: Option<h3graph.Buffer>
+    kind: u64
+    spec: u64
+    cached_bytes: u64
+    skip: u64
+}
+
+fn PreparedOp.cache_key(p: PreparedOp) -> ((u64, u64, u64), (u64, u64)) {
+    ((p.file, p.offset, p.raw.bytes), (p.kind, p.spec))
+}
+
+const MAX_CACHED_CONVERT_BYTES: u64 = 1048576
+
+priv fn prepared_elem_bytes(code: u32) -> Option<u64> {
+    match code {
+        0 => .Some(4)
+        1 => .Some(2)
+        2 => .Some(2)
+        3 => .Some(1)
+        _ => .None
+    }
+}
+
+// Prepared outputs are retained and shared across steps, so every downstream consumer
+// in the graph must treat them as read-only.
+fn prepared_match(g: h3graph.Graph, plan: h3graph.Schedule, i: u64) -> Option<PreparedOp> {
+    let .Bind { buf: raw, source } = g.ops[i] else { return .None }
+    let .Checkpoint { file, offset, key } = source else { return .None }
+    if plan.release[i].len() != 0 { return .None }
+    if i + 3 < g.ops.len() {
+        if g.ops[i + 1] is .Bind { buf: values, source: .Empty } &&
+            g.ops[i + 2] is .Bind { buf: scales, source: .Empty } &&
+            g.ops[i + 3] is .Kernel { name, args, params, count, groups } &&
+            name == "rotate_pack_int8" &&
+            args.len() == 3 && args[0] == raw && args[1] == values && args[2] == scales &&
+            params.len() == 3 && params[0] == raw.cols.to_u32() && params[1] <= 2 && params[2] == 0 &&
+            prepared_elem_bytes(params[1]) is .Some(elem_bytes) && raw.bytes == raw.len() * elem_bytes &&
+            count == raw.rows && groups &&
+            values.bytes == raw.len() && scales.bytes == raw.rows * 4 &&
+            plan.scratch[values.index()] && plan.scratch[scales.index()] &&
+            plan.release[i + 1].len() == 0 && plan.release[i + 2].len() == 0 &&
+            plan.release[i + 3].len() == 1 && plan.release[i + 3][0] == raw.index() {
+            let spec = (params[0].to_u64() << 32) | params[1].to_u64()
+            return .Some(PreparedOp {
+                file, offset, key: key.clone(), raw, first: values, second: .Some(scales),
+                kind: 1, spec, cached_bytes: values.bytes + scales.bytes, skip: 3
+            })
+        }
+    }
+    if i + 2 < g.ops.len() {
+        if g.ops[i + 1] is .Bind { buf: out, source: .Empty } &&
+            g.ops[i + 2] is .Kernel { name, args, params, count, groups } &&
+            args.len() == 2 && args[0] == raw && args[1] == out &&
+            params.len() == 3 && params[0] == raw.len().to_u32() &&
+            prepared_elem_bytes(params[1]) is .Some(elem_bytes) && raw.bytes == raw.len() * elem_bytes &&
+            count == raw.len() && !groups &&
+            plan.scratch[out.index()] &&
+            plan.release[i + 1].len() == 0 &&
+            plan.release[i + 2].len() == 1 && plan.release[i + 2][0] == raw.index() {
+            if name == "scaled_half_weight" && out.bytes == raw.len() * 2 {
+                let spec = (params[2].to_u64() << 32) | params[1].to_u64()
+                return .Some(PreparedOp {
+                    file, offset, key: key.clone(), raw, first: out, second: .None,
+                    kind: 2, spec, cached_bytes: out.bytes, skip: 2
+                })
+            }
+            if name == "convert_float" && params[2] == 0 &&
+                out.bytes == raw.len() * 4 && out.bytes <= MAX_CACHED_CONVERT_BYTES {
+                return .Some(PreparedOp {
+                    file, offset, key: key.clone(), raw, first: out, second: .None,
+                    kind: 3, spec: params[1].to_u64(), cached_bytes: out.bytes, skip: 2
+                })
+            }
+        }
+    }
+    .None
+}
+
 struct Cache {
     buffers: Map<(u64, u64, u64), u64>
+    prepared: Map<((u64, u64, u64), (u64, u64)), Prepared>
     keep: bool = false
     layers_only: bool = false
     limit: u64 = 0
     bytes: u64 = 0
     hits: u64 = 0
     reads: u64 = 0
+}
+
+fn Cache.scratch_only(limit: u64) -> Cache {
+    Cache { buffers: Map.new(), prepared: Map.new(), keep: false, layers_only: false, limit }
+}
+
+fn Cache.resident() -> Cache {
+    Cache { buffers: Map.new(), prepared: Map.new(), keep: true, layers_only: false, limit: 0 }
+}
+
+fn Cache.layers() -> Cache {
+    Cache { buffers: Map.new(), prepared: Map.new(), keep: true, layers_only: true, limit: 0 }
 }
 
 pub linear struct Weights {
@@ -21,9 +125,9 @@ pub linear struct Weights {
 
 pub fn Weights.new(d: Device, move files: Files) -> Weights {
     Weights { files: move files, ctx: d.ctx,
-        cache: Cache { buffers: Map.new(), keep: true }, setup: Cache { buffers: Map.new(), keep: true },
-        media: Cache { buffers: Map.new(), keep: true },
-        encoder: Cache { buffers: Map.new(), keep: true, layers_only: true } }
+        cache: Cache.resident(), setup: Cache.resident(),
+        media: Cache.resident(),
+        encoder: Cache.layers() }
 }
 
 pub fn Weights.stats(w: Weights) -> (u64, u64, u64) {
@@ -38,13 +142,20 @@ pub fn Weights.held(w: Weights) -> u64 { w.cache.bytes+w.setup.bytes+w.media.byt
 
 pub fn Weights.retained(w: Weights, file: u64) -> bool {
     for span in w.encoder.buffers.keys() { if span.0 == file { return true } }
+    for key in w.encoder.prepared.keys() { if key.0.0 == file { return true } }
     for span in w.media.buffers.keys() { if span.0 == file { return true } }
+    for key in w.media.prepared.keys() { if key.0.0 == file { return true } }
     false
 }
 
 fn Cache.purge(mut c: Cache, ctx: u64) needs { Gpu } {
     for h in c.buffers.values_view() { Gpu.release(ctx, h) }
     c.buffers.clear()
+    for p in c.prepared.values_view() {
+        Gpu.release(ctx, p.first)
+        if p.second != 0 { Gpu.release(ctx, p.second) }
+    }
+    c.prepared.clear()
     c.bytes = 0
 }
 
@@ -52,6 +163,14 @@ fn Cache.remove(mut c: Cache, ctx: u64, span: (u64,u64,u64)) needs { Gpu } {
     if c.buffers.remove(span) is .Some(h) {
         Gpu.release(ctx,h)
         c.bytes -= span.2
+    }
+}
+
+fn Cache.remove_prepared(mut c: Cache, ctx: u64, key: ((u64,u64,u64),(u64,u64))) needs { Gpu } {
+    if c.prepared.remove(key) is .Some(p) {
+        Gpu.release(ctx, p.first)
+        if p.second != 0 { Gpu.release(ctx, p.second) }
+        c.bytes -= p.bytes
     }
 }
 
@@ -63,9 +182,17 @@ fn Cache.trim(mut c: Cache, ctx: u64, limit: u64, prefer: Option<u64>) needs { G
             if span.0 != id { c.remove(ctx,span) }
             if c.bytes <= limit { return }
         }
+        for key in c.prepared.keys() {
+            if key.0.0 != id { c.remove_prepared(ctx,key) }
+            if c.bytes <= limit { return }
+        }
     }
     for span in c.buffers.keys() {
         c.remove(ctx,span)
+        if c.bytes <= limit { return }
+    }
+    for key in c.prepared.keys() {
+        c.remove_prepared(ctx,key)
         if c.bytes <= limit { break }
     }
 }
@@ -73,6 +200,9 @@ fn Cache.trim(mut c: Cache, ctx: u64, limit: u64, prefer: Option<u64>) needs { G
 fn Cache.forget(mut c: Cache, ctx: u64, first: u64, end: u64) needs { Gpu } {
     for span in c.buffers.keys() {
         if span.0 >= first && span.0 < end { c.remove(ctx,span) }
+    }
+    for key in c.prepared.keys() {
+        if key.0.0 >= first && key.0.0 < end { c.remove_prepared(ctx,key) }
     }
 }
 
@@ -136,33 +266,41 @@ fn Cache.fits(c: Cache, bytes: u64, reserved: u64) -> bool {
     c.bytes <= c.limit && reserved <= c.limit - c.bytes && bytes <= c.limit - c.bytes - reserved
 }
 
-fn Cache.ahead(c: Cache, d: Device, files: Files, g: h3graph.Graph, start: u64) -> Option<Pending>
+fn Cache.ahead(c: Cache, d: Device, files: Files, g: h3graph.Graph, plan: h3graph.Schedule, start: u64) -> Option<Pending>
     needs { Gpu, Reader } {
-    for at in start..g.ops.len() {
+    let at = start
+    while at < g.ops.len() {
+        if c.keep && prepared_match(g, plan, at) is .Some(p) {
+            if !c.prepared.contains(p.cache_key()) &&
+                !c.buffers.contains((p.file, p.offset, p.raw.bytes)) &&
+                p.raw.bytes > READ_CHUNK {
+                let need = std.num.max(p.raw.bytes, p.cached_bytes)
+                if !c.accepts(p.key) || !c.fits(need, 0) { return .None }
+                let pending = start_read(d, files, p.file, p.offset, p.raw.bytes, p.key, at, { => false }) ?? return .None
+                return .Some(move pending)
+            }
+            at += p.skip + 1
+            continue
+        }
         if g.ops[at] is .Bind { buf, source } && buf.bytes > READ_CHUNK {
             if source is .Checkpoint { file, offset, key } {
-                if c.buffers.contains((file,offset,buf.bytes)) { continue }
+                if c.buffers.contains((file,offset,buf.bytes)) {
+                    at += 1
+                    continue
+                }
                 // Pending bytes count against the same reservation as retained layers.
                 if (c.keep && !c.accepts(key)) || !c.fits(buf.bytes, 0) { return .None }
                 let pending = start_read(d,files,file,offset,buf.bytes,key,at,{ => false }) ?? return .None
                 return .Some(move pending)
             }
         }
+        at += 1
     }
     .None
 }
 
-fn Cache.weight(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, bytes: u64, key: str,
-    mut ahead: Option<Pending>, at: u64, reclaim: () -> bool from { reclaim }) -> (u64, bool) needs { Gpu, Reader } fails { h3graph.Problem } {
-    let span = (id, offset, bytes)
-    if c.buffers.lookup(span) is .Some(h) {
-        c.hits += 1
-        return (h, true)
-    }
-    let reserved = 0u64
-    if ahead is .Some(waiting) {
-        if waiting.at != at { reserved = waiting.bytes }
-    }
+fn Cache.read_raw(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, bytes: u64, key: str,
+    mut ahead: Option<Pending>, at: u64, reclaim: () -> bool from { reclaim }) -> u64 needs { Gpu, Reader } fails { h3graph.Problem } {
     let pending = if bytes > READ_CHUNK {
         if Gpu.submit(d.ctx) != 0 {
             fail h3graph.Problem { message: "cannot submit GPU work before reading $key" }
@@ -180,6 +318,21 @@ fn Cache.weight(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, byt
         Pending.finish(move transfer,d,key)?
     }
     c.reads += bytes
+    h
+}
+
+fn Cache.weight(mut c: Cache, d: Device, files: Files, id: u64, offset: u64, bytes: u64, key: str,
+    mut ahead: Option<Pending>, at: u64, reclaim: () -> bool from { reclaim }) -> (u64, bool) needs { Gpu, Reader } fails { h3graph.Problem } {
+    let span = (id, offset, bytes)
+    if c.buffers.lookup(span) is .Some(h) {
+        c.hits += 1
+        return (h, true)
+    }
+    let reserved = 0u64
+    if ahead is .Some(waiting) {
+        if waiting.at != at { reserved = waiting.bytes }
+    }
+    let h = c.read_raw(d, files, id, offset, bytes, key, mut ahead, at, reclaim)?
     if c.keep && c.accepts(key) && c.fits(bytes, reserved) {
         Gpu.mark_weight(h)
         c.buffers.insert(span, h)
@@ -278,23 +431,44 @@ struct Reservation { sampler: u64, setup: u64, streaming: bool, media_limit: u64
 
 // A single checkpoint span can be bound by several operations. Count it
 // once whether the first binding hits a resident handle or reads the file.
-fn Cache.demand(c: Cache, g: h3graph.Graph, room: u64) -> Option<u64> {
-    c.demand_from(g,room,c.bytes)
+fn Cache.demand(c: Cache, g: h3graph.Graph, plan: h3graph.Schedule, room: u64) -> Option<u64> {
+    c.demand_from(g,plan,room,c.bytes)
 }
 
-fn Cache.demand_from(c: Cache, g: h3graph.Graph, room: u64, held: u64) -> Option<u64> {
+fn Cache.demand_from(c: Cache, g: h3graph.Graph, plan: h3graph.Schedule, room: u64, held: u64) -> Option<u64> {
     if held > room { return .None }
     let missing = Map.new<(u64,u64,u64),bool>()
+    let missing_prepared = Map.new<((u64,u64,u64),(u64,u64)),bool>()
     let bytes = held
-    for i in 0..g.ops.len() {
+    let i = 0u64
+    while i < g.ops.len() {
+        if prepared_match(g, plan, i) is .Some(p) {
+            if c.accepts(p.key) {
+                let pkey = p.cache_key()
+                if !c.prepared.contains(pkey) && !missing_prepared.contains(pkey) {
+                    if p.cached_bytes > room - bytes { return .None }
+                    missing_prepared.insert(pkey, true)
+                    bytes += p.cached_bytes
+                }
+            }
+            i += p.skip + 1
+            continue
+        }
         if g.ops[i] is .Bind { buf, source } && source is .Checkpoint { file, offset, key } {
-            if !c.accepts(key) { continue }
+            if !c.accepts(key) {
+                i += 1
+                continue
+            }
             let span = (file,offset,buf.bytes)
-            if c.buffers.contains(span) || missing.contains(span) { continue }
+            if c.buffers.contains(span) || missing.contains(span) {
+                i += 1
+                continue
+            }
             if buf.bytes > room-bytes { return .None }
             missing.insert(span,true)
             bytes += buf.bytes
         }
+        i += 1
     }
     .Some(bytes)
 }
@@ -305,12 +479,12 @@ fn WeightUse.reservation(usage: WeightUse, sampler: Cache, setup: Cache, media: 
     // The sampler can displace setup weights, and both take precedence over decoders.
     // Independent graphs never borrow handles, even when file numbers coincide.
     if usage is .Sampler {
-        let wanted = sampler.demand(g,room)
+        let wanted = sampler.demand(g,plan,room)
         return Reservation { sampler: wanted ?? room, setup: setup.bytes, streaming: overlap && wanted is .None }
     }
     let left = room-std.num.min(room,sampler.bytes)
     if usage is .Setup {
-        let wanted = setup.demand(g,left)
+        let wanted = setup.demand(g,plan,left)
         return Reservation { sampler: sampler.bytes, setup: wanted ?? left, streaming: overlap && wanted is .None }
     }
     if usage is .Decoder(file) {
@@ -319,8 +493,13 @@ fn WeightUse.reservation(usage: WeightUse, sampler: Cache, setup: Cache, media: 
         for span in media.buffers.keys() {
             if span.0 == file { held += span.2 }
         }
+        for key in media.prepared.keys() {
+            if key.0.0 == file {
+                if media.prepared.lookup(key) is .Some(p) { held += p.bytes }
+            }
+        }
         // Evict other decoders before streaming a weight for this one.
-        let wanted = media.demand_from(g,free,held)
+        let wanted = media.demand_from(g,plan,free,held)
         let keep = if wanted is .Some(n) { free-(n-held) } else { held }
         return Reservation { sampler: sampler.bytes, setup: setup.bytes, media_limit: keep,
             streaming: overlap && wanted is .None }
@@ -411,9 +590,9 @@ test "streamed weights leave space for exact lengths and the next checkpoint rea
     assert retention_limit(g,plan,72,[512,8]) == 0
     assert retention_limit(g,plan,0,[512,8]) == 0
     assert retention_limit(g,plan,200,[0,0]) == 200
-    let empty = Cache { buffers: Map.new() }
-    assert empty.demand(g,288) is .Some(_)
-    assert empty.demand(g,287) is .None
+    let empty = Cache.scratch_only(0)
+    assert empty.demand(g,plan,288) is .Some(_)
+    assert empty.demand(g,plan,287) is .None
 }
 
 test "retention counts overlapping buffers of one length independently" {
@@ -430,14 +609,15 @@ test "retention counts overlapping buffers of one length independently" {
 
 test "a disjoint resident span cannot pay for the next graph" {
     let g = h3graph.Graph.new()
-    let resident = Cache { buffers: Map.new(), keep: true, bytes: 256 }
+    let resident = Cache.resident()
+    resident.bytes = 256
     for i in 0..4 {
         let _ = g.bind(1,64,64,.Checkpoint { file: 1, offset: i*64, key: "weight" })?
         resident.buffers.insert((1,i*64,64),i+1)
     }
     let plan = g.schedule([])?
     assert plan.peak == 64 && plan.traffic == 256
-    let empty = Cache { buffers: Map.new(), keep: true }
+    let empty = Cache.resident()
     assert !WeightUse.Sampler.reservation(resident,empty,empty,g,plan,256,true).streaming
     assert WeightUse.Setup.reservation(resident,empty,empty,g,plan,256,true).streaming
     assert WeightUse.Independent.reservation(resident,empty,empty,g,plan,512,true).streaming
@@ -446,7 +626,7 @@ test "a disjoint resident span cannot pay for the next graph" {
     resident.buffers.insert((2,0,64),5)
     assert WeightUse.Sampler.reservation(resident,empty,empty,g,plan,256,true).streaming
     assert WeightUse.Setup.reservation(empty,resident,empty,g,plan,256,true).streaming
-    assert resident.demand(g,320) is .Some(_)
+    assert resident.demand(g,plan,320) is .Some(_)
     assert retention_limit(g,plan,256,[256,4]) == 192
 }
 
@@ -466,10 +646,12 @@ test "a disjoint sampler evicts setup before streaming a weight that fits" {
     for offset in [0u64,64] {
         let _ = g.bind(1,64,64,.Checkpoint { file: 2, offset, key: "new" })?
     }
-    let media = Cache { buffers: Map.new() }
-    let sampler = Cache { buffers: Map.new(), bytes: 128, keep: true }
+    let media = Cache.scratch_only(0)
+    let sampler = Cache.resident()
+    sampler.bytes = 128
     sampler.buffers.insert((1,0,128),11)
-    let setup = Cache { buffers: Map.new(), bytes: 128, keep: true }
+    let setup = Cache.resident()
+    setup.bytes = 128
     setup.buffers.insert((3,0,128),12)
     let plan = g.schedule([])?
     let r = WeightUse.Sampler.reservation(sampler,setup,media,g,plan,256,true)
@@ -485,9 +667,9 @@ test "a checkpoint bound twice reserves only one allocation before and after a h
     }
     let plan = g.schedule([])?
     assert plan.traffic == 192
-    let media = Cache { buffers: Map.new() }
-    let sampler = Cache { buffers: Map.new(), keep: true }
-    let setup = Cache { buffers: Map.new(), keep: true }
+    let media = Cache.scratch_only(0)
+    let sampler = Cache.resident()
+    let setup = Cache.resident()
     let cold = WeightUse.Sampler.reservation(sampler,setup,media,g,plan,96,true)
     assert !cold.streaming && cold.sampler == 96
     sampler.buffers.insert((1,0,96),7)
@@ -500,10 +682,12 @@ test "prompt setup can reclaim decoder space without displacing sampler weights"
     let g = h3graph.Graph.new()
     let _ = g.bind(1,96,96,.Checkpoint { file: 1, offset: 0, key: "prompt" })?
     let plan = g.schedule([])?
-    let sampler = Cache { buffers: Map.new(), bytes: 128, keep: true }
+    let sampler = Cache.resident()
+    sampler.bytes = 128
     sampler.buffers.insert((0,0,128),11)
-    let setup = Cache { buffers: Map.new(), keep: true }
-    let media = Cache { buffers: Map.new(), bytes: 96, keep: true }
+    let setup = Cache.resident()
+    let media = Cache.resident()
+    media.bytes = 96
     media.buffers.insert((2,0,96),12)
     let r = WeightUse.Setup.reservation(sampler,setup,media,g,plan,224,true)
     assert !r.streaming && r.sampler == 128 && r.setup == 96
@@ -517,11 +701,14 @@ test "decoder demand borrows only its own handles in spare space" {
     let g = h3graph.Graph.new()
     let _ = g.bind(1,64,64,.Checkpoint { file: 1, offset: 0, key: "decode" })?
     let plan = g.schedule([])?
-    let sampler = Cache { buffers: Map.new(), bytes: 64, keep: true }
+    let sampler = Cache.resident()
+    sampler.bytes = 64
     sampler.buffers.insert((0,0,64),11)
-    let setup = Cache { buffers: Map.new(), bytes: 64, keep: true }
+    let setup = Cache.resident()
+    setup.bytes = 64
     setup.buffers.insert((1,0,64),12)
-    let media = Cache { buffers: Map.new(), bytes: 64, keep: true }
+    let media = Cache.resident()
+    media.bytes = 64
     media.buffers.insert((2,0,64),13)
     let cold = WeightUse.Decoder(1).reservation(sampler,setup,media,g,plan,192,true)
     assert !cold.streaming && cold.sampler == 64 && cold.setup == 64 && cold.media_limit == 0
@@ -537,7 +724,9 @@ test "decoder demand borrows only its own handles in spare space" {
 }
 
 test "retaining a small weight preserves room for the queued read" {
-    let cache = Cache { buffers: Map.new(), keep: true, limit: 72, bytes: 8 }
+    let cache = Cache.resident()
+    cache.limit = 72
+    cache.bytes = 8
     assert cache.fits(4, 60)
     assert !cache.fits(5, 60)
     assert cache.fits(64, 0)
@@ -548,7 +737,9 @@ test "retaining a small weight preserves room for the queued read" {
 }
 
 test "returning a weight transfers just that allocation from the cache" {
-    let cache = Cache { buffers: Map.new(), keep: true, limit: 16, bytes: 12 }
+    let cache = Cache.resident()
+    cache.limit = 16
+    cache.bytes = 12
     cache.buffers.insert((0,0,4), 11)
     cache.buffers.insert((0,4,8), 12)
     cache.detach(12)?
@@ -556,4 +747,82 @@ test "returning a weight transfers just that allocation from the cache" {
     assert cache.buffers.contains((0,0,4)) && !cache.buffers.contains((0,4,8))
     assert (try cache.detach(12)).is_err()
     assert cache.bytes == 4 && cache.buffers.len() == 1
+}
+
+test "prepared weight patterns match rotate_pack_int8, scaled_half_weight, and small convert_float" {
+    let g = h3graph.Graph.new()
+    // Pattern 1: rotate_pack_int8 (64 x 256 BF16 -> 16384 B INT8 + 256 B scales)
+    let down = g.bind(64, 256, 32768, .Checkpoint { file: 1, offset: 0, key: "lora.a.down" })?
+    let vals = g.bind(64, 256, 16384, .Empty)?
+    let sc = g.empty(64, 1)?
+    g.run("rotate_pack_int8", [down, vals, sc], [256, 2, 0], 64, true)?
+    // Pattern 2: scaled_half_weight (32 x 64 BF16 -> 4096 B FP16)
+    let up = g.bind(32, 64, 4096, .Checkpoint { file: 1, offset: 32768, key: "lora.a.up" })?
+    let up_h = g.bind(32, 64, 4096, .Empty)?
+    g.run("scaled_half_weight", [up, up_h], [2048, 2, (0.5f32).to_bits()], 2048, false)?
+    // Pattern 3: small convert_float (1 x 64 BF16 -> 256 B FP32)
+    let norm = g.bind(1, 64, 128, .Checkpoint { file: 0, offset: 0, key: "norm.weight" })?
+    let norm_f = g.empty(1, 64)?
+    g.run("convert_float", [norm, norm_f], [64, 2, 0], 64, false)?
+    // Non-match: raw checkpoint used again later
+    let shared = g.bind(1, 64, 128, .Checkpoint { file: 0, offset: 128, key: "shared" })?
+    let shared_f = g.empty(1, 64)?
+    g.run("convert_float", [shared, shared_f], [64, 2, 0], 64, false)?
+    // Non-match: oversized convert_float (> 1 MiB)
+    let big = g.bind(512, 1024, 1048576, .Checkpoint { file: 0, offset: 256, key: "big" })?
+    let big_f = g.empty(512, 1024)?
+    g.run("convert_float", [big, big_f], [524288, 2, 0], 524288, false)?
+    // Consumer op keeping prepared outputs live and touching `shared` a second time
+    let out = g.empty(1, 64)?
+    g.run("consumer", [vals, sc, up_h, norm_f, shared, shared_f, big_f, out], [], 1, false)?
+    let plan = g.schedule([out])?
+
+    let m1 = prepared_match(g, plan, 0)
+    assert m1 is .Some(p1) && p1.kind == 1 && p1.cached_bytes == 16640 && p1.skip == 3
+    let m2 = prepared_match(g, plan, 4)
+    assert m2 is .Some(p2) && p2.kind == 2 && p2.cached_bytes == 4096 && p2.skip == 2
+    let m3 = prepared_match(g, plan, 7)
+    assert m3 is .Some(p3) && p3.kind == 3 && p3.cached_bytes == 256 && p3.skip == 2
+    assert prepared_match(g, plan, 10).is_none()
+    assert prepared_match(g, plan, 13).is_none()
+
+    // Demand counts prepared sizes (16640 + 4096 + 256) + raw unmatched sizes (128 + 1048576) = 1069696
+    let cache = Cache.resident()
+    assert cache.demand(g, plan, 1069696) == .Some(1069696)
+    assert cache.demand(g, plan, 1069695).is_none()
+    // Demand is identical whether keep is currently false or true (e.g. before try_encoder enables keep).
+    let paused = Cache.resident()
+    paused.keep = false
+    assert paused.demand(g, plan, 1069696) == .Some(1069696)
+    assert paused.demand(g, plan, 1069695).is_none()
+    if m1 is .Some(p1) {
+        cache.prepared.insert(p1.cache_key(), Prepared { first: 101, second: 102, bytes: p1.cached_bytes })
+        cache.bytes += p1.cached_bytes
+    }
+    // Warm prepared entry needs zero additional bytes.
+    assert cache.demand(g, plan, 1069696) == .Some(1069696)
+}
+
+test "prepared_match rejects invalid dtype codes and raw byte width mismatches" {
+    let g = h3graph.Graph.new()
+    // Invalid dtype code 3 for rotate_pack_int8 (only F32/F16/BF16 allowed)
+    let bad_rot = g.bind(64, 256, 16384, .Checkpoint { file: 0, offset: 0, key: "lora.bad.down" })?
+    let rot_v = g.bind(64, 256, 16384, .Empty)?
+    let rot_s = g.empty(64, 1)?
+    g.run("rotate_pack_int8", [bad_rot, rot_v, rot_s], [256, 3, 0], 64, true)?
+    // Raw byte count does not match declared BF16 (2 B/elem) for convert_float
+    let bad_conv = g.bind(1, 32, 128, .Checkpoint { file: 0, offset: 16384, key: "norm.bad" })?
+    let bad_conv_f = g.empty(1, 32)?
+    g.run("convert_float", [bad_conv, bad_conv_f], [32, 2, 0], 32, false)?
+    // Unknown dtype code 4 for scaled_half_weight
+    let bad_half = g.bind(1, 16, 32, .Checkpoint { file: 0, offset: 16512, key: "lora.bad.up" })?
+    let bad_half_h = g.bind(1, 16, 32, .Empty)?
+    g.run("scaled_half_weight", [bad_half, bad_half_h], [16, 4, (1.0f32).to_bits()], 16, false)?
+    let out = g.empty(1, 16)?
+    g.run("consumer", [rot_v, rot_s, bad_conv_f, bad_half_h, out], [], 1, false)?
+    let plan = g.schedule([out])?
+
+    assert prepared_match(g, plan, 0).is_none()
+    assert prepared_match(g, plan, 4).is_none()
+    assert prepared_match(g, plan, 7).is_none()
 }

@@ -9,13 +9,16 @@
 //! are the same on every backend, so they live here. How the bytes reach the device, and how a
 //! backend knows that a region is free again, are its own business.
 
-use crate::direct_file::{DIRECT_ALIGNMENT, DirectFile};
+use crate::direct_file::{DIRECT_ALIGNMENT, DirectFile, PAGE};
 use crate::safetensors::{DType, SafeTensors, TensorInfo};
 use std::alloc::{Layout, alloc, dealloc};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
 
-/// Tensors of a unit start at multiples of this, which every kernel's vector loads accept.
+/// Default alignment for tensor allocations, sufficient for each kernel's vector loads.
 pub const UNIT_ALIGNMENT: usize = 256;
 
 /// Bytes a reader holds between the file and the unit, for a file that takes only aligned reads.
@@ -27,6 +30,8 @@ const DEFAULT_READ_THREADS: usize = 8;
 const READ_BYTES: usize = 16 << 20;
 /// Pieces closer than this are read in one pass rather than seeking over the gap.
 const MERGE_GAP: u64 = 4 << 20;
+// Avoid two extra reads for tensors too small to pollute the page cache.
+const PAGE_BIAS_MIN_BYTES: usize = 1 << 20;
 
 /// The bytes of one tensor, or of one part of a tensor, in a checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,7 +94,7 @@ pub struct Unit {
     pub name: String,
     tensors: Vec<UnitTensor>,
     bytes: usize,
-    /// What the tensors' offsets and the region's size are multiples of.
+    /// The alignment of each tensor's allocation, before any page offset for its values.
     alignment: usize,
 }
 
@@ -98,11 +103,10 @@ impl Unit {
         Self::aligned(name, UNIT_ALIGNMENT)
     }
 
-    /// A unit whose tensors start at multiples of `alignment`, a multiple of `UNIT_ALIGNMENT`,
-    /// such as a page, so that a backend can hand each tensor to the device where it lies.
+    /// Align allocations to a multiple of `UNIT_ALIGNMENT`, such as a device page.
     pub fn aligned(name: &str, alignment: usize) -> Self {
         assert!(
-            alignment.is_multiple_of(UNIT_ALIGNMENT),
+            alignment != 0 && alignment.is_multiple_of(UNIT_ALIGNMENT),
             "{name}: an alignment of {alignment} bytes"
         );
         Unit {
@@ -117,6 +121,14 @@ impl Unit {
         &self.tensors
     }
 
+    /// Each allocation's start and the tensor it holds. A prefix before the tensor
+    /// can align its reads without changing the alignment of the allocation.
+    pub fn allocations(&self) -> impl Iterator<Item = (usize, &UnitTensor)> {
+        self.tensors
+            .iter()
+            .map(|t| (t.offset - t.offset % self.alignment, t))
+    }
+
     pub fn get(&self, name: &str) -> Option<&UnitTensor> {
         self.tensors.iter().find(|tensor| tensor.name == name)
     }
@@ -124,6 +136,31 @@ impl Unit {
     /// Bytes of the unit's region.
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// A compact copy of the selected allocations. Keep any padding within each
+    /// allocation so omitting a mapped tensor cannot misalign another one's reads.
+    pub fn subset(&self, mut include: impl FnMut(&UnitTensor) -> bool) -> Self {
+        let mut subset = Self::aligned(&self.name, self.alignment);
+        subset.tensors = self
+            .tensors
+            .iter()
+            .filter(|t| include(t))
+            .cloned()
+            .collect();
+        subset.lay_out();
+        subset
+    }
+
+    /// Match each eligible tensor's file position within a page, subject to the
+    /// device's alignment for its type. Apply after inserting or replacing tensors.
+    pub fn align_file_pages(&mut self, required: impl Fn(DType) -> usize) {
+        if self.alignment == PAGE {
+            for tensor in &mut self.tensors {
+                tensor.offset = page_offset(tensor, required(tensor.dtype));
+            }
+            self.lay_out();
+        }
     }
 
     /// Adds a tensor, or replaces the one of the same name, and lays the unit out again.
@@ -153,13 +190,63 @@ impl Unit {
             Some(kept) => *kept = tensor,
             None => self.tensors.push(tensor),
         }
+        self.lay_out();
+    }
+
+    fn lay_out(&mut self) {
+        let alignment = self.alignment;
         let mut offset = 0;
         for tensor in &mut self.tensors {
-            tensor.offset = offset;
-            offset = (offset + tensor.bytes()).next_multiple_of(self.alignment);
+            tensor.offset = offset + tensor.offset % alignment;
+            offset = (tensor.offset + tensor.bytes()).next_multiple_of(alignment);
         }
         self.bytes = offset;
     }
+}
+
+// Darwin may cache the rest of a large F_NOCACHE read if either end is unaligned.
+// Separate the two partial pages so the body can go straight into the destination.
+fn page_body(
+    offset: u64,
+    address: usize,
+    len: usize,
+    chunk: usize,
+    page: Option<usize>,
+) -> std::ops::Range<usize> {
+    let Some(page) = page else { return 0..len };
+    if address % page != offset as usize % page || !chunk.is_multiple_of(page) {
+        return 0..len;
+    }
+    let start = address.wrapping_neg() % page;
+    let body = len.saturating_sub(start) / page * page;
+    if body == 0 {
+        0..len
+    } else {
+        start..start + body
+    }
+}
+
+fn page_offset(tensor: &UnitTensor, alignment: usize) -> usize {
+    if tensor.arrangement != Arrangement::Contiguous || tensor.bytes() < PAGE_BIAS_MIN_BYTES {
+        return 0;
+    }
+    if !alignment.is_power_of_two() || alignment > PAGE {
+        return 0;
+    }
+    // A joined matrix can use this layout only when every piece lands at its file offset
+    // modulo a page. All pieces of the tensor still share one contiguous device view.
+    let bias = tensor.pieces[0].offset as usize % PAGE;
+    if !bias.is_multiple_of(alignment) {
+        return 0;
+    }
+    let mut offset = bias;
+    for piece in &tensor.pieces {
+        if piece.bytes == 0 || piece.offset as usize % PAGE != offset {
+            return 0;
+        }
+        offset = (offset + piece.bytes % PAGE) % PAGE;
+    }
+    bias
 }
 
 /// The checkpoints the pieces of a model's units come from.
@@ -172,6 +259,10 @@ pub struct Files {
 impl Files {
     pub fn paths(&self) -> &[PathBuf] {
         &self.paths
+    }
+
+    pub fn identities(&self) -> &[u64] {
+        &self.identities
     }
 
     /// The piece of `file` that holds `tensor`.
@@ -233,13 +324,176 @@ impl Drop for AlignedBuffer {
 // SAFETY: the buffer is plain memory owned by one reader.
 unsafe impl Send for AlignedBuffer {}
 
+struct ReadJob {
+    file: usize,
+    offset: u64,
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: Every ReadJob in a batch points to a disjoint subslice of the caller's `&mut [u8]`,
+// and `ReadPool::run` waits until all queued and active jobs finish before returning (including
+// on unwind via `InFlightGuard`), so no worker ever accesses memory past the borrow's lifetime.
+unsafe impl Send for ReadJob {}
+
+struct PoolState {
+    queue: Vec<ReadJob>,
+    active: usize,
+    error: Option<io::Error>,
+    shutdown: bool,
+}
+
+struct ReadPool {
+    shared: Arc<(Mutex<PoolState>, Condvar, Condvar)>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl ReadPool {
+    fn new() -> Self {
+        let shared = Arc::new((
+            Mutex::new(PoolState {
+                queue: Vec::new(),
+                active: 0,
+                error: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+        Self {
+            shared,
+            workers: Vec::new(),
+        }
+    }
+
+    // Grow before publishing the batch so a spawn error never leaves outstanding borrows.
+    fn grow(&mut self, files: &Arc<Vec<DirectFile>>, background_threads: usize) -> io::Result<()> {
+        while self.workers.len() < background_threads {
+            let worker_shared = Arc::clone(&self.shared);
+            let worker_files = Arc::clone(files);
+            let handle = std::thread::Builder::new()
+                .name("unit-reader".to_owned())
+                .spawn(move || Self::worker_loop(worker_shared, worker_files))?;
+            self.workers.push(handle);
+        }
+        Ok(())
+    }
+
+    fn execute_job(files: &[DirectFile], job: ReadJob) -> io::Result<()> {
+        // SAFETY: `ReadPool::run` guarantees the slice is disjoint from all other jobs in the
+        // batch and remains uniquely borrowed for the entire duration of active workers.
+        let place = unsafe { std::slice::from_raw_parts_mut(job.ptr, job.len) };
+        if files[job.file].read_at(job.offset, place)? != place.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the checkpoint is shorter than its header says",
+            ));
+        }
+        Ok(())
+    }
+
+    fn worker_loop(shared: Arc<(Mutex<PoolState>, Condvar, Condvar)>, files: Arc<Vec<DirectFile>>) {
+        let (lock, work_cv, done_cv) = &*shared;
+        loop {
+            let job = {
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(job) = state.queue.pop() {
+                        state.active += 1;
+                        break job;
+                    }
+                    if state.shutdown {
+                        return;
+                    }
+                    state = work_cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| Self::execute_job(&files, job)))
+                .unwrap_or_else(|_| Err(io::Error::other("a reader thread panicked")));
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(error) = result {
+                state.queue.clear();
+                if state.error.is_none() {
+                    state.error = Some(error);
+                }
+            }
+            state.active -= 1;
+            if state.active == 0 && state.queue.is_empty() {
+                done_cv.notify_one();
+            }
+        }
+    }
+
+    fn run(&mut self, files: &[DirectFile], jobs: Vec<ReadJob>) -> io::Result<()> {
+        struct InFlightGuard<'a>(&'a (Mutex<PoolState>, Condvar, Condvar));
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                let (lock, _, done_cv) = self.0;
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                state.queue.clear();
+                while state.active > 0 {
+                    state = done_cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+
+        let (lock, work_cv, done_cv) = &*self.shared;
+        {
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            debug_assert!(state.queue.is_empty() && state.active == 0);
+            state.queue = jobs;
+            state.error = None;
+            work_cv.notify_all();
+        }
+        let _guard = InFlightGuard(&self.shared);
+        loop {
+            let job = {
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                state.queue.pop()
+            };
+            let Some(job) = job else {
+                break;
+            };
+            if let Err(error) = Self::execute_job(files, job) {
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                state.queue.clear();
+                if state.error.is_none() {
+                    state.error = Some(error);
+                }
+                break;
+            }
+        }
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.active > 0 {
+            state = done_cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        match state.error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ReadPool {
+    fn drop(&mut self) {
+        let (lock, work_cv, _) = &*self.shared;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).shutdown = true;
+        work_cv.notify_all();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Reads units from their checkpoints with direct reads, so that a unit read at every step leaves
-/// nothing in the page cache. Where the files take reads at any offset, several threads read each
-/// tensor straight into its place. A file that takes only aligned reads goes through a staging
-/// buffer. The in-place reader honours MMH3_READ_WORKERS, including the calling thread.
+/// nothing in the page cache. Where the files take reads at any offset, a persistent pool of
+/// threads reads each tensor straight into its place. A file that takes only aligned reads goes
+/// through a staging buffer. The in-place reader honours MMH3_READ_WORKERS, including the calling
+/// thread.
 pub struct UnitReader {
-    files: Vec<DirectFile>,
+    files: Arc<Vec<DirectFile>>,
     threads: usize,
+    pool: Option<ReadPool>,
     /// Allocated only when some file takes only aligned reads.
     staging: Option<AlignedBuffer>,
 }
@@ -288,9 +542,10 @@ impl UnitReader {
             .any(DirectFile::is_direct)
             .then(|| AlignedBuffer::new(STAGING_BYTES));
         Ok(UnitReader {
-            files,
+            files: Arc::new(files),
             staging,
             threads,
+            pool: None,
         })
     }
 
@@ -316,18 +571,17 @@ impl UnitReader {
         }
         match self.staging.as_mut() {
             Some(staging) => Self::read_staged(&self.files, staging, unit, destination),
-            None => Self::read_in_place(&self.files, unit, destination, READ_BYTES, self.threads),
+            None => self.read_in_place(unit, destination, READ_BYTES),
         }
     }
 
     /// Reads each run of bytes that lies end to end in both a file and the unit straight into
     /// `destination`, with several threads, in reads of at most `read_bytes`.
     fn read_in_place(
-        files: &[DirectFile],
+        &mut self,
         unit: &Unit,
         destination: &mut [u8],
         read_bytes: usize,
-        threads: usize,
     ) -> io::Result<()> {
         // (file, offset in the file, offset in the unit, bytes), joined where they continue.
         let mut runs: Vec<(usize, u64, usize, usize)> = Vec::new();
@@ -358,6 +612,7 @@ impl UnitReader {
 
         // The runs never overlap in the unit, so each takes its own part of the destination.
         runs.sort_by_key(|run| run.2);
+        let page = crate::direct_file::page_aligned_reads();
         let mut reads = Vec::new();
         let mut rest = destination;
         let mut start = 0;
@@ -366,15 +621,24 @@ impl UnitReader {
             let (place, tail) = tail.split_at_mut(bytes);
             rest = tail;
             start = target + bytes;
-            for (index, chunk) in place.chunks_mut(read_bytes).enumerate() {
-                reads.push((file, offset + (index * read_bytes) as u64, chunk));
+            let body = page_body(offset, place.as_ptr() as usize, bytes, read_bytes, page);
+            let (head, rest) = place.split_at_mut(body.start);
+            let (middle, tail) = rest.split_at_mut(body.len());
+            let mut at = offset;
+            for chunk in [head, middle, tail]
+                .into_iter()
+                .flat_map(|part| part.chunks_mut(read_bytes))
+            {
+                let length = chunk.len();
+                reads.push((file, at, chunk));
+                at += length as u64;
             }
         }
         // Taken from the end, so the files are read from their starts.
         reads.sort_by_key(|read| std::cmp::Reverse((read.0, read.1)));
 
         let read = |(file, offset, place): (usize, u64, &mut [u8])| {
-            if files[file].read_at(offset, place)? != place.len() {
+            if self.files[file].read_at(offset, place)? != place.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "the checkpoint is shorter than its header says",
@@ -382,31 +646,23 @@ impl UnitReader {
             }
             Ok(())
         };
-        let threads = threads.min(reads.len());
+        let threads = self.threads.min(reads.len());
         if threads <= 1 {
             return reads.into_iter().rev().try_for_each(read);
         }
 
-        let reads = std::sync::Mutex::new(reads);
-        let cancel = |_: &io::Error| reads.lock().unwrap().clear();
-        let drain = || -> io::Result<()> {
-            loop {
-                let Some(part) = reads.lock().unwrap().pop() else {
-                    return Ok(());
-                };
-                read(part).inspect_err(cancel)?;
-            }
-        };
-        std::thread::scope(|scope| {
-            let workers = (1..threads)
-                .map(|_| std::thread::Builder::new().spawn_scoped(scope, drain))
-                .collect::<io::Result<Vec<_>>>()
-                .inspect_err(cancel)?;
-            drain()?;
-            workers
-                .into_iter()
-                .try_for_each(|worker| worker.join().expect("a reader thread panicked"))
-        })
+        let pool = self.pool.get_or_insert_with(ReadPool::new);
+        pool.grow(&self.files, threads - 1)?;
+        let jobs = reads
+            .into_iter()
+            .map(|(file, offset, place)| ReadJob {
+                file,
+                offset,
+                ptr: place.as_mut_ptr(),
+                len: place.len(),
+            })
+            .collect();
+        pool.run(&self.files, jobs)
     }
 
     /// Reads aligned ranges covering the pieces into `staging` and copies the pieces from there.
@@ -707,11 +963,17 @@ mod tests {
 
         let reader = UnitReader::new(&files).unwrap();
         // Reads in place need a file that takes reads at any offset, which a direct one may not.
-        let buffered = [DirectFile::open_buffered(&path).unwrap()];
         for threads in [1, 2, 8] {
-            for read_bytes in [READ_BYTES, 1000] {
+            let mut buffered = UnitReader {
+                files: Arc::new(vec![DirectFile::open_buffered(&path).unwrap()]),
+                threads,
+                pool: None,
+                staging: None,
+            };
+            for read_bytes in [READ_BYTES, 1000, 1000] {
                 let mut destination = vec![0u8; unit.bytes()];
-                UnitReader::read_in_place(&buffered, &unit, &mut destination, read_bytes, threads)
+                buffered
+                    .read_in_place(&unit, &mut destination, read_bytes)
                     .unwrap();
                 assert!(
                     destination == expected,
@@ -725,16 +987,106 @@ mod tests {
             UnitReader::read_staged(&reader.files, &mut staging, &unit, &mut destination).unwrap();
             assert!(destination == expected, "staged through {staging_bytes}");
         }
-        let truncated = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        truncated.set_len(0).unwrap();
+        let saved = std::fs::read(&path).unwrap();
         for threads in [1, 2, 8] {
+            let mut buffered = UnitReader {
+                files: Arc::new(vec![DirectFile::open_buffered(&path).unwrap()]),
+                threads,
+                pool: None,
+                staging: None,
+            };
+            // Warm the persistent pool, fail on a truncated file, restore, and reuse the pool.
             let mut destination = vec![0u8; unit.bytes()];
-            let error =
-                UnitReader::read_in_place(&buffered, &unit, &mut destination, 1000, threads)
-                    .unwrap_err();
+            buffered
+                .read_in_place(&unit, &mut destination, 1000)
+                .unwrap();
+            assert!(destination == expected);
+
+            let truncated = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            truncated.set_len(0).unwrap();
+            let error = buffered
+                .read_in_place(&unit, &mut destination, 1000)
+                .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+
+            std::fs::write(&path, &saved).unwrap();
+            destination.fill(0);
+            buffered
+                .read_in_place(&unit, &mut destination, 1000)
+                .unwrap();
+            assert!(destination == expected, "{threads} readers after error");
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn pool_grows_lazily_to_each_batch_and_keeps_its_high_water_mark() {
+        let path = std::env::temp_dir().join(format!("mmh3-streaming-grow-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..8192).map(|index| (index % 251) as u8).collect();
+        write_checkpoint(&path, &[("bytes", &bytes)]);
+        let file = SafeTensors::open(&path).unwrap();
+        let mut files = Files::default();
+        let piece = files.piece(&file, file.get("bytes").unwrap());
+        let mut unit = Unit::new("layer");
+        unit.insert(
+            "bytes",
+            DType::U8,
+            vec![bytes.len()],
+            vec![piece],
+            Arrangement::Contiguous,
+        );
+        let mut reader = UnitReader {
+            files: Arc::new(vec![DirectFile::open_buffered(&path).unwrap()]),
+            threads: 8,
+            pool: None,
+            staging: None,
+        };
+        for (read_bytes, expected_workers) in [(4096, 1), (1024, 7), (3000, 7)] {
+            let mut destination = vec![0u8; unit.bytes()];
+            reader
+                .read_in_place(&unit, &mut destination, read_bytes)
+                .unwrap();
+            assert_eq!(&destination[..bytes.len()], &bytes[..]);
+            assert_eq!(
+                reader.pool.as_ref().unwrap().workers.len(),
+                expected_workers,
+                "reads of {read_bytes} bytes"
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn worker_panic_surfaces_as_io_error_without_hanging() {
+        let files = Arc::new(Vec::<DirectFile>::new());
+        let mut pool = ReadPool::new();
+        pool.grow(&files, 1).unwrap();
+        let mut buf = [0u8; 4];
+        // Push one out-of-range file job directly onto the pool queue and park the caller until
+        // the background worker runs it and unwinds, proving worker_loop recovers cleanly.
+        let (lock, work_cv, done_cv) = &*pool.shared;
+        {
+            let mut state = lock.lock().unwrap();
+            state.queue.push(ReadJob {
+                file: 99,
+                offset: 0,
+                ptr: buf.as_mut_ptr(),
+                len: buf.len(),
+            });
+            work_cv.notify_all();
+        }
+        let mut state = lock.lock().unwrap();
+        while !state.queue.is_empty() || state.active > 0 {
+            state = done_cv.wait(state).unwrap();
+        }
+        let err = state
+            .error
+            .take()
+            .expect("worker panic must record an error");
+        assert!(err.to_string().contains("panicked"));
+        drop(state);
+        // The pool remains usable for an empty follow-up batch and shuts down cleanly on drop.
+        pool.run(&files, Vec::new()).unwrap();
     }
 
     #[test]
@@ -768,5 +1120,162 @@ mod tests {
         let mut first: Vec<usize> = order[..6].to_vec();
         first.sort_unstable();
         assert!(first.windows(2).all(|pair| pair[1] - pair[0] >= 4));
+    }
+
+    #[test]
+    fn only_matching_pages_split_into_edges_and_an_aligned_body() {
+        let n = 3 * PAGE + 1;
+        let body = |at, to, len| page_body(at, to, len, READ_BYTES, Some(PAGE));
+        assert_eq!(body(0, PAGE, n), 0..3 * PAGE);
+        assert_eq!(body(8, PAGE + 8, n), PAGE - 8..3 * PAGE - 8);
+        assert_eq!(body(8, 8, PAGE), 0..PAGE);
+        assert_eq!(body(8, 0, n), 0..n);
+        assert_eq!(page_body(8, 8, n, PAGE - 1, Some(PAGE)), 0..n);
+        assert_eq!(page_body(8, 8, n, READ_BYTES, None), 0..n);
+    }
+
+    #[test]
+    fn page_biased_reads_cover_non_page_offsets_with_edges() {
+        const BIAS: usize = 8536;
+        let path = std::env::temp_dir().join(format!("mmh3-file-pages-{}", std::process::id()));
+        let bytes = PAGE_BIAS_MIN_BYTES + 2 * PAGE + 123;
+        let file_offset = 3 * PAGE + BIAS;
+        let end = file_offset + bytes;
+        let contents: Vec<u8> = (0..end.next_multiple_of(PAGE))
+            .map(|index| (index * 37 + index / 251) as u8)
+            .collect();
+        let mut input = std::fs::File::create_new(&path).unwrap();
+        std::io::Write::write_all(&mut input, &contents).unwrap();
+        let files = Files {
+            paths: vec![path.clone()],
+            identities: vec![crate::mapped_file::identity_of(&input.metadata().unwrap())],
+        };
+        let mut reader = UnitReader::new(&files).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut unit = Unit::aligned("layer", PAGE);
+        unit.insert(
+            "big",
+            DType::U8,
+            vec![bytes],
+            vec![Piece {
+                file: 0,
+                offset: file_offset as u64,
+                bytes,
+            }],
+            Arrangement::Contiguous,
+        );
+        unit.align_file_pages(|_| 8);
+        let tensor = unit.get("big").unwrap();
+        assert_eq!(tensor.offset, BIAS);
+        assert_eq!(unit.bytes(), (BIAS + bytes).next_multiple_of(PAGE));
+        let mut storage = vec![0; unit.bytes() + PAGE];
+        let start = storage.as_ptr().addr().wrapping_neg() % PAGE;
+        for shift in [0, 1] {
+            let at = start + shift;
+            let out = &mut storage[at..at + unit.bytes()];
+            out.fill(0);
+            reader.read(&unit, out).unwrap();
+            assert_eq!(&out[BIAS..BIAS + bytes], &contents[file_offset..end]);
+        }
+        input.set_len((end / PAGE * PAGE) as u64).unwrap();
+        let error = reader.read(&unit, &mut storage[start..]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn contiguous_pieces_must_agree_on_the_page_offset() {
+        const BIAS: usize = 8536;
+        const BIG: usize = PAGE_BIAS_MIN_BYTES;
+        let mut unit = Unit::aligned("layer", PAGE);
+        let piece = |offset, bytes| Piece {
+            file: 0,
+            offset,
+            bytes,
+        };
+        let add = |unit: &mut Unit, name, pieces: Vec<Piece>, order| {
+            let bytes = pieces.iter().map(|p| p.bytes).sum();
+            unit.insert(name, DType::I8, vec![bytes], pieces, order);
+        };
+        let contiguous = Arrangement::Contiguous;
+        let joined = vec![piece(BIAS as u64, BIG), piece((BIAS + 3 * BIG) as u64, BIG)];
+        add(&mut unit, "joined", joined.clone(), contiguous);
+        add(
+            &mut unit,
+            "uneven",
+            vec![joined[0].clone(), piece(0, BIG)],
+            contiguous,
+        );
+        add(&mut unit, "odd", vec![piece(1, BIG)], contiguous);
+        add(&mut unit, "small", vec![piece(8, 12)], contiguous);
+        add(
+            &mut unit,
+            "split",
+            joined,
+            Arrangement::InterleavedHalves {
+                row_bytes: 32,
+                group: 8,
+            },
+        );
+        unit.align_file_pages(|_| 8);
+        assert_eq!(unit.get("joined").unwrap().offset, BIAS);
+        let mut next = 0;
+        for (base, tensor) in unit.allocations() {
+            assert_eq!(base, next);
+            next = (tensor.offset + tensor.bytes()).next_multiple_of(PAGE);
+        }
+        assert_eq!(next, unit.bytes());
+        for name in ["uneven", "odd", "small", "split"] {
+            assert_eq!(unit.get(name).unwrap().offset % PAGE, 0, "{name}");
+        }
+        add(&mut unit, "odd", vec![piece(8, BIG)], contiguous);
+        unit.align_file_pages(|_| 8);
+        assert_eq!(unit.get("joined").unwrap().offset, BIAS);
+        assert_eq!(unit.get("odd").unwrap().offset % PAGE, 8);
+    }
+
+    #[test]
+    fn page_alignment_policy_is_typed_and_survives_layout_changes() {
+        const BIG: usize = PAGE_BIAS_MIN_BYTES;
+        let permitted = |dtype: DType| match dtype {
+            DType::I8 => 1,
+            DType::F32 => 8,
+            DType::BF16 => 3,
+            _ => 0,
+        };
+        let piece = |bias: usize| Piece {
+            file: 0,
+            offset: (3 * PAGE + bias) as u64,
+            bytes: BIG,
+        };
+        let add = |unit: &mut Unit, name: &str, dtype: DType, bias: usize| {
+            unit.insert(
+                name,
+                dtype,
+                vec![BIG],
+                vec![piece(bias)],
+                Arrangement::Contiguous,
+            );
+        };
+        let mut unit = Unit::aligned("layer", PAGE);
+        add(&mut unit, "i8", DType::I8, 5);
+        add(&mut unit, "f32", DType::F32, 5);
+        add(&mut unit, "bf16", DType::BF16, 8);
+        add(&mut unit, "u8", DType::U8, 8);
+        unit.align_file_pages(permitted);
+        for (name, bias) in [("i8", 5), ("f32", 0), ("bf16", 0), ("u8", 0)] {
+            assert_eq!(unit.get(name).unwrap().offset % PAGE, bias, "{name}");
+        }
+        let subset = unit.subset(|t| t.name == "i8");
+        assert_eq!(subset.get("i8").unwrap().offset % PAGE, 5);
+        add(&mut unit, "i8", DType::I8, 7);
+        unit.align_file_pages(permitted);
+        assert_eq!(unit.get("i8").unwrap().offset % PAGE, 7);
+        add(&mut unit, "i8", DType::F32, 8);
+        unit.align_file_pages(permitted);
+        assert_eq!(unit.get("i8").unwrap().offset % PAGE, 8);
+        let mut smaller = Unit::aligned("smaller", 4096);
+        add(&mut smaller, "i8", DType::I8, 5);
+        smaller.align_file_pages(permitted);
+        assert_eq!(smaller.get("i8").unwrap().offset, 0);
     }
 }

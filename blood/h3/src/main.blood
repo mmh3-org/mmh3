@@ -8,6 +8,8 @@ fn device_on(root: str, index: u32) -> h3gpu.Device needs { std.sys.Fs, h3gpu.Gp
     if h3gpu.Gpu.backend() == 2 { return h3gpu.Device.open_on(index,[], [])? }
     let ops = std.sys.Fs.read_text("$root/crates/mmh3-metal/kernels/ops.metal")?
     ops.push("\n")
+    ops.push(std.sys.Fs.read_text("$root/crates/mmh3-metal/kernels/rotate_pack.metal")?)
+    ops.push("\n")
     ops.push(std.sys.Fs.read_text("$root/crates/mmh3-metal/kernels/yuv420.metal")?)
     ops.push("\n")
     ops.push(std.sys.Fs.read_text("$root/blood/engine/models/h3audio/prepare.metal")?)

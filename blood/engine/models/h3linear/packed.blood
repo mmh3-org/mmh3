@@ -11,11 +11,11 @@ pub struct Packed {
 }
 
 @derive(Copy, Eq)
-enum Packing { Plain, Rotate, GatedRotate }
+enum Packing { Plain, GatedPlain, Rotate, GatedRotate }
 
 fn pack_rows(mut g: h3graph.Graph, x: h3graph.Buffer, precision: Precision, packing: Packing) -> Packed fails { h3graph.Problem } {
-    let rotated = packing != .Plain
-    let gated = packing == .GatedRotate
+    let rotated = packing == .Rotate || packing == .GatedRotate
+    let gated = packing == .GatedPlain || packing == .GatedRotate
     let cols = if gated { x.cols / 2 } else { x.cols }
     if (gated && x.cols % 2 != 0) || x.bytes != x.len() * 4 || precision == .Fp32 || (rotated && cols % 256 != 0) {
         fail h3graph.Problem { message: "invalid input for packed projection" }

@@ -105,9 +105,9 @@ impl MetalVisionEncoder {
                 "FP16 products of the vision tower require macOS 26 and Apple silicon".into(),
             ));
         }
-        if half && self.half.is_empty() {
+        let (mut weights, matrices) = if half && self.half.is_empty() {
             // Every layer with a bias is a linear one; the norms' weights are vectors.
-            let layers: Vec<String> = self
+            let matrices = self
                 .file
                 .tensors()
                 .iter()
@@ -119,22 +119,22 @@ impl MetalVisionEncoder {
                             .shape(&format!("{layer}.weight"))
                             .is_ok_and(|shape| shape.len() >= 2)
                 })
-                .map(str::to_owned)
-                .collect();
-            for layer in layers {
-                let weight = self.weights.array(&format!("{layer}.weight"))?;
-                self.half
-                    .insert(layer, (weight.to_half()?, weight.shape()[0]));
-            }
-            self.weights = Weights::load_selected(&self.file, PREFIX, |name| {
+                .map(|layer| Ok((layer.to_owned(), self.weights.half_weight(layer)?)))
+                .collect::<Result<HashMap<_, _>>>()?;
+            let weights = Weights::load_selected(&self.file, PREFIX, |name| {
                 name.strip_suffix(".weight")
-                    .is_none_or(|layer| !self.half.contains_key(layer))
+                    .is_none_or(|layer| !matrices.contains_key(layer))
             })?;
+            (weights, matrices)
         } else if !half && !self.half.is_empty() {
-            self.half.clear();
-            self.weights = Weights::load(&self.file, PREFIX)?;
-        }
-        self.weights.set_attention_precision(attention)
+            (Weights::load(&self.file, PREFIX)?, HashMap::new())
+        } else {
+            return self.weights.set_attention_precision(attention);
+        };
+        weights.set_attention_precision(attention)?;
+        self.weights = weights;
+        self.half = matrices;
+        Ok(())
     }
 
     /// The width of the embeddings, the language model's hidden size.

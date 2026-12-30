@@ -198,6 +198,58 @@ pub fn renoised_schedule(
         .collect())
 }
 
+/// When a background model preload starts relative to the sampling loop.
+#[cfg(any(feature = "cuda", feature = "metal", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreloadAt {
+    /// Before the first step starts.
+    BeforeSampling,
+    /// Immediately after the 0-based `step` finishes and before `step + 1` begins.
+    AfterStep(usize),
+}
+
+/// Pure scheduling plan deciding when `mmh3 image` starts preloading the draft latent upscaler
+/// and the picture VAE.
+///
+/// Keeping this control-plane decision pure lets unit tests verify the invariants directly:
+/// - Step 0 reads the DiT checkpoint from disk when cold, so preloads avoid step 0 whenever a
+///   subsequent step can hide them.
+/// - The draft upscaler and picture VAE never preload concurrently, avoiding stacked peak memory
+///   and overlapping SSD reads.
+/// - When a draft upscaler is present, it starts strictly before step `draft_steps - 1` finishes
+///   and is consumed on that step before the picture VAE preload begins.
+/// - The picture VAE always starts strictly before the final step finishes.
+#[cfg(any(feature = "cuda", feature = "metal", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImagePreloadPlan {
+    upscaler: Option<PreloadAt>,
+    decoder: PreloadAt,
+}
+
+#[cfg(any(feature = "cuda", feature = "metal", test))]
+impl ImagePreloadPlan {
+    fn for_run(steps: usize, draft_steps: usize, has_upscaler: bool) -> Self {
+        let has_draft = draft_steps > 0 && draft_steps < steps;
+        let upscaler = if has_draft && has_upscaler {
+            if draft_steps >= 2 {
+                Some(PreloadAt::AfterStep(0))
+            } else {
+                Some(PreloadAt::BeforeSampling)
+            }
+        } else {
+            None
+        };
+        let decoder = if upscaler.is_some() {
+            PreloadAt::AfterStep(draft_steps - 1)
+        } else if steps <= 1 {
+            PreloadAt::BeforeSampling
+        } else {
+            PreloadAt::AfterStep(0)
+        };
+        Self { upscaler, decoder }
+    }
+}
+
 /// The sigmas a DiT with an output head per step samples on, ending at 0, each rounded through its
 /// FP32 timestep `1 − sigma` and back as the released sampler does.
 pub fn step_schedule(step_sigmas: &[f32]) -> Vec<f32> {
@@ -537,7 +589,16 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     println!(
         "sampling {canvas_width}×{canvas_height} in {steps} steps, {draft_steps} at half size"
     );
-    let vae_ahead = held.read_decoder_ahead(&vae, &options)?;
+    let preload =
+        ImagePreloadPlan::for_run(steps, draft_steps, options.contains_key("latent-upscaler"));
+    let mut upscaler_ahead = match preload.upscaler {
+        Some(PreloadAt::BeforeSampling) => held.read_upscaler_ahead(&options)?,
+        _ => None,
+    };
+    let mut vae_ahead = match preload.decoder {
+        PreloadAt::BeforeSampling => Some(held.read_decoder_ahead(&vae, &options)?),
+        PreloadAt::AfterStep(_) => None,
+    };
     // Metal refines the prompt once for every step.
     #[cfg(feature = "metal")]
     let prepared = held.with_room(|| dit.prepare_text(&inputs.context))?;
@@ -561,7 +622,11 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             sigmas: &sigmas,
             draft,
         };
-        let enlarging = update.video(&mut latent, &outputs.video, &mut noise, &options)?;
+        let ahead = (step + 1 == draft_steps)
+            .then(|| upscaler_ahead.take())
+            .flatten();
+        let enlarging =
+            update.video_with_upscaler(&mut latent, &outputs.video, &mut noise, &options, ahead)?;
         let routing = outputs.routed_fraction.map_or(String::new(), |fraction| {
             format!(", Sol-Attn routed {:.1}%", 100.0 * fraction)
         });
@@ -576,6 +641,12 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             steps,
             seconds,
         });
+        if preload.upscaler == Some(PreloadAt::AfterStep(step)) {
+            upscaler_ahead = held.read_upscaler_ahead(&options)?;
+        }
+        if preload.decoder == PreloadAt::AfterStep(step) {
+            vae_ahead = Some(held.read_decoder_ahead(&vae, &options)?);
+        }
     }
     #[cfg(feature = "metal")]
     drop(prepared);
@@ -716,6 +787,19 @@ impl Held {
         }
     }
 
+    /// Starts reading `--latent-upscaler` on a background thread so its load overlaps the
+    /// preceding draft step.
+    fn read_upscaler_ahead(
+        &mut self,
+        options: &std::collections::HashMap<&str, &str>,
+    ) -> Result<Option<crate::generation::UpscalerAhead>, Box<dyn Error>> {
+        let (device, kept) = match self {
+            Held::Alone => (crate::resident::current_device(), false),
+            Held::Kept(table) => (table.device(), true),
+        };
+        crate::generation::UpscalerAhead::start(options, device, kept)
+    }
+
     /// Starts reading the picture VAE of `file` on a thread of its own, so that the read hides
     /// behind the steps: it uploads the weights between the steps' calls on the device. A run alone
     /// gets the decoder back through the handle; a server's table keeps it, where the decode finds
@@ -757,7 +841,9 @@ impl Held {
                 };
                 (decoder, started.elapsed().as_secs_f64())
             })?;
-        Ok(DecoderAhead { thread })
+        Ok(DecoderAhead {
+            thread: Some(thread),
+        })
     }
 
     /// Decodes a latent with the picture VAE of `file` into pixels `[3, 1, height, width]`, with
@@ -767,11 +853,11 @@ impl Held {
         file: &SafeTensors,
         options: &std::collections::HashMap<&str, &str>,
         latent: &Tensor,
-        ahead: DecoderAhead,
+        ahead: Option<DecoderAhead>,
     ) -> Result<(Tensor, DecodeTiming), Box<dyn Error>> {
         let waited = Instant::now();
-        let (decoder, mut timing) = match ahead.thread.join() {
-            Ok((decoder, read)) => (
+        let (decoder, mut timing) = match ahead.and_then(DecoderAhead::join) {
+            Some((decoder, read)) => (
                 decoder,
                 DecodeTiming {
                     read,
@@ -779,7 +865,7 @@ impl Held {
                     ..DecodeTiming::default()
                 },
             ),
-            Err(_) => (None, DecodeTiming::default()),
+            None => (None, DecodeTiming::default()),
         };
         let read = Instant::now();
         let (pixels, decoded, read_back) = match self {
@@ -804,10 +890,26 @@ impl Held {
 }
 
 /// The thread reading the picture VAE while the steps run, with the decoder it read for a run
-/// alone and how long it took.
+/// alone and how long it took. Joins on drop so early errors do not detach a live load.
 #[cfg(any(feature = "cuda", feature = "metal"))]
 struct DecoderAhead {
-    thread: std::thread::JoinHandle<(Option<crate::resident::VideoDecoder>, f64)>,
+    thread: Option<std::thread::JoinHandle<(Option<crate::resident::VideoDecoder>, f64)>>,
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+impl DecoderAhead {
+    fn join(mut self) -> Option<(Option<crate::resident::VideoDecoder>, f64)> {
+        self.thread.take()?.join().ok()
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+impl Drop for DecoderAhead {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// The read that thread runs, which gives back the decoder for a run alone.
@@ -978,14 +1080,37 @@ fn write_png(
     height: usize,
     path: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    use image::{RgbImage, imageops};
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{ExtendedColorType, ImageEncoder, RgbImage, imageops};
+    use std::io::{BufWriter, Write};
 
-    let (canvas_height, canvas_width) = (pixels.shape[2], pixels.shape[3]);
-    let plane = canvas_height * canvas_width;
+    let [3, 1, canvas_height, canvas_width] = pixels.shape[..] else {
+        return Err("the decoded picture has the wrong size".into());
+    };
+    let plane = canvas_height
+        .checked_mul(canvas_width)
+        .ok_or("the decoded picture has the wrong size")?;
+    let expected_len = plane
+        .checked_mul(3)
+        .ok_or("the decoded picture has the wrong size")?;
+    if pixels.data.len() != expected_len {
+        return Err("the decoded picture has the wrong size".into());
+    }
+    let (red, rest) = pixels.data.split_at(plane);
+    let (green, rest) = rest.split_at(plane);
+    let blue = &rest[..plane];
     let mut bytes = vec![0u8; 3 * plane];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        let (pixel, channel) = (index / 3, index % 3);
-        *byte = (pixels.data[channel * plane + pixel] * 255.0).clamp(0.0, 255.0) as u8;
+    for (((dst, &r), &g), &b) in bytes
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(red)
+        .zip(green)
+        .zip(blue)
+    {
+        dst[0] = (r * 255.0).clamp(0.0, 255.0) as u8;
+        dst[1] = (g * 255.0).clamp(0.0, 255.0) as u8;
+        dst[2] = (b * 255.0).clamp(0.0, 255.0) as u8;
     }
     let mut picture = RgbImage::from_raw(canvas_width as u32, canvas_height as u32, bytes)
         .ok_or("the decoded picture has the wrong size")?;
@@ -997,7 +1122,15 @@ fn write_png(
             imageops::FilterType::Lanczos3,
         );
     }
-    picture.save_with_format(path, image::ImageFormat::Png)?;
+    let mut writer = BufWriter::new(std::fs::File::create(path)?);
+    let encoder = PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, FilterType::Sub);
+    encoder.write_image(
+        picture.as_raw(),
+        picture.width(),
+        picture.height(),
+        ExtendedColorType::Rgb8,
+    )?;
+    writer.flush()?;
     Ok(())
 }
 
@@ -1064,5 +1197,146 @@ mod tests {
         assert_eq!(schedule[0], 1.0);
         assert_eq!(schedule[3], 0.0);
         assert!((schedule[2] - 0.23200887).abs() < 1e-7);
+    }
+
+    #[test]
+    fn preload_plan_keeps_step_zero_clear_and_never_overlaps_upscaler_and_decoder() {
+        // Specific canonical runs:
+        // 1-step without draft: VAE must start before sampling.
+        assert_eq!(
+            ImagePreloadPlan::for_run(1, 0, false),
+            ImagePreloadPlan {
+                upscaler: None,
+                decoder: PreloadAt::BeforeSampling,
+            }
+        );
+        // 6-step standard H3 Image: keep step 0 clear, start VAE after step 0.
+        assert_eq!(
+            ImagePreloadPlan::for_run(6, 0, false),
+            ImagePreloadPlan {
+                upscaler: None,
+                decoder: PreloadAt::AfterStep(0),
+            }
+        );
+        // 4-step PDMD with 2 draft steps + latent upscaler:
+        // step 0 clear -> upscaler after step 0 (overlaps step 1) -> VAE after step 1 (overlaps steps 2-3).
+        assert_eq!(
+            ImagePreloadPlan::for_run(4, 2, true),
+            ImagePreloadPlan {
+                upscaler: Some(PreloadAt::AfterStep(0)),
+                decoder: PreloadAt::AfterStep(1),
+            }
+        );
+        // 1 draft step + latent upscaler: upscaler starts before sampling, VAE waits until after step 0.
+        assert_eq!(
+            ImagePreloadPlan::for_run(3, 1, true),
+            ImagePreloadPlan {
+                upscaler: Some(PreloadAt::BeforeSampling),
+                decoder: PreloadAt::AfterStep(0),
+            }
+        );
+
+        // Exhaustive verification of invariants over all valid schedules.
+        for steps in 1..=8 {
+            for draft_steps in 0..steps {
+                for has_upscaler in [false, true] {
+                    if draft_steps == 0 && has_upscaler {
+                        continue;
+                    }
+                    let plan = ImagePreloadPlan::for_run(steps, draft_steps, has_upscaler);
+
+                    // 1. Decoder always starts strictly before the final step finishes.
+                    match plan.decoder {
+                        PreloadAt::BeforeSampling => assert_eq!(steps, 1),
+                        PreloadAt::AfterStep(after) => assert!(after + 1 < steps),
+                    }
+
+                    // 2. When no upscaler runs before step 0, nothing preloads during step 0
+                    //    for multi-step schedules.
+                    if steps > 1 && !(draft_steps == 1 && has_upscaler) {
+                        assert_ne!(plan.upscaler, Some(PreloadAt::BeforeSampling));
+                        assert_ne!(plan.decoder, PreloadAt::BeforeSampling);
+                    }
+
+                    // 3. Upscaler starts iff draft_steps > 0 && has_upscaler, finishes by step
+                    //    draft_steps - 1, and never overlaps with the decoder preload.
+                    if draft_steps > 0 && has_upscaler {
+                        let upscaler_at = plan.upscaler.expect("upscaler scheduled");
+                        let boundary = draft_steps - 1;
+                        match upscaler_at {
+                            PreloadAt::BeforeSampling => assert_eq!(draft_steps, 1),
+                            PreloadAt::AfterStep(after) => {
+                                assert!(after < boundary);
+                                assert!(draft_steps >= 2);
+                            }
+                        }
+                        assert_eq!(plan.decoder, PreloadAt::AfterStep(boundary));
+                    } else {
+                        assert_eq!(plan.upscaler, None);
+                        assert_eq!(
+                            plan.decoder,
+                            if steps == 1 {
+                                PreloadAt::BeforeSampling
+                            } else {
+                                PreloadAt::AfterStep(0)
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[test]
+    fn write_png_is_lossless_and_matches_planar_quantization() {
+        let (height, width) = (17, 23);
+        let plane = height * width;
+        let mut data = vec![0.0f32; 3 * plane];
+        for c in 0..3 {
+            for p in 0..plane {
+                // Include out-of-range, edge, and interior values.
+                data[c * plane + p] = match (c, p) {
+                    (0, 0) => -0.25,
+                    (1, 0) => 1.5,
+                    (2, 0) => f32::NAN,
+                    _ => ((p * 37 + c * 91) % 256) as f32 / 255.0,
+                };
+            }
+        }
+        let tensor = Tensor::new(vec![3, 1, height, width], data.clone());
+        let expected: Vec<u8> = (0..3 * plane)
+            .map(|index| {
+                let (pixel, channel) = (index / 3, index % 3);
+                (data[channel * plane + pixel] * 255.0).clamp(0.0, 255.0) as u8
+            })
+            .collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.png");
+        write_png(&tensor, width, height, &path).unwrap();
+        let decoded = image::open(&path).unwrap().to_rgb8();
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (width as u32, height as u32)
+        );
+        assert_eq!(decoded.as_raw(), &expected);
+
+        // Malformed shapes and lengths return Err instead of panicking.
+        for bad in [
+            Tensor::new(vec![3, 4], vec![0.0; 12]),
+            Tensor::new(vec![3, 2, 2, 2], vec![0.0; 24]),
+            Tensor::new(vec![4, 1, 2, 2], vec![0.0; 16]),
+            Tensor {
+                shape: vec![3, 1, 2, 2],
+                data: vec![0.0; 11],
+            },
+            Tensor {
+                shape: vec![3, 1, 2, 2],
+                data: vec![0.0; 13],
+            },
+        ] {
+            assert!(write_png(&bad, 2, 2, &path).is_err());
+        }
     }
 }

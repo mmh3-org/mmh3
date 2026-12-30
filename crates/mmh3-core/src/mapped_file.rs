@@ -7,7 +7,10 @@ use std::path::Path;
 use std::ptr;
 
 const PROT_READ: i32 = 1;
-const MAP_PRIVATE: i32 = 2;
+#[cfg(target_os = "macos")]
+const MMAP_FLAGS: i32 = 1; // MAP_SHARED: lets macOS/Metal wire unified pages without COW shadow objects.
+#[cfg(not(target_os = "macos"))]
+const MMAP_FLAGS: i32 = 2; // MAP_PRIVATE
 
 unsafe extern "C" {
     fn mmap(
@@ -28,6 +31,7 @@ pub struct MappedFile {
     address: *mut c_void,
     length: usize,
     identity: u64,
+    content_identity: u64,
 }
 
 // SAFETY: the mapping is read-only and is never mutated after creation.
@@ -51,11 +55,29 @@ pub(crate) fn identity_of(info: &std::fs::Metadata) -> u64 {
     version.finish()
 }
 
+/// Content identity of an open inode, omitting `ctime` so atomic rename replacement (which unlinks
+/// the old path and updates `ctime` without altering data) stays valid for live mappings.
+fn content_identity_of(info: &std::fs::Metadata) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::os::unix::fs::MetadataExt;
+    let mut version = DefaultHasher::new();
+    (
+        info.dev(),
+        info.ino(),
+        info.len(),
+        info.mtime(),
+        info.mtime_nsec(),
+    )
+        .hash(&mut version);
+    version.finish()
+}
+
 impl MappedFile {
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let info = file.metadata()?;
         let identity = identity_of(&info);
+        let content_identity = content_identity_of(&info);
         let length = usize::try_from(info.len())
             .map_err(|_| io::Error::other("file is too large to map"))?;
         if length == 0 {
@@ -64,15 +86,19 @@ impl MappedFile {
                 address: ptr::null_mut(),
                 length: 0,
                 identity,
+                content_identity,
             });
         }
-        // SAFETY: the arguments describe a private read-only mapping of an open descriptor.
+        // SAFETY: the arguments describe a read-only mapping of an open descriptor. On macOS,
+        // `MAP_SHARED` avoids XNU COW shadow objects when Metal wires the mapping; on other Unix
+        // platforms `MAP_PRIVATE` preserves compatibility with FUSE `direct_io` mounts. Inode
+        // stability across atomic renames comes from holding the open file descriptor.
         let address = unsafe {
             mmap(
                 ptr::null_mut(),
                 length,
                 PROT_READ,
-                MAP_PRIVATE,
+                MMAP_FLAGS,
                 file.as_raw_fd(),
                 0,
             )
@@ -85,6 +111,7 @@ impl MappedFile {
             address,
             length,
             identity,
+            content_identity,
         })
     }
 
@@ -132,6 +159,14 @@ impl MappedFile {
 
     pub(crate) fn identity(&self) -> u64 {
         self.identity
+    }
+
+    /// Checks whether the underlying open inode still matches the content metadata (`dev`, `ino`,
+    /// `len`, `mtime`) captured at open time, catching in-place modifications or truncations while
+    /// allowing atomic rename replacement of the path (which updates `ctime` only).
+    pub(crate) fn check_open_version(&self) -> io::Result<bool> {
+        let info = self.file.metadata()?;
+        Ok(content_identity_of(&info) == self.content_identity)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
