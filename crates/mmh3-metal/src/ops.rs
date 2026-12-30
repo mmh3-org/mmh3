@@ -1139,6 +1139,7 @@ impl Array {
     }
 
     /// `swiglu` of rows whose values alternate 16 gates and their 16 up values.
+    #[cfg(test)]
     pub(crate) fn swiglu_interleaved(&self) -> Result<Self> {
         if !self.cols.is_multiple_of(32) {
             return Err(Error::new(
@@ -2181,7 +2182,11 @@ mod tests {
         for (rows, pairs, use_bias, lora_rank) in [
             (64usize, 0usize, false, 0usize),
             (65, dim * 3 / 8, false, 0),
+            (95, 1, true, 0),
+            (96, dim / 4, false, 0),
+            (97, dim / 4 + 1, true, 0),
             (100, dim / 2, true, 0),
+            (127, dim / 2 - 1, false, 17),
             (128, dim * 3 / 8 - 1, true, 17),
             (129, dim * 3 / 8, true, 17),
             (192, dim * 3 / 8 + 1, false, 0),
@@ -2507,8 +2512,11 @@ mod tests {
             (150, 200, 4, 2, false, 0.0),
             (150, 150, 4, 2, true, 0.0),
             (1, 70, 2, 2, false, 0.0),
+            (31, 33, 2, 1, false, 0.0),
+            (32, 64, 2, 1, false, 0.0),
             (33, 96, 4, 2, false, 0.0),
             (96, 65, 4, 1, false, 0.0),
+            (97, 129, 4, 1, false, 0.0),
             (64, 64, 1, 1, true, 0.0),
             (130, 300, 2, 1, false, 0.1),
             (200, 200, 2, 2, true, 0.1),

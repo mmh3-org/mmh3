@@ -91,6 +91,12 @@ pub(crate) fn fits(bytes: usize) -> Result<bool> {
     Ok(free_bytes()? >= bytes.saturating_add(HEADROOM))
 }
 
+pub(crate) fn checked_elements(shape: &[usize]) -> Option<usize> {
+    shape
+        .iter()
+        .try_fold(1usize, |total, &dimension| total.checked_mul(dimension))
+}
+
 /// A failure to read a unit, which says what it could not read.
 fn read_error(error: impl std::fmt::Display) -> Error {
     Error::new(format!("reading weights: {error}"))
@@ -1149,6 +1155,183 @@ impl Drop for Pass<'_> {
     }
 }
 
+/// Target size of one staging chunk when preparing checkpoint weights in parallel.
+/// Large enough to saturate the multi-threaded reader, small enough to overlap GPU
+/// preparation with the next disk read and bound transient memory.
+const BATCH_BYTES: usize = 256 << 20;
+
+/// One page-aligned staging region read in parallel from a checkpoint.
+pub(crate) struct Batch {
+    region: Arc<Region>,
+    offsets: HashMap<String, (usize, usize)>,
+}
+
+impl Batch {
+    fn read(
+        reader: &mut UnitReader,
+        file: &SafeTensors,
+        files: &mut Files,
+        infos: &[&TensorInfo],
+        extra_bytes: usize,
+    ) -> Result<Option<Self>> {
+        let mut block = unit("batch");
+        let mut seen = HashSet::with_capacity(infos.len());
+        for info in infos {
+            if info.byte_count() == 0 || !seen.insert(info.name.as_str()) {
+                return Ok(None);
+            }
+            block.insert(
+                &info.name,
+                info.dtype,
+                info.shape.clone(),
+                vec![files.piece(file, info)],
+                Arrangement::Contiguous,
+            );
+        }
+        if block.bytes() == 0 || !fits(block.bytes().saturating_add(extra_bytes))? {
+            return Ok(None);
+        }
+        let mut region = Region::new(block.bytes())?;
+        reader
+            .read(
+                &block,
+                Region::bytes_mut(&mut region).expect("nothing else holds a new region"),
+            )
+            .map_err(read_error)?;
+        let offsets = block
+            .tensors()
+            .iter()
+            .map(|tensor| (tensor.name.clone(), (tensor.offset, tensor.bytes())))
+            .collect();
+        Ok(Some(Self { region, offsets }))
+    }
+
+    pub(crate) fn wrap(&self, device: &crate::Device, info: &TensorInfo) -> Result<crate::Buffer> {
+        let &(offset, bytes) = self
+            .offsets
+            .get(&info.name)
+            .ok_or_else(|| Error::new(format!("{} was not staged in batch", info.name)))?;
+        if bytes != info.byte_count() {
+            return Err(Error::new(format!(
+                "{} batch size mismatch ({bytes} != {})",
+                info.name,
+                info.byte_count()
+            )));
+        }
+        device.wrap(&self.region, offset, bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn region(&self) -> Arc<Region> {
+        self.region.clone()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn wait_region_unused(region: &Arc<Region>) -> bool {
+    let deadline = Instant::now() + RELEASE_TIMEOUT;
+    while !Region::unused(region) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Region::unused(region)
+}
+
+/// Reads groups of tensors from one checkpoint in parallel chunks, submitting GPU work after
+/// every chunk so conversion overlaps the next disk read and releases the staging region promptly.
+pub(crate) fn read_chunks<'a, T, O>(
+    device: &crate::Device,
+    file: &'a SafeTensors,
+    items: &[T],
+    tensors: impl Fn(&T) -> Vec<&'a TensorInfo>,
+    output_bytes: impl Fn(&T) -> usize,
+    scratch_bytes: impl Fn(&T) -> usize,
+    load_one: impl FnMut(&T, Option<&Batch>) -> Result<O>,
+) -> Result<Vec<O>> {
+    read_chunks_with_limit(
+        device,
+        file,
+        items,
+        BATCH_BYTES,
+        tensors,
+        output_bytes,
+        scratch_bytes,
+        load_one,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_chunks_with_limit<'a, T, O>(
+    device: &crate::Device,
+    file: &'a SafeTensors,
+    items: &[T],
+    chunk_limit: usize,
+    tensors: impl Fn(&T) -> Vec<&'a TensorInfo>,
+    output_bytes: impl Fn(&T) -> usize,
+    scratch_bytes: impl Fn(&T) -> usize,
+    mut load_one: impl FnMut(&T, Option<&Batch>) -> Result<O>,
+) -> Result<Vec<O>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let item_tensors: Vec<Vec<&'a TensorInfo>> = items.iter().map(&tensors).collect();
+    let mut files = Files::default();
+    if let Some(first) = item_tensors.iter().flat_map(|list| list.iter()).next() {
+        let _ = files.piece(file, first);
+    } else {
+        return items.iter().map(|item| load_one(item, None)).collect();
+    }
+    let mut reader = match UnitReader::new(&files) {
+        Ok(reader) => reader,
+        // If the checkpoint path was unlinked while SafeTensors still holds an open descriptor,
+        // fall back to reading through that descriptor instead of reopening by path.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return items.iter().map(|item| load_one(item, None)).collect();
+        }
+        Err(error) => return Err(read_error(error)),
+    };
+
+    let mut out = Vec::with_capacity(items.len());
+    let mut start = 0;
+    while start < items.len() {
+        let mut end = start;
+        let mut chunk_bytes = 0usize;
+        let mut chunk_infos = Vec::new();
+        let mut chunk_outputs = 0usize;
+        let mut chunk_scratch = 0usize;
+        while end < items.len() {
+            let item_bytes: usize = item_tensors[end]
+                .iter()
+                .map(|info| info.byte_count().next_multiple_of(PAGE))
+                .sum();
+            if end > start && chunk_bytes.saturating_add(item_bytes) > chunk_limit {
+                break;
+            }
+            chunk_bytes = chunk_bytes.saturating_add(item_bytes);
+            chunk_infos.extend_from_slice(&item_tensors[end]);
+            chunk_outputs = chunk_outputs.saturating_add(output_bytes(&items[end]));
+            chunk_scratch = chunk_scratch.max(scratch_bytes(&items[end]));
+            end += 1;
+        }
+        let extra = chunk_outputs.saturating_add(chunk_scratch);
+        let batch = if chunk_infos.is_empty() {
+            None
+        } else {
+            Batch::read(&mut reader, file, &mut files, &chunk_infos, extra)?
+        };
+        for item in &items[start..end] {
+            out.push(load_one(item, batch.as_ref())?);
+        }
+        if batch.is_some() {
+            // Submit every staged chunk (including the last) so GPU conversion overlaps the next
+            // disk read and Metal releases the staging region instead of holding it uncommitted.
+            drop(batch);
+            device.submit()?;
+        }
+        start = end;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1619,6 +1802,73 @@ mod tests {
             (1960 * 1024usize).next_multiple_of(PAGE)
         );
         assert_eq!(stream.units[0].get("rest").unwrap().offset % PAGE, rest);
+    }
+
+    #[test]
+    fn read_chunks_splits_submits_every_chunk_and_releases_regions() {
+        let device = crate::Device::new().unwrap();
+        let path = std::env::temp_dir().join(format!("mmh3-read-chunks-{}", std::process::id()));
+        let values = [1.0f32, -2.5, 3.25, 0.5];
+        mmh3_core::safetensors::write_f32(
+            &path,
+            &[
+                ("t0", &[4], &values),
+                ("t1", &[4], &values),
+                ("t2", &[4], &values),
+            ],
+            &[],
+        )
+        .unwrap();
+        let file = SafeTensors::open(&path).unwrap();
+        let names = ["t0", "t1", "t2"];
+        let before = device.stats().command_buffers;
+        let mut regions = Vec::new();
+        let copies = read_chunks_with_limit(
+            &device,
+            &file,
+            &names,
+            PAGE,
+            |name| vec![file.get(name).unwrap()],
+            |_| 16,
+            |_| 0,
+            |name, batch| {
+                let batch = batch.expect("small chunk should fit in free memory");
+                regions.push(batch.region());
+                let info = file.get(name).unwrap();
+                let staged = batch.wrap(&device, info)?;
+                let out = device.alloc(info.byte_count(), None)?;
+                out.copy_range(&staged, 0, 0, info.byte_count())?;
+                Ok(out)
+            },
+        )
+        .unwrap();
+        assert_eq!(regions.len(), 3);
+        assert!(
+            device.stats().command_buffers >= before + 3,
+            "every staged chunk including the last must be submitted"
+        );
+        device.synchronize().unwrap();
+        for region in &regions {
+            assert!(
+                wait_region_unused(region),
+                "staging region must be released once submitted GPU work completes"
+            );
+        }
+        for copy in copies {
+            assert_eq!(copy.to_f32().unwrap(), values);
+        }
+
+        // Duplicate tensor names within one chunk must fall back cleanly instead of aliasing.
+        let mut files = Files::default();
+        let t0 = file.get("t0").unwrap();
+        let _ = files.piece(&file, t0);
+        let mut reader = UnitReader::new(&files).unwrap();
+        assert!(
+            Batch::read(&mut reader, &file, &mut files, &[t0, t0], 0)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

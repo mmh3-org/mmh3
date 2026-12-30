@@ -128,6 +128,40 @@ private final class Context {
         }
     }
 
+    func optionalSIMDPipeline(
+        _ name: String, in library: MTLLibrary, width: Int
+    ) -> MTLComputePipelineState? {
+        guard let function = library.makeFunction(name: name),
+              let state = try? device.makeComputePipelineState(function: function),
+              state.threadExecutionWidth == 32, width <= state.maxTotalThreadsPerThreadgroup
+        else {
+            return nil
+        }
+        return state
+    }
+
+    func makePipeline(
+        key: String, in library: MTLLibrary
+    ) throws -> (state: MTLComputePipelineState, split: GridSplit?) {
+        // A library can export an optional function that the driver cannot specialise.
+        // Keep the fallback pipeline paired with its original grid.
+        let layout: GridSplit? = switch key {
+        case "mpp_attention_unmasked_128", "mpp_attention_unmasked_64", "mpp_sparse_attention_128": (2, 128)
+        case "mpp_int8_inside", "mpp_int8_halves_inside", "mpp_int8_qkv_per_head_64": (4, 256)
+        case "mpp_int8_qkv_inside": (2, 256)
+        default: nil
+        }
+        if let layout, fragmentLayout == .consecutive,
+           let state = optionalSIMDPipeline(key + "_split", in: library, width: layout.logicalWidth / layout.parts)
+        {
+            return (state, layout)
+        }
+        guard let function = library.makeFunction(name: key) else {
+            throw BridgeError.message("Missing Metal kernel: \(key)")
+        }
+        return try (device.makeComputePipelineState(function: function), nil)
+    }
+
     func command() throws -> MTLCommandBuffer {
         if let executionError {
             throw executionError
@@ -836,22 +870,7 @@ func metalDispatch(
                         library = ctx.tensorLibrary!
                     }
 
-                    // Older libraries only have the original entry points. Keep the grid
-                    // selected with the pipeline so both hosts can submit the same logical tiles.
-                    let layout: GridSplit? = switch key {
-                    case "mpp_attention_unmasked_128", "mpp_sparse_attention_128": (2, 128)
-                    case "mpp_int8_inside", "mpp_int8_halves_inside": (4, 256)
-                    case "mpp_int8_qkv_inside": (2, 256)
-                    default: nil
-                    }
-                    let canSplit = layout != nil && ctx.fragmentLayout == .consecutive
-                    let partial = canSplit ? library.makeFunction(name: key + "_split") : nil
-                    guard let function = partial ?? library.makeFunction(name: key) else {
-                        throw BridgeError.message("Missing Metal kernel: \(key)")
-                    }
-
-                    pipeline = try ctx.device.makeComputePipelineState(function: function)
-                    split = partial != nil ? layout : nil
+                    (pipeline, split) = try ctx.makePipeline(key: key, in: library)
                     ctx.pipelines[key] = (pipeline, split)
                 }
 

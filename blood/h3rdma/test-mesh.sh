@@ -6,7 +6,7 @@ blood="${BLOOD:-blood}"
 case "$blood" in */*) blood="$(cd "$(dirname "$blood")" && pwd)/$(basename "$blood")" ;; esac
 work="$(mktemp -d "${TMPDIR:-/tmp}/h3-rank-test.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
-cp -R workspace.blood package.lock engine h3* "$work/"
+cp -R workspace.blood package.blood package.lock engine h3* "$work/"
 sed '/linux: Link/d;s/macos: Link/common: Link/' h3rdma/package.blood > "$work/h3rdma/package.blood"
 {
     echo '#define H3RDMA_TEST'
