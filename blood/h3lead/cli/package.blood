@@ -1,0 +1,11 @@
+Package {
+    name: "h3lead.cli"
+    entry: "h3lead.cli.main"
+    ffi: Ffi { symbols: ["exit"] }
+    deps: [
+        Dep { name: "h3lead", allow_ffi: true }
+        Dep { name: "h3net", allow_ffi: true }
+        Dep { name: "h3numeric", allow_ffi: true }
+        Dep { name: "h3server" }
+    ]
+}

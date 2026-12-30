@@ -1,6 +1,6 @@
 # h3net
 
-Blood 0.0.25 transport for mmh3 protocol 5. Include h3wire, h3rdma and h3net in the workspace. A worker provides h3rdma.Native at its entry point. Allow FFI on the h3net and h3rdma dependencies and link the [platform bridge](../h3rdma/README.md). The socket effect in this release is `std.sys.Net`.
+Blood transport for mmh3 protocol 5. Include h3wire, h3rdma and h3net in the workspace. A worker provides h3rdma.Native at its entry point. Allow FFI on the h3net and h3rdma dependencies and link the [platform bridge](../h3rdma/README.md). The socket effect in this release is `std.sys.Net`.
 
 ## Leader
 

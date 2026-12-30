@@ -23,7 +23,7 @@ app: $(RUNTIME) codecs | $(OUT)
 	$(BLOOD) build h3.main --release -o "$(OUT)/mmh3-blood"
 
 lead: | $(OUT)
-	$(BLOOD) build h3lead.main --release -o "$(OUT)/mmh3-lead-blood"
+	$(BLOOD) build h3lead.cli.main --release -o "$(OUT)/mmh3-lead-blood"
 
 lead-test:
 	$(BLOOD) test h3lead --timeout 60

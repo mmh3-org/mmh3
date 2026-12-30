@@ -1,6 +1,6 @@
 # mmh3 in Blood
 
-An experimental port of the mmh3 host program to Blood 0.0.25. It covers the image and video
+An experimental port of the mmh3 host program to Blood. It covers the image and video
 commands, the HTTP server, workers and the model tools. The Rust program remains the reference.
 
 The Metal kernels in `crates/mmh3-metal/kernels` and the Swift runtime beside them are shared with
@@ -10,10 +10,12 @@ build the graph.
 
 ## Build and run
 
-Run from the repository root on an Apple silicon Mac with Metal tensor operations and Xcode.
+Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), as pinned in
+[workspace.blood](workspace.blood). Run from the repository root on an Apple silicon Mac
+with Metal tensor operations and Xcode.
 
 ```sh
-export BLOOD=/path/to/blood-0.0.25/blood
+export BLOOD=/path/to/blood-0.0.28/blood
 make -C blood app tools
 blood/build/mmh3-blood image --models models --prompt 'A red boat at a jetty.' --seed 1 --out boat.png
 blood/build/mmh3-blood generate --models models --schedule pih3 \
@@ -147,8 +149,9 @@ NVIDIA hardware remain unverified.
 ## Run a leader without a GPU
 
 A separate executable can coordinate video generation on a machine with no device
-runtime. Build it from the repository root with Blood 0.0.25. The tests serve a
-tiny model on loopback and require no model download.
+runtime. Build it from the repository root with the [same compiler](#build-and-run).
+The `lead` target builds `h3lead.cli.main`. The tests serve a tiny model on loopback
+and require no model download.
 
 ```sh
 make -C blood lead lead-test

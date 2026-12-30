@@ -1,12 +1,13 @@
 # Blood generation server
 
-Blood 0.0.25 package with no external dependencies. Two entry points serve the same HTTP API:
+Blood package with no external dependencies. Two entry points serve the same HTTP API:
 
 - `h3server.run_resident(args)?` calls the caller's `Generate` layer and starts no processes.
 - `h3server.run(args, executable)?` starts a trusted executable for each job.
 
-Both take the options after `server`. The standalone entry wraps `run` and takes the
-executable as its first argument.
+Both take the options after `server`. The standalone package wraps `run` and takes the
+executable as its first argument. Run these commands from the `blood/` workspace
+with the [workspace compiler](../README.md#build-and-run) on your PATH.
 
 ```sh
 BLOOD_JOBS=1 blood check h3server
@@ -60,7 +61,7 @@ fn serve(args: [str], root: str) needs { std.sys.Env, std.sys.Net, std.sys.Fs, s
 `close` calls `Shared.release_mutex_with` to consume the state. A helper that provides a layer
 over an FFI service needs an `ffi` entry in its `package.blood`.
 
-Blood 0.0.25 refuses some layers with `unsupported construct: unsigned_dep` when they call
+Blood 0.0.26 refuses some layers with `unsupported construct: unsigned_dep` when they call
 `Status` and a `let` builds a struct with a shorthand `.None` field. Write `Option<T>.None` or
 build the state in a function.
 

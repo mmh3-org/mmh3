@@ -1,0 +1,10 @@
+namespace h3lead.cli
+
+pub fn main() {
+    provide { std.sys.Host, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), std.os.Libc, h3lead.SocketRoute, h3numeric.HostMath, h3server.Status.Silent } {
+        std.sys.Process.ignore_sigpipe()
+        let .Some(problem) = h3lead.run_leader(std.os.args()) else { return }
+        std.sys.Stdio.eprintln("mmh3-lead-blood: $problem")
+        std.os.exit(1)
+    }
+}
