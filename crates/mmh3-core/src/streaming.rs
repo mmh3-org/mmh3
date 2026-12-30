@@ -261,7 +261,7 @@ struct ReadPool {
 }
 
 impl ReadPool {
-    fn new(files: Arc<Vec<DirectFile>>, background_threads: usize) -> io::Result<Self> {
+    fn new() -> Self {
         let shared = Arc::new((
             Mutex::new(PoolState {
                 queue: Vec::new(),
@@ -272,27 +272,23 @@ impl ReadPool {
             Condvar::new(),
             Condvar::new(),
         ));
-        let mut workers = Vec::with_capacity(background_threads);
-        for _ in 0..background_threads {
-            let worker_shared = Arc::clone(&shared);
-            let worker_files = Arc::clone(&files);
+        Self {
+            shared,
+            workers: Vec::new(),
+        }
+    }
+
+    // Grow before publishing the batch so a spawn error never leaves outstanding borrows.
+    fn grow(&mut self, files: &Arc<Vec<DirectFile>>, background_threads: usize) -> io::Result<()> {
+        while self.workers.len() < background_threads {
+            let worker_shared = Arc::clone(&self.shared);
+            let worker_files = Arc::clone(files);
             let handle = std::thread::Builder::new()
                 .name("unit-reader".to_owned())
-                .spawn(move || Self::worker_loop(worker_shared, worker_files));
-            match handle {
-                Ok(h) => workers.push(h),
-                Err(error) => {
-                    let (lock, work_cv, _) = &*shared;
-                    lock.lock().unwrap_or_else(PoisonError::into_inner).shutdown = true;
-                    work_cv.notify_all();
-                    for w in workers {
-                        let _ = w.join();
-                    }
-                    return Err(error);
-                }
-            }
+                .spawn(move || Self::worker_loop(worker_shared, worker_files))?;
+            self.workers.push(handle);
         }
-        Ok(ReadPool { shared, workers })
+        Ok(())
     }
 
     fn execute_job(files: &[DirectFile], job: ReadJob) -> io::Result<()> {
@@ -557,9 +553,8 @@ impl UnitReader {
             return reads.into_iter().rev().try_for_each(read);
         }
 
-        if self.pool.is_none() {
-            self.pool = Some(ReadPool::new(Arc::clone(&self.files), self.threads - 1)?);
-        }
+        let pool = self.pool.get_or_insert_with(ReadPool::new);
+        pool.grow(&self.files, threads - 1)?;
         let jobs = reads
             .into_iter()
             .map(|(file, offset, place)| ReadJob {
@@ -569,7 +564,7 @@ impl UnitReader {
                 len: place.len(),
             })
             .collect();
-        self.pool.as_mut().unwrap().run(&self.files, jobs)
+        pool.run(&self.files, jobs)
     }
 
     /// Reads aligned ranges covering the pieces into `staging` and copies the pieces from there.
@@ -927,9 +922,47 @@ mod tests {
     }
 
     #[test]
+    fn pool_grows_lazily_to_each_batch_and_keeps_its_high_water_mark() {
+        let path = std::env::temp_dir().join(format!("mmh3-streaming-grow-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..8192).map(|index| (index % 251) as u8).collect();
+        write_checkpoint(&path, &[("bytes", &bytes)]);
+        let file = SafeTensors::open(&path).unwrap();
+        let mut files = Files::default();
+        let piece = files.piece(&file, file.get("bytes").unwrap());
+        let mut unit = Unit::new("layer");
+        unit.insert(
+            "bytes",
+            DType::U8,
+            vec![bytes.len()],
+            vec![piece],
+            Arrangement::Contiguous,
+        );
+        let mut reader = UnitReader {
+            files: Arc::new(vec![DirectFile::open_buffered(&path).unwrap()]),
+            threads: 8,
+            pool: None,
+            staging: None,
+        };
+        for (read_bytes, expected_workers) in [(4096, 1), (1024, 7), (3000, 7)] {
+            let mut destination = vec![0u8; unit.bytes()];
+            reader
+                .read_in_place(&unit, &mut destination, read_bytes)
+                .unwrap();
+            assert_eq!(&destination[..bytes.len()], &bytes[..]);
+            assert_eq!(
+                reader.pool.as_ref().unwrap().workers.len(),
+                expected_workers,
+                "reads of {read_bytes} bytes"
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn worker_panic_surfaces_as_io_error_without_hanging() {
         let files = Arc::new(Vec::<DirectFile>::new());
-        let mut pool = ReadPool::new(Arc::clone(&files), 1).unwrap();
+        let mut pool = ReadPool::new();
+        pool.grow(&files, 1).unwrap();
         let mut buf = [0u8; 4];
         // Push one out-of-range file job directly onto the pool queue and park the caller until
         // the background worker runs it and unwinds, proving worker_loop recovers cleanly.
