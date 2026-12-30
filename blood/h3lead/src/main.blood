@@ -81,7 +81,7 @@ fn remote_generate(o: h3cli.Options, root: str)
     h3media.video_yuv(o.out,reply.body[reply.position..],audio,shape.width,shape.height,shape.frames,o.ffmpeg)?
 }
 
-fn run_leader(args: [str]) -> Option<str>
+pub fn run_leader(args: [str]) -> Option<str>
     needs { h3net.Route, h3numeric.HostMath, h3server.Status, h3net.Requests, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
     if args.is_empty() || args[0] == "--help" {
         std.sys.Stdio.eprintln("Usage: mmh3-lead-blood generate --worker HOST[:PORT] (--prompt TEXT | --context FILE | --resume-draft FILE) --out PATH (--models DIR | --dit FILE) [options] --ffmpeg [arguments]")
@@ -99,13 +99,4 @@ fn run_leader(args: [str]) -> Option<str>
         std.sys.IoError { .. } => "I/O error"
     }
     .Some(message)
-}
-
-pub fn main() {
-    provide { std.sys.Host, h3net.Timed(h3net.HANDSHAKE_NS,h3net.OPERATION_NS), std.os.Libc, SocketRoute, h3numeric.HostMath, h3server.Status.Silent } {
-        std.sys.Process.ignore_sigpipe()
-        let .Some(problem) = run_leader(std.os.args()) else { return }
-        std.sys.Stdio.eprintln("mmh3-lead-blood: $problem")
-        std.os.exit(1)
-    }
 }

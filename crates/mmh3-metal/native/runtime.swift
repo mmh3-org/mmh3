@@ -179,8 +179,8 @@ private final class Context {
         // A library can export an optional function that the driver cannot specialise.
         // Keep the fallback pipeline paired with its original grid.
         let layout: GridSplit? = switch key {
-        case "mpp_attention_unmasked_128", "mpp_sparse_attention_128": (2, 128)
-        case "mpp_int8_inside", "mpp_int8_halves_inside": (4, 256)
+        case "mpp_attention_unmasked_128", "mpp_attention_unmasked_64", "mpp_sparse_attention_128": (2, 128)
+        case "mpp_int8_inside", "mpp_int8_halves_inside", "mpp_int8_qkv_per_head_64": (4, 256)
         case "mpp_int8_qkv_inside": (2, 256)
         default: nil
         }

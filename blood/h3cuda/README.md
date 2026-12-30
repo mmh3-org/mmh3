@@ -1,12 +1,12 @@
 # h3cuda
 
-Blood 0.0.25 bindings to a subset of the existing 64-bit Linux CUDA kernels.
+Blood bindings to a subset of the existing 64-bit Linux CUDA kernels.
 There is no Rust dependency. Run these commands from the repository root.
 
 ## Host checks
 
 ```sh
-export BLOOD="$PWD/target/tenx/blood/blood" BLOOD_JOBS=1
+export BLOOD_JOBS=1
 python3 blood/h3cuda/abi.py
 bash blood/h3cuda/test-host.sh
 ```
