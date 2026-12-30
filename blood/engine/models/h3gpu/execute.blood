@@ -9,10 +9,25 @@ fn allocate(make: () -> u64 from { make }, reclaim: () -> bool from { reclaim })
 @derive(Copy)
 enum Access { Host, Exact, Flexible }
 
-fn Cache.scratch(c: Cache, budget: u64, plan: h3graph.Schedule) -> Access {
+fn Cache.scratch(c: Cache, budget: u64, g: h3graph.Graph, plan: h3graph.Schedule) -> Access {
     // The cache limit already excludes the live graph. A larger match can consume
     // at most one more graph peak, even if every temporary doubles in size.
-    if budget == 0 && c.fits(plan.peak, plan.traffic) { .Flexible } else { .Exact }
+    // Prepared conversions (such as BF16/F16 -> FP32) can retain more bytes than raw traffic.
+    let extra = 0u64
+    if c.keep {
+        let i = 0u64
+        while i < g.ops.len() {
+            if prepared_match(g, plan, i) is .Some(p) {
+                if c.accepts(p.key) && p.cached_bytes > p.raw.bytes {
+                    extra += p.cached_bytes - p.raw.bytes
+                }
+                i += p.skip + 1
+                continue
+            }
+            i += 1
+        }
+    }
+    if budget == 0 && c.fits(plan.peak, plan.traffic + extra) { .Flexible } else { .Exact }
 }
 
 priv fn grab(d: Device, size: u64, access: Access, source: h3graph.Source, inputs: Map<str, Vec<f32>>, reclaim: () -> bool from { reclaim })
@@ -70,14 +85,94 @@ fn submit(d: Device, op: h3graph.Op, handles: [u64], mut ids: Vec<u64>, i: u64) 
     }
 }
 
+priv fn alloc_prepared(d: Device, size: u64, keep: bool, scratch: Access, reclaim: () -> bool from { reclaim })
+    -> u64 needs { Gpu } fails { h3graph.Problem } {
+    let h = if keep {
+        allocate({ => Gpu.alloc(d.ctx, size, .None, d.pool_limit) }, reclaim)
+    } else {
+        allocate({ => Gpu.scratch(d.ctx, size, scratch is .Flexible, d.pool_limit) }, reclaim)
+    }
+    if h == 0 { fail h3graph.Problem { message: "GPU allocation of $size bytes failed" } }
+    h
+}
+
+priv fn run_prepared(d: Device, files: Files, mut cache: Cache, p: PreparedOp, op: h3graph.Op, at: u64,
+    mut ahead: Option<Pending>, scratch: Access, mut handles: [u64], mut borrowed: [bool], mut ids: Vec<u64>,
+    reclaim: () -> bool from { reclaim }) needs { Gpu, Reader } fails { h3graph.Problem } {
+    let pkey = p.cache_key()
+    if cache.prepared.lookup(pkey) is .Some(entry) {
+        cache.hits += 1
+        handles[p.first.index()] = entry.first
+        borrowed[p.first.index()] = true
+        if p.second is .Some(sec) {
+            handles[sec.index()] = entry.second
+            borrowed[sec.index()] = true
+        }
+        return
+    }
+    let reserved = 0u64
+    if ahead is .Some(waiting) {
+        if waiting.at != at { reserved = waiting.bytes }
+    }
+    let raw_span = (p.file, p.offset, p.raw.bytes)
+    let raw_h = 0u64
+    let raw_borrowed = false
+    if cache.buffers.lookup(raw_span) is .Some(existing) {
+        cache.hits += 1
+        raw_h = existing
+        raw_borrowed = true
+    } else {
+        raw_h = cache.read_raw(d, files, p.file, p.offset, p.raw.bytes, p.key, mut ahead, at, reclaim)?
+    }
+    defer { if !raw_borrowed && raw_h != 0 { Gpu.release(d.ctx, raw_h) } }
+
+    let keep_prepared = cache.accepts(p.key) && cache.fits(p.cached_bytes, reserved)
+    let first_h = alloc_prepared(d, p.first.bytes, keep_prepared, scratch, reclaim)?
+    handles[p.first.index()] = first_h
+    let second_h = 0u64
+    if p.second is .Some(sec) {
+        second_h = alloc_prepared(d, sec.bytes, keep_prepared, scratch, reclaim)?
+        handles[sec.index()] = second_h
+    }
+    let .Kernel { name, params, count, groups, .. } = op else {
+        fail h3graph.Problem { message: "expected prepared kernel at op ${at + p.skip}" }
+    }
+    ids.clear()
+    ids.push(raw_h)
+    ids.push(first_h)
+    if second_h != 0 { ids.push(second_h) }
+    dispatch(d, name, ids, params, count, groups, at + p.skip)?
+    if keep_prepared {
+        Gpu.mark_weight(first_h)
+        if second_h != 0 { Gpu.mark_weight(second_h) }
+        cache.prepared.insert(pkey, Prepared { first: first_h, second: second_h, bytes: p.cached_bytes })
+        cache.bytes += p.cached_bytes
+        borrowed[p.first.index()] = true
+        if p.second is .Some(sec) { borrowed[sec.index()] = true }
+    }
+}
+
 priv fn launch(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str, Vec<f32>>, mut handles: [u64], mut borrowed: [bool],
     reclaim: () -> bool from { reclaim }) needs { Gpu, Reader, Collective } fails { h3graph.Problem } {
     let ids = Vec.with_capacity<u64>(30)
     let ahead: Option<Pending> = .None
     defer abandon_read(move ahead,d)
-    let scratch = cache.scratch(d.budget, plan)
+    let scratch = cache.scratch(d.budget, g, plan)
     let overlap = plan.reads > 1 && cache.limit > READ_CHUNK && Reader.asynchronous()
-    for i in 0..g.ops.len() {
+    let i = 0u64
+    while i < g.ops.len() {
+        if cache.keep && prepared_match(g, plan, i) is .Some(p) {
+            if !borrowed[p.raw.index()] {
+                let previous = cache.reads
+                run_prepared(d, files, mut cache, p, g.ops[i + p.skip], i, mut ahead, scratch, mut handles, mut borrowed, mut ids, reclaim)?
+                if overlap && p.raw.bytes > READ_CHUNK && cache.reads != previous {
+                    let next = cache.ahead(d, files, g, plan, i + p.skip + 1)
+                    abandon_read(std.mem.replace(mut ahead, move next), d)
+                }
+                i += p.skip + 1
+                continue
+            }
+        }
         match g.ops[i] {
             .Bind { buf, source } => {
                 if borrowed[buf.index()] {
@@ -86,7 +181,7 @@ priv fn launch(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan
                     let previous = cache.reads
                     let (h, kept) = cache.weight(d, files, file, offset, buf.bytes, key, mut ahead, i, reclaim)?
                     if overlap && buf.bytes > READ_CHUNK && cache.reads != previous {
-                        let next = cache.ahead(d,files,g,i+1)
+                        let next = cache.ahead(d,files,g,plan,i+1)
                         abandon_read(std.mem.replace(mut ahead,move next),d)
                     }
                     handles[buf.index()] = h
@@ -113,6 +208,7 @@ priv fn launch(d: Device, files: Files, mut cache: Cache, g: h3graph.Graph, plan
             if !borrowed[id] { Gpu.release(d.ctx, handles[id]) }
             handles[id] = 0
         }
+        i += 1
     }
 }
 
@@ -123,7 +219,7 @@ pub fn Device.execute(d: Device, files: Files, g: h3graph.Graph, inputs: Map<str
 
 fn temporary(d: Device, files: Files, g: h3graph.Graph, plan: h3graph.Schedule, inputs: Map<str,Vec<f32>>,
     outputs: [h3graph.Buffer], limit: u64, reclaim: () -> bool from { reclaim }) -> Vec<Vec<f32>> needs { Gpu, Reader } fails { h3graph.Problem } {
-    let cache = Cache { buffers: Map.new(), limit }
+    let cache = Cache.scratch_only(limit)
     provide { Collective.Local } { execute(d, files, mut cache, g, plan, inputs, outputs, reclaim)? }
 }
 
@@ -226,7 +322,7 @@ priv fn Weights.try_encoder(mut w: Weights, d: Device, g: h3graph.Graph, out: h3
     let .Some(room) = retention_room(plan,memory,held,d.budget) else { return .None }
     let sampler = w.cache.bytes+w.setup.bytes
     let retain: Option<u64> = if reserve is .Some(bytes) {
-        w.encoder.encoder_limit(g,room,sampler,bytes,w.media.bytes)
+        w.encoder.encoder_limit(g,plan,room,sampler,bytes,w.media.bytes)
     } else { .None }
     if retain.is_none() {
         w.encoder.purge(w.ctx)
@@ -301,7 +397,7 @@ test "a saved output may return only in a separate graph input" {
 pub fn Device.output(d: Device, files: Files, g: h3graph.Graph, out: h3graph.Buffer) -> Output
     needs { Gpu, Reader } fails { h3graph.Problem } {
     let plan = g.schedule([out])?
-    let cache = Cache { buffers: Map.new(), limit: room(d, plan, 0)? }
+    let cache = Cache.scratch_only(room(d, plan, 0)?)
     provide { Collective.Local } { retain(d,files,mut cache,g,plan,out,{ => false })? }
 }
 
@@ -346,11 +442,25 @@ test "larger scratch leaves room for cached weights and all checkpoint reads" {
     let _ = g.bind(1, 4, 16, .Checkpoint { file: 0, offset: 0, key: "incoming" })?
     let plan = g.schedule([])?
     assert plan.peak == 64 && plan.traffic == 16
-    let cache = Cache { buffers: Map.new(), bytes: 8, limit: 88 }
-    assert cache.scratch(0, plan) is .Flexible
-    assert cache.scratch(1024, plan) is .Exact
+    let cache = Cache.scratch_only(88)
+    cache.bytes = 8
+    assert cache.scratch(0, g, plan) is .Flexible
+    assert cache.scratch(1024, g, plan) is .Exact
     cache.limit = 87
-    assert cache.scratch(0, plan) is .Exact
+    assert cache.scratch(0, g, plan) is .Exact
     cache.limit = 0
-    assert cache.scratch(0, plan) is .Exact
+    assert cache.scratch(0, g, plan) is .Exact
+
+    // Prepared convert_float retains 2x the BF16 raw size, so scratch headroom reserves the extra bytes.
+    let h = h3graph.Graph.new()
+    let raw = h.bind(1, 16, 32, .Checkpoint { file: 0, offset: 0, key: "norm.weight" })?
+    let conv = h.empty(1, 16)?
+    h.run("convert_float", [raw, conv], [16, 2, 0], 16, false)?
+    let out = h.unary(conv, 0, 1.0)?
+    let hplan = h.schedule([out])?
+    let resident = Cache.resident()
+    resident.limit = hplan.peak + hplan.traffic + 32
+    assert resident.scratch(0, h, hplan) is .Flexible
+    resident.limit = hplan.peak + hplan.traffic + 31
+    assert resident.scratch(0, h, hplan) is .Exact
 }
