@@ -309,27 +309,9 @@ impl MetalVideoDecoder {
         // NOTE: OnceCell::get_or_try_init is unstable, so the upload happens outside the cell and
         // a second caller racing to it would only build weights that are then dropped. Nothing
         // shares a decoder across threads: the table that keeps one holds it behind a lock.
-        let is_int8_swiglu = |name: &str| {
-            let Some(stem) = name
-                .strip_suffix(".weight")
-                .or_else(|| name.strip_suffix(".weight_scale"))
-                .or_else(|| name.strip_suffix(".bias"))
-            else {
-                return false;
-            };
-            stem.starts_with("decoder.transformer_blocks.")
-                && stem.ends_with(".ff.w1")
-                && self
-                    .file
-                    .get(&format!("{}{stem}.weight", self.prefix))
-                    .is_some_and(|info| info.dtype == mmh3_core::safetensors::DType::I8)
-        };
-        let mut weights = Weights::load_selected_mutable(
-            &self.file,
-            &self.prefix,
-            |name| name.starts_with("decoder.") || name.starts_with("post_quant_conv."),
-            is_int8_swiglu,
-        )?;
+        let mut weights = Weights::load_selected(&self.file, &self.prefix, |name| {
+            name.starts_with("decoder.") || name.starts_with("post_quant_conv.")
+        })?;
         weights.set_precision(self.precision)?;
         Ok(self.weights.get_or_init(|| weights))
     }

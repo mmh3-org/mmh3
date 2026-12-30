@@ -87,24 +87,7 @@ impl MetalDwdDecoder {
         attention: AttentionPrecision,
     ) -> Result<Self> {
         Self::validate(file)?;
-        let is_int8_swiglu = |name: &str| {
-            if linear != LinearPrecision::Int8 {
-                return false;
-            }
-            let Some(stem) = name
-                .strip_suffix(".weight")
-                .or_else(|| name.strip_suffix(".weight_scale"))
-                .or_else(|| name.strip_suffix(".bias"))
-            else {
-                return false;
-            };
-            stem.starts_with("blocks.")
-                && stem.ends_with(".ff.w1")
-                && file
-                    .get(&format!("{PREFIX}{stem}.weight"))
-                    .is_some_and(|info| info.dtype == mmh3_core::safetensors::DType::I8)
-        };
-        let mut weights = Weights::load_selected_mutable(file, PREFIX, |_| true, is_int8_swiglu)?;
+        let mut weights = Weights::load(file, PREFIX)?;
         weights.set_precision((linear, attention))?;
         Ok(Self { weights })
     }
