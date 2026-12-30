@@ -91,9 +91,20 @@ fn Decoder.layers_for_tiles(d: Decoder, mut g: h3graph.Graph, initial: h3graph.B
             let a = g.vector("${p}.scale1")?
             x = scaled(mut g, x, attended, a)?
             let normed = norm(mut g, x, "${p}.norm2")?
-            let expanded = d.linear(mut g, normed, "${p}.ff.w1")?
-            let gated = h3linear.gate(mut g, expanded)?
-            let delta = d.linear(mut g, gated, "${p}.ff.w2")?
+            let delta = if d.precision.accelerated && g.kind("${p}.ff.w1.weight")? == "I8" {
+                let gated = h3linear.swiglu(mut g, normed, "${p}.ff.w1")?
+                d.linear(mut g, gated, "${p}.ff.w2")?
+            } else {
+                let expanded = d.linear(mut g, normed, "${p}.ff.w1")?
+                if d.precision.accelerated && d.patch == 1 && g.kind("${p}.ff.w2.weight")? == "F16" {
+                    h3linear.linear_fp16_gated(mut g, expanded, "${p}.ff.w2")?
+                } else if d.precision.accelerated {
+                    h3linear.linear_gated(mut g, expanded, "${p}.ff.w2")?
+                } else {
+                    let gated = h3linear.gate(mut g, expanded)?
+                    d.linear(mut g, gated, "${p}.ff.w2")?
+                }
+            }
             let b = g.vector("${p}.scale2")?
             x = scaled(mut g, x, delta, b)?
         }
