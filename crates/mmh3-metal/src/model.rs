@@ -55,14 +55,26 @@ impl Weight {
         if self.dtype == DType::F16 && scale == 1.0 {
             return Ok(self.buffer.clone());
         }
-        let count = self.buffer.0.bytes / self.dtype.size_in_bytes();
-        let len = u32::try_from(count)
-            .map_err(|_| Error::new("adapter is too large for Metal".into()))?;
+        self.half_copy(device, scale)
+    }
+
+    fn half_copy(&self, device: &Device, scale: f32) -> Result<Buffer> {
+        let count = self
+            .shape
+            .iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(d))
+            .filter(|&n| n > 0 && n <= u32::MAX as usize)
+            .ok_or_else(|| Error::new("Metal array shape is empty or too large".into()))?;
+        if count.checked_mul(self.dtype.size_in_bytes()) != Some(self.buffer.0.bytes) {
+            return Err(Error::new(
+                "weight shape does not match its allocation".into(),
+            ));
+        }
         let out = device.alloc(count * 2, None)?;
         device.run(
             "scaled_half_weight",
             &[&self.buffer, &out],
-            &[len, dtype_code(self.dtype)?, scale.to_bits()],
+            &[count as u32, dtype_code(self.dtype)?, scale.to_bits()],
             count,
             false,
         )?;
@@ -753,6 +765,15 @@ impl Weights {
 
     pub fn array(&self, name: &str) -> Result<Array> {
         self.weight(name)?.array(&self.device)
+    }
+
+    pub(crate) fn half_weight(&self, layer: &str) -> Result<(Buffer, usize)> {
+        let weight = self.weight(&format!("{layer}.weight"))?;
+        let [outputs, _, ..] = weight.shape.as_slice() else {
+            return Err(Error::new(format!("{layer}: expected a matrix weight")));
+        };
+        // Even an FP16 view would keep the vision tower's entire source region alive.
+        Ok((weight.half_copy(&self.device, 1.0)?, *outputs))
     }
 
     /// Both precisions at once, refused as the two setters refuse them.
@@ -1551,6 +1572,27 @@ mod tests {
         info.dtype = DType::I8;
         assert!(Weight::floating(&device, &file, &info).is_err());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn half_copies_release_the_source_and_match_expansion() {
+        let device = Device::new().unwrap();
+        for dtype in [DType::F16, DType::BF16, DType::F32, DType::I8] {
+            let data = [0x00, 0x80, 0x3f, 0x3f, 0xc1, 0x81, 0x21, 0x40];
+            let weight = Weight {
+                dtype,
+                shape: vec![2, 4 / dtype.size_in_bytes()],
+                buffer: device.alloc(data.len(), Some(&data)).unwrap(),
+            };
+            let expected = weight.array(&device).unwrap().to_half().unwrap();
+            let copy = weight.half_copy(&device, 1.0).unwrap();
+            assert!(!std::sync::Arc::ptr_eq(&weight.buffer.0, &copy.0));
+            assert_eq!(
+                copy.to_bytes().unwrap(),
+                expected.to_bytes().unwrap(),
+                "{dtype}"
+            );
+        }
     }
 
     #[test]
