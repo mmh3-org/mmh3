@@ -2268,7 +2268,6 @@ mod tests {
         );
     }
 
-    /// Check the overlapping last tile, the second band and aligned and unaligned LoRA ranks.
     #[test]
     fn picture_qkv_matches_unfused_product_and_attention_inputs() {
         let device = Device::new().unwrap();
@@ -2294,10 +2293,20 @@ mod tests {
             (128, 1, Some(&bias)),
             (6, 3, None),
             (129, 3, Some(&bias)),
+            (513, 3, None),
+            (4097, 17, Some(&bias)),
         ] {
             let tokens = rows / tiles;
             let angles = array(tokens, 16, 13);
-            let packed = array(rows, WIDTH, 23)
+            let mut values = fill(rows * WIDTH, 23);
+            for (row, slice) in values.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+                let scale = (row % 11) as f32 * 0.37;
+                for element in slice {
+                    *element *= scale;
+                }
+            }
+            let packed = Array::from_f32(&device, rows, WIDTH, &values)
+                .unwrap()
                 .pack(Packing::Plain, LinearPrecision::Fp16)
                 .unwrap();
             let expected = packed
@@ -2351,6 +2360,7 @@ mod tests {
         }
     }
 
+    /// Check the overlapping last tile, the second band and aligned and unaligned LoRA ranks.
     #[test]
     fn fused_qkv_matches_unfused_projection_and_attention_inputs() {
         let device = Device::new().unwrap();
