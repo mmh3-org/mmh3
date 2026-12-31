@@ -107,6 +107,10 @@ def kernel(match, specs, attention_words):
         if not field:
             raise ValueError((name, arg))
         kind, var, attr, slot = field.groups()
+        if attr == "threadgroup" and (kind, var, slot) == ("float *", "scores", "0"):
+            # CUDA launches reserve the full tile limit in static shared memory.
+            declarations.append("    __shared__ float scores[SPARSE_MAX_TILES];")
+            continue
         if attr == "buffer":
             if params or int(slot) != buffers:
                 raise ValueError((name, slot))

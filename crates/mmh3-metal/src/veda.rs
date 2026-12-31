@@ -532,6 +532,39 @@ mod tests {
     }
 
     #[test]
+    fn veda_scores_the_full_video_limit_with_a_global_tile() {
+        let device = Device::new().unwrap();
+        let video = MAX_TILES;
+        let tiles = video + 1;
+        let upload = |bytes: &[u8]| device.alloc(bytes.len(), Some(bytes)).unwrap();
+        let query = upload(&[0; HEAD * 4]);
+        let keys = upload(&vec![0; video * HEAD * 4]);
+        let lengths = upload(&(VEDA_TILE as u32).to_ne_bytes().repeat(tiles));
+        let allowed = upload(&[0u32, 1].map(u32::to_ne_bytes).concat());
+        let row_bytes = 2 * tiles * size_of::<u16>();
+        let routes = upload(&vec![0; 2 * row_bytes]);
+        let counts = upload(&[0; 8]);
+        let kept = upload(&[0; 4]);
+        // One query produces two route rows and avoids a quadratic table at the limit.
+        device
+            .run(
+                "veda_select",
+                &[&query, &keys, &lengths, &allowed, &routes, &counts, &kept],
+                &[tiles as u32, video as u32, 0, 1f32.to_bits()],
+                1,
+                true,
+            )
+            .unwrap();
+        assert_eq!(kept.to_bytes().unwrap(), 1u32.to_ne_bytes());
+        assert_eq!(counts.to_bytes().unwrap(), 4u32.to_ne_bytes().repeat(2));
+        let global = (2 * video) as u16;
+        let expected = [0, 1, global, global + 1].map(u16::to_ne_bytes).concat();
+        for row in routes.to_bytes().unwrap().chunks_exact(row_bytes) {
+            assert_eq!(&row[..expected.len()], expected);
+        }
+    }
+
+    #[test]
     fn veda_matches_the_reference() {
         let device = Device::new().unwrap();
         let predictor = predictor();

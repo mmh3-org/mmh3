@@ -1335,8 +1335,7 @@ sol_route(device const float *pooled_q [[buffer(0)]], device const float *pooled
           device float *tails [[buffer(7)]], device atomic_uint *routed [[buffer(8)]],
           constant uint *p [[buffer(9)]], uint g [[threadgroup_position_in_grid]],
           uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
-          uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float scores[SPARSE_MAX_TILES];
+          uint lane [[thread_index_in_simdgroup]], threadgroup float *scores [[threadgroup(0)]]) {
     threadgroup bool exact[SPARSE_MAX_TILES];
     threadgroup float centroid[SPARSE_HEAD], halves[SPARSE_HEAD], scratch[8];
     const uint tiles = p[0];
@@ -1461,8 +1460,8 @@ vsa_select(device const float *pooled_q [[buffer(0)]], device const float *poole
            device ushort *routes [[buffer(4)]], device uint *counts [[buffer(5)]],
            device float *coarse [[buffer(6)]], constant uint *p [[buffer(7)]],
            uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-           uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float scores[SPARSE_MAX_TILES];
+           uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+           threadgroup float *scores [[threadgroup(0)]]) {
     threadgroup float pooled[SPARSE_HEAD], halves[SPARSE_HEAD], scratch[8];
     const uint tiles = p[0], prefix = p[2], kept = p[3], gated = p[5];
     const float scale = as_type<float>(p[4]);
@@ -1743,8 +1742,8 @@ veda_select(device const float *queries [[buffer(0)]], device const float *keys 
             device ushort *routes [[buffer(4)]], device uint *counts [[buffer(5)]],
             device atomic_uint *kept [[buffer(6)]], constant uint *p [[buffer(7)]],
             uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-            uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float scores[SPARSE_MAX_TILES];
+            uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+            threadgroup float *scores [[threadgroup(0)]]) {
     threadgroup bool chosen[SPARSE_MAX_TILES];
     threadgroup float pooled[SPARSE_HEAD], scratch[8];
     const uint tiles = p[0], video = p[1], reference = p[2];
