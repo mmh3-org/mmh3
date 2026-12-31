@@ -159,6 +159,9 @@ using fragment_float = vec<float, 8>;
 #ifndef FRAGMENT_PAIRS
 #define FRAGMENT_PAIRS 0
 #endif
+#ifndef MMH3_INT8_DEPTH_32
+#define MMH3_INT8_DEPTH_32 0
+#endif
 
 // The column c and first row r of a lane's elements in a fragment.
 short2 fragment_coord(ushort lane) {
@@ -685,13 +688,72 @@ void product_depth(thread vec<int, 8> (&acc)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAG
     }
 }
 
+#if MMH3_INT8_DEPTH_32 && !FRAGMENT_PAIRS
+// For the transposed right operand the two column fragments are adjacent within each
+// depth, so the second depth starts at element 16. The runtime checks this lane layout.
+void paired_depth_product(thread vec<int, 8> &c0, thread vec<int, 8> &c1,
+                          thread const vec<int8_t, 8> &a0, thread const vec<int8_t, 8> &a1,
+                          thread const vec<int8_t, 8> &b0, thread const vec<int8_t, 8> &b1,
+                          thread const vec<int8_t, 8> &b2, thread const vec<int8_t, 8> &b3) {
+    constexpr auto desc = matmul2d_descriptor(FRAGMENT, 2 * FRAGMENT, 2 * FRAGMENT, false, true,
+                                              true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto left = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+    auto right = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
+    auto out =
+        op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(left)>,
+                                                       remove_addrspace_t<decltype(right)>, int>();
+    _Pragma("clang loop unroll(full)") for (short i = 0; i < 8; ++i) {
+        left[i] = a0[i];
+        left[8 + i] = a1[i];
+        right[i] = b0[i];
+        right[8 + i] = b1[i];
+        right[16 + i] = b2[i];
+        right[24 + i] = b3[i];
+        out[i] = c0[i];
+        out[8 + i] = c1[i];
+    }
+    op.run(left, right, out);
+    _Pragma("clang loop unroll(full)") for (short i = 0; i < 8; ++i) {
+        c0[i] = out[i];
+        c1[i] = out[8 + i];
+    }
+}
+#endif
+
 // product_depth<false> over one whole PRODUCT_DEPTH from `a` and `b`, which point at its start.
 // With the depth's length known and the offsets taken from its own start, the compiler keeps the
-// loads' addresses simple and overlaps four steps' loads with the products before them.
+// loads' addresses simple and overlaps loads with the preceding products.
 template <bool SHORT>
 void product_whole_depth(thread vec<int, 8> (&acc)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAGMENT_COLS],
                          device const int8_t *a, device const int8_t *b, int K, short2 at,
                          int weight_step, int rows) {
+#if MMH3_INT8_DEPTH_32 && !FRAGMENT_PAIRS
+    if constexpr (!SHORT) {
+        static_assert(PRODUCT_FRAGMENT_COLS == 2, "a depth product pairs two column fragments");
+        static_assert(PRODUCT_DEPTH % (2 * FRAGMENT) == 0, "a whole depth pairs fragments");
+        _Pragma("clang loop unroll_count(2)") for (int k = 0; k < PRODUCT_DEPTH;
+                                                   k += 2 * FRAGMENT) {
+            vec<int8_t, 8> left0[PRODUCT_FRAGMENT_ROWS], right0[PRODUCT_FRAGMENT_COLS];
+            _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
+                left0[m] = load_block<false, false, int8_t>(a + m * FRAGMENT * K + k, K, 0, 0, at);
+            _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
+                right0[n] =
+                    load_block<false, true, int8_t>(b + n * weight_step * K + k, K, 0, 0, at);
+            vec<int8_t, 8> left1[PRODUCT_FRAGMENT_ROWS], right1[PRODUCT_FRAGMENT_COLS];
+            _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS;
+                                                    ++m) left1[m] =
+                load_block<false, false, int8_t>(a + m * FRAGMENT * K + k + FRAGMENT, K, 0, 0, at);
+            _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n)
+                right1[n] = load_block<false, true, int8_t>(b + n * weight_step * K + k + FRAGMENT,
+                                                            K, 0, 0, at);
+            _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m)
+                paired_depth_product(acc[m][0], acc[m][1], left0[m], left1[m], right0[0], right0[1],
+                                     right1[0], right1[1]);
+        }
+        return;
+    }
+#endif
     _Pragma("clang loop unroll_count(4)") for (int k = 0; k < PRODUCT_DEPTH; k += FRAGMENT) {
         vec<int8_t, 8> left[PRODUCT_FRAGMENT_ROWS], right[PRODUCT_FRAGMENT_COLS];
         _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m) {

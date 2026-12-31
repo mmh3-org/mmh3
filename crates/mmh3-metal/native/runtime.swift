@@ -28,8 +28,9 @@ private final class Context {
     let queue: MTLCommandQueue
     let library: MTLLibrary
     let tensorSource: String
-    var tensorLibrary: MTLLibrary?
-    lazy var fragmentLayout = probeFragments()
+    private var tensorLibrary: MTLLibrary?
+    private lazy var fragments = probeFragments()
+    var fragmentLayout: FragmentLayout { fragments.layout }
     var pipelines: [String: (state: MTLComputePipelineState, split: GridSplit?, groupWidth: Int?)] = [:]
     var optionalPipelines: [String: MTLComputePipelineState?] = [:]
     var pending: MTLCommandBuffer?
@@ -169,16 +170,26 @@ private final class Context {
     }
 
     /// Where this GPU's cooperative tensors put a lane's elements, found by running `fragmentProbe`
-    /// once. The kernels in matmul.metal keep their fragments in registers in one of two layouts,
-    /// and a GPU that uses neither runs none of them.
-    func probeFragments() -> FragmentLayout {
+    /// on first use. The kernels in matmul.metal keep their fragments in registers in one of two layouts,
+    /// and a GPU that uses neither runs none of them. The same probe checks the optional wider INT8
+    /// product, which the kernels use only when it puts its elements as they expect.
+    func probeFragments() -> FragmentSupport {
         guard #available(macOS 26.0, *), device.supportsFamily(.apple7) else {
             return .unknown
         }
 
+        // A toolchain that cannot build the wider probe can still use the original products.
+        return runFragmentProbe(includeDepth32: true) ?? runFragmentProbe(includeDepth32: false) ?? .unknown
+    }
+
+    @available(macOS 26.0, *)
+    private func runFragmentProbe(includeDepth32: Bool) -> FragmentSupport? {
         do {
             let options = MTLCompileOptions()
             options.languageVersion = .version4_0
+            options.preprocessorMacros = [
+                "MMH3_PROBE_DEPTH_32": NSNumber(value: includeDepth32 ? 1 : 0),
+            ]
             let library = try device.makeLibrary(source: fragmentProbe, options: options)
             guard let function = library.makeFunction(name: "fragment_probe"),
                   let output = device.makeBuffer(
@@ -188,7 +199,7 @@ private final class Context {
                   let commands = queue.makeCommandBuffer(),
                   let encoder = commands.makeComputeCommandEncoder()
             else {
-                return .unknown
+                return nil
             }
 
             let pipeline = try device.makeComputePipelineState(function: function)
@@ -202,17 +213,39 @@ private final class Context {
             commands.commit()
             commands.waitUntilCompleted()
             guard commands.status == .completed else {
-                return .unknown
+                return nil
             }
 
             let values = UnsafeBufferPointer(
                 start: output.contents().bindMemory(to: Int32.self, capacity: fragmentProbeValues),
                 count: fragmentProbeValues
             )
-            return [FragmentLayout.consecutive, .pairs].first { $0.matches(values) } ?? .unknown
+            let layout = [FragmentLayout.consecutive, .pairs].first {
+                $0.matches(values, products: 0 ..< 4)
+            } ?? .unknown
+            let depth32 = includeDepth32 && layout == .consecutive && layout.matches(values, products: 4 ..< 5)
+            return FragmentSupport(layout: layout, int8Depth32: depth32)
         } catch {
-            return .unknown
+            return nil
         }
+    }
+
+    @available(macOS 26.0, *)
+    private func tensorKernels() throws -> MTLLibrary {
+        if let tensorLibrary {
+            return tensorLibrary
+        }
+        let options = MTLCompileOptions()
+        options.languageVersion = .version4_0
+        options.mathMode = .safe
+        options.preprocessorMacros = [
+            "FRAGMENT_PAIRS": NSNumber(value: fragmentLayout == .pairs ? 1 : 0),
+            "MMH3_INT8_DEPTH_32": NSNumber(value: fragments.int8Depth32 ? 1 : 0),
+        ]
+
+        let library = try device.makeLibrary(source: tensorSource, options: options)
+        tensorLibrary = library
+        return library
     }
 
     func optionalSIMDPipeline(
@@ -227,7 +260,7 @@ private final class Context {
         return state
     }
 
-    func makePipeline(
+    private func makePipeline(
         key: String, in library: MTLLibrary
     ) throws -> (state: MTLComputePipelineState, split: GridSplit?) {
         // A library can export an optional function that the driver cannot specialise.
@@ -248,6 +281,28 @@ private final class Context {
             throw BridgeError.message("Missing Metal kernel: \(key)")
         }
         return try (device.makeComputePipelineState(function: function), nil)
+    }
+
+    func makePipeline(key: String) throws -> (state: MTLComputePipelineState, split: GridSplit?) {
+        guard key.hasPrefix("mpp_") else {
+            return try makePipeline(key: key, in: library)
+        }
+        guard #available(macOS 26.0, *), device.supportsFamily(.apple7) else {
+            throw BridgeError.message("MPP TensorOps requires macOS 26 and an Apple silicon GPU")
+        }
+        guard fragmentLayout != .unknown else {
+            throw BridgeError.message("MPP TensorOps lay out their fragments where the kernels do not expect")
+        }
+
+        // The probe checks indices. Compiling the actual product can still fail, either
+        // in the shared tensor library or when Metal specialises an INT8 pipeline.
+        do {
+            return try makePipeline(key: key, in: tensorKernels())
+        } catch where fragments.int8Depth32 && (tensorLibrary == nil || key.hasPrefix("mpp_int8")) {
+            fragments.int8Depth32 = false
+            tensorLibrary = nil
+            return try makePipeline(key: key, in: tensorKernels())
+        }
     }
 
     func command() throws -> MTLCommandBuffer {
@@ -467,26 +522,32 @@ private final class Context {
 
 /// Writes where the cooperative tensors of the 16 × 32 × 16 products in matmul.metal put each lane's
 /// elements: for the left operand, the right one and the destination, with b transposed and not, in
-/// FP16 and INT8, a lane's capacity and then each element's two indices.
+/// FP16 and INT8, a lane's capacity and then each element's two indices. A fifth product probes the
+/// wider 16 × 32 × 32 INT8 product when `MMH3_PROBE_DEPTH_32` is set.
+private let fragmentProbeElements = 32
+private let fragmentProbeStride = 1 + 2 * fragmentProbeElements
 private let fragmentProbe = """
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 using namespace metal;
 using namespace mpp::tensor_ops;
 
+constant constexpr int PROBE_STRIDE = \(fragmentProbeStride), PROBE_ELEMENTS = \(fragmentProbeElements);
+
 template <typename T> void put(device int *out, ushort lane, thread T &tensor) {
-    device int *o = out + lane * 33;
-    o[0] = int(tensor.get_capacity());
-    for (ushort i = 0; i < 16 && i < tensor.get_capacity(); ++i) {
+    device int *o = out + lane * PROBE_STRIDE;
+    const int capacity = int(tensor.get_capacity());
+    o[0] = capacity;
+    for (ushort i = 0; i < PROBE_ELEMENTS && i < capacity; ++i) {
         auto index = tensor.get_multidimensional_index(i);
         o[1 + i * 2] = int(index[0]);
         o[2 + i * 2] = int(index[1]);
     }
 }
 
-template <bool TRANSPOSE, typename A, typename B, typename C>
+template <bool TRANSPOSE, typename A, typename B, typename C, int K = 16>
 void probe(device int *out, ushort lane) {
-    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, TRANSPOSE, true,
+    constexpr auto desc = matmul2d_descriptor(16, 32, K, false, TRANSPOSE, true,
                                               matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     auto left = op.template get_left_input_cooperative_tensor<A, B, C>();
@@ -494,21 +555,32 @@ void probe(device int *out, ushort lane) {
     auto destination = op.template get_destination_cooperative_tensor<
         remove_addrspace_t<decltype(left)>, remove_addrspace_t<decltype(right)>, C>();
     put(out, lane, left);
-    put(out + 32 * 33, lane, right);
-    put(out + 64 * 33, lane, destination);
+    put(out + 32 * PROBE_STRIDE, lane, right);
+    put(out + 64 * PROBE_STRIDE, lane, destination);
 }
 
 kernel void fragment_probe(device int *out [[buffer(0)]],
                            ushort lane [[thread_index_in_simdgroup]]) {
     probe<true, half, half, float>(out, lane);
-    probe<false, half, half, float>(out + 96 * 33, lane);
-    probe<true, int8_t, int8_t, int>(out + 192 * 33, lane);
-    probe<false, int8_t, int8_t, int>(out + 288 * 33, lane);
+    probe<false, half, half, float>(out + 96 * PROBE_STRIDE, lane);
+    probe<true, int8_t, int8_t, int>(out + 192 * PROBE_STRIDE, lane);
+    probe<false, int8_t, int8_t, int>(out + 288 * PROBE_STRIDE, lane);
+#if MMH3_PROBE_DEPTH_32
+    probe<true, int8_t, int8_t, int, 32>(out + 384 * PROBE_STRIDE, lane);
+#endif
 }
 """
 
-/// Four products of three tensors of 32 lanes, each a capacity and 16 pairs of indices.
-private let fragmentProbeValues = 4 * 3 * 32 * 33
+/// Five products of three tensors of 32 lanes, each a capacity and up to 32 pairs of indices.
+private let fragmentProbeValues = 5 * 3 * 32 * fragmentProbeStride
+
+/// The original layout and whether to use the wider INT8 product.
+private struct FragmentSupport {
+    let layout: FragmentLayout
+    var int8Depth32: Bool
+
+    static let unknown = FragmentSupport(layout: .unknown, int8Depth32: false)
+}
 
 /// Where the kernels in matmul.metal expect the cooperative tensors to put a lane's elements, as
 /// FRAGMENT_PAIRS there says.
@@ -519,21 +591,25 @@ enum FragmentLayout {
     case pairs
     case unknown
 
-    /// Whether `values`, which `fragmentProbe` wrote, put every element where this layout does.
-    func matches(_ values: UnsafeBufferPointer<Int32>) -> Bool {
-        for product in 0 ..< 4 {
+    func matches(_ values: UnsafeBufferPointer<Int32>, products: Range<Int>) -> Bool {
+        for product in products {
             let transposed = product % 2 == 0
             for role in 0 ..< 3 {
+                // Only the fifth product doubles the depth. The two input fragments then
+                // follow one another along x because its right operand is transposed.
+                let block = role == 0 ? 8 : 16
+                let capacity = product == 4 && role != 2 ? block * 2 : block
                 for lane in 0 ..< 32 {
-                    let at = ((product * 3 + role) * 32 + lane) * 33
-                    let capacity = role == 0 ? 8 : 16
+                    let at = ((product * 3 + role) * 32 + lane) * fragmentProbeStride
                     guard values[at] == capacity else {
                         return false
                     }
 
                     for i in 0 ..< capacity {
-                        let (x, y) = index(role: role, transposed: transposed, lane: lane, element: i)
-                        guard values[at + 1 + i * 2] == x, values[at + 2 + i * 2] == y else {
+                        let (x, y) = index(role: role, transposed: transposed, lane: lane, element: i % block)
+                        guard values[at + 1 + i * 2] == x + Int32(i / block * 16),
+                              values[at + 2 + i * 2] == y
+                        else {
                             return false
                         }
                     }
@@ -956,41 +1032,14 @@ func metalDispatch(
                 } else if let cached = ctx.pipelines[key] {
                     (pipeline, split, groupWidth) = cached
                 } else {
-                    var library = ctx.library
-                    if baseKey.hasPrefix("mpp_") {
-                        guard #available(macOS 26.0, *), ctx.device.supportsFamily(.apple7) else {
-                            throw BridgeError.message("MPP TensorOps requires macOS 26 and an Apple silicon GPU")
-                        }
-
-                        guard ctx.fragmentLayout != .unknown else {
-                            throw BridgeError.message(
-                                "MPP TensorOps lay out their fragments where the kernels do not expect"
-                            )
-                        }
-
-                        if ctx.tensorLibrary == nil {
-                            let options = MTLCompileOptions()
-                            options.languageVersion = .version4_0
-                            options.mathMode = .safe
-                            options.preprocessorMacros = [
-                                "FRAGMENT_PAIRS": NSNumber(value: ctx.fragmentLayout == .pairs ? 1 : 0),
-                            ]
-                            ctx.tensorLibrary = try ctx.device.makeLibrary(
-                                source: ctx.tensorSource, options: options
-                            )
-                        }
-
-                        library = ctx.tensorLibrary!
-                    }
-
                     if let preferredWidth,
-                       let candidate = ctx.optionalSIMDPipeline(key, in: library, width: preferredWidth)
+                       let candidate = ctx.optionalSIMDPipeline(key, in: ctx.library, width: preferredWidth)
                     {
                         (pipeline, split, groupWidth) = (candidate, nil, preferredWidth)
                     } else if key != baseKey, let cachedBase = ctx.pipelines[baseKey] {
                         (pipeline, split, groupWidth) = cachedBase
                     } else {
-                        (pipeline, split) = try ctx.makePipeline(key: baseKey, in: library)
+                        (pipeline, split) = try ctx.makePipeline(key: baseKey)
                         groupWidth = nil
                         if key != baseKey {
                             ctx.pipelines[baseKey] = (pipeline, split, groupWidth)
