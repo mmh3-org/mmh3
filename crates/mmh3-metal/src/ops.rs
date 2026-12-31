@@ -1264,6 +1264,53 @@ impl Array {
         ))
     }
 
+    /// Update the residual in FP32 and pack its uncentred RMS norm directly for an FP16 product.
+    pub(crate) fn add_norm_pack_fp16(
+        &self,
+        delta: &Self,
+        scale: &Self,
+        weight: &Self,
+        epsilon: f32,
+    ) -> Result<(Self, PackedRows)> {
+        if self.cols != PackedRows::PLAIN_NORM_WIDTH
+            || delta.shape() != self.shape()
+            || scale.len() != self.cols
+            || weight.len() != self.cols
+        {
+            return Err(Error::new("invalid add_norm_pack_fp16 shapes".into()));
+        }
+
+        let device = self.device();
+        let hidden = Self::empty(device, self.rows, self.cols)?;
+        let packed = device.scratch(self.len() * 2)?;
+        let scales = Self::empty(device, self.rows, 1)?;
+        device.run(
+            "add_norm_pack_fp16",
+            &[
+                &self.buffer,
+                &delta.buffer,
+                &scale.buffer,
+                &weight.buffer,
+                &hidden.buffer,
+                &packed,
+                &scales.buffer,
+            ],
+            &[epsilon.to_bits()],
+            self.rows,
+            true,
+        )?;
+        Ok((
+            hidden,
+            PackedRows {
+                buffer: packed,
+                scales,
+                rows: self.rows,
+                cols: self.cols,
+                precision: LinearPrecision::Fp16,
+            },
+        ))
+    }
+
     /// These rows packed for a product at `precision`, INT8 or FP16 with one scale a row, as
     /// `packing` has them: as they are, SwiGLU of their halves, rotated, or SwiGLU of their
     /// halves rotated.
@@ -1500,6 +1547,9 @@ pub(crate) struct PackedRows {
 }
 
 impl PackedRows {
+    // The picture decoder's width is fixed in pack_fp16.metal.
+    pub(crate) const PLAIN_NORM_WIDTH: usize = 1024;
+
     // One group per row underfills the GPU on small ranks. Above seven blocks per SIMD group
     // the base 256-thread fallback would have to run the rotation twice.
     pub(crate) fn direct_rotation(rows: usize, cols: usize) -> bool {
@@ -2922,6 +2972,94 @@ mod tests {
                 .unwrap();
             assert_eq!(separate, expected, "{rows} rows");
         }
+    }
+
+    #[test]
+    fn add_norm_pack_fp16_matches_the_three_passes() {
+        let device = Device::new().unwrap();
+        if !device.supports_tensor_ops() {
+            return;
+        }
+        let width = PackedRows::PLAIN_NORM_WIDTH;
+        let rows = 8usize;
+        let epsilon = 1e-5f32;
+        let column_scale: Vec<f32> = (0..width)
+            .map(|c| ((c * 37 + 11) % 101) as f32 / 50.0 - 1.0)
+            .collect();
+        let weight_values: Vec<f32> = (0..width)
+            .map(|c| ((c * 29 + 5) % 199) as f32 / 99.0 - 1.0)
+            .collect();
+        let mut x_values = vec![0.0f32; rows * width];
+        let mut delta_values = vec![0.0f32; rows * width];
+        for c in 0..width {
+            // The second row cancels exactly even with non-uniform column scales.
+            x_values[width + c] = column_scale[c];
+            delta_values[width + c] = -1.0;
+            x_values[2 * width + c] = -(c as f32 * 0.125 + 0.5);
+            delta_values[2 * width + c] = -((c % 7) as f32 * 0.25);
+            // Row 3 spans a wide finite range, from 2^-60 to 2^60.
+            let magnitude = 2.0f32.powi(((c % 41) as i32 - 20) * 3);
+            x_values[3 * width + c] = if c % 2 == 0 { magnitude } else { -magnitude };
+            delta_values[3 * width + c] = if c % 3 == 0 {
+                0.0
+            } else {
+                -x_values[3 * width + c] * 0.5
+            };
+            for r in 4..rows {
+                let i = r * width + c;
+                x_values[i] = ((i * (11 + 2 * r) + 7) % 89) as f32 / 44.0 - 1.0;
+                delta_values[i] = ((i * (17 + 2 * r) + 5) % 97) as f32 / 48.0 - 1.0;
+            }
+        }
+        let x = Array::from_f32(&device, rows, width, &x_values).unwrap();
+        let delta = Array::from_f32(&device, rows, width, &delta_values).unwrap();
+        let scale = Array::from_f32(&device, 1, width, &column_scale).unwrap();
+        let weight = Array::from_f32(&device, 1, width, &weight_values).unwrap();
+        let expected_hidden = x.add_scaled(&delta, &scale).unwrap();
+        let expected_packed = expected_hidden
+            .norm(&weight, epsilon, false)
+            .unwrap()
+            .pack(Packing::Plain, LinearPrecision::Fp16)
+            .unwrap();
+        let (hidden, packed) = x
+            .add_norm_pack_fp16(&delta, &scale, &weight, epsilon)
+            .unwrap();
+        assert_eq!(
+            hidden.buffer.to_bytes().unwrap(),
+            expected_hidden.buffer.to_bytes().unwrap()
+        );
+        assert_eq!(
+            packed.scales.buffer.to_bytes().unwrap(),
+            expected_packed.scales.buffer.to_bytes().unwrap()
+        );
+        assert_eq!(
+            packed.buffer.to_bytes().unwrap(),
+            expected_packed.buffer.to_bytes().unwrap()
+        );
+
+        let short = Array::zeros(&device, 1, width / 2).unwrap();
+        let narrow = Array::zeros(&device, rows, width / 2).unwrap();
+        assert!(
+            narrow
+                .add_norm_pack_fp16(&narrow, &short, &short, epsilon)
+                .is_err()
+        );
+        assert!(
+            x.add_norm_pack_fp16(&scale, &scale, &weight, epsilon)
+                .is_err()
+        );
+        assert!(
+            x.add_norm_pack_fp16(&narrow, &scale, &weight, epsilon)
+                .is_err()
+        );
+        assert!(
+            x.add_norm_pack_fp16(&delta, &short, &weight, epsilon)
+                .is_err()
+        );
+        assert!(
+            x.add_norm_pack_fp16(&delta, &scale, &short, epsilon)
+                .is_err()
+        );
     }
 
     /// Adding, normalizing and packing in one pass gives what add_gated, norm_modulate and the
