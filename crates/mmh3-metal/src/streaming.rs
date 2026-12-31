@@ -58,20 +58,17 @@ struct MappedHint {
     range: Range<usize>,
 }
 
-// Metal can fault in a whole backing buffer on first use. Advise only new loads on the
-// reader thread so retained weights don't send the whole checkpoint through fcntl each step.
-fn advise_parts(hints: &[MappedHint]) {
-    for hint in hints {
-        let fd = hint.checkpoint.reader().as_raw_fd();
-        for range in advice_spans(hint.range.clone()) {
-            let advice = Radvisory {
-                ra_offset: range.start as i64,
-                ra_count: range.len() as i32,
-            };
-            // SAFETY: `F_RDADVISE` only reads the live `Radvisory` through the descriptor the
-            // checkpoint keeps open; a file system refusing advice changes nothing else.
-            let _ = unsafe { fcntl(fd, F_RDADVISE, &advice as *const Radvisory) };
-        }
+/// Metal can fault in an entire mapped buffer when the GPU first reads it.
+pub(crate) fn advise_mapping(file: &SafeTensors, bytes: Range<usize>) {
+    let fd = file.reader().as_raw_fd();
+    for range in advice_spans(bytes) {
+        let advice = Radvisory {
+            ra_offset: range.start as i64,
+            ra_count: range.len() as i32,
+        };
+        // SAFETY: `F_RDADVISE` only reads the live `Radvisory` through the descriptor the
+        // checkpoint keeps open. A file system refusing advice changes nothing else.
+        let _ = unsafe { fcntl(fd, F_RDADVISE, &advice as *const Radvisory) };
     }
 }
 
@@ -133,7 +130,10 @@ impl ReadJob {
                 Ok(ReadyUnit::Region(filled))
             }
             Self::Mapped { fallback, hints } => {
-                advise_parts(&hints);
+                // Only new loads need advice. Retained weights may be reused on every step.
+                for hint in &hints {
+                    advise_mapping(&hint.checkpoint, hint.range.clone());
+                }
                 Ok(ReadyUnit::Mapped {
                     fallback: fallback.map(fill).transpose()?,
                 })
