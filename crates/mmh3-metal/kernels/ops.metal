@@ -1407,6 +1407,52 @@ uint ordered_bits(float value) {
     return (bits & 0x80000000u) ? ~bits : bits | 0x80000000u;
 }
 
+// All threads use the same range and rank. Only SIMD group zero needs the kept-th
+// largest score and tie count to emit routes. For up to 256 scores it can find both
+// alone, avoiding two group barriers per bit. Use zero for padding and excluded
+// tiles so neither contributes to a count of set bits.
+template <typename Score>
+uint2 tile_cutoff(uint start, uint end, uint kept, Score score, threadgroup float *scratch,
+                  uint tid, uint simd, uint lane) {
+    uint threshold = 0, ties = kept;
+    if (end - start > 256) {
+        for (int bit = 31; bit >= 0; --bit) {
+            const uint high = bit == 31 ? 0u : ~0u << (bit + 1);
+            float ones = 0;
+            for (uint t = start + tid; t < end; t += 256) {
+                const uint bits = score(t);
+                ones += (bits & high) == threshold && (bits >> bit) & 1u;
+            }
+            const uint total = uint(group_reduce<false>(ones, scratch, simd, lane));
+            if (total >= ties)
+                threshold |= 1u << bit;
+            else
+                ties -= total;
+        }
+    } else if (simd == 0) {
+        uint keys[8];
+        _Pragma("clang loop unroll(full)") for (uint i = 0; i < 8; ++i) {
+            const uint t = start + lane + 32 * i;
+            keys[i] = t < end ? score(t) : 0u;
+        }
+        uint live = 0xffu;
+        for (int bit = 31; bit >= 0; --bit) {
+            uint set = 0;
+            _Pragma("clang loop unroll(full)") for (uint i = 0; i < 8; ++i) set |=
+                ((keys[i] >> bit) & 1u) << i;
+            const uint ones = simd_sum(popcount(live & set));
+            if (ones >= ties) {
+                threshold |= 1u << bit;
+                live &= set;
+            } else {
+                ties -= ones;
+                live &= ~set;
+            }
+        }
+    }
+    return uint2(threshold, ties);
+}
+
 // A threadgroup a query tile of one head. A video query tile keeps the `kept` video tiles of the
 // highest scores, ties going to the lower tile, besides every tile before the video.
 kernel void
@@ -1428,23 +1474,10 @@ vsa_select(device const float *pooled_q [[buffer(0)]], device const float *poole
     pooled_scores(pooled, pooled_k + head * tiles * SPARSE_HEAD, tiles, scale, scores, simd, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // The kept-th largest video score, a bit at a time from the top: `threshold` gathers its bits,
-    // and `ties` ends as how many video scores equal to it are kept.
     const bool dense = query < prefix || kept >= tiles - prefix;
-    uint threshold = 0, ties = kept;
-    for (int bit = 31; bit >= 0 && !dense; --bit) {
-        const uint high = bit == 31 ? 0u : ~0u << (bit + 1);
-        float ones = 0;
-        for (uint t = prefix + tid; t < tiles; t += 256) {
-            const uint bits = ordered_bits(scores[t]);
-            ones += (bits & high) == threshold && (bits >> bit) & 1u;
-        }
-        const uint total = uint(group_reduce<false>(ones, scratch, simd, lane));
-        if (total >= ties)
-            threshold |= 1u << bit;
-        else
-            ties -= total;
-    }
+    const auto score = [&](uint t) { return ordered_bits(scores[t]); };
+    const uint2 cutoff =
+        dense ? uint2(0, 0) : tile_cutoff(prefix, tiles, kept, score, scratch, tid, simd, lane);
 
     if (simd == 0) {
         device ushort *route = routes + row * tiles;
@@ -1452,11 +1485,11 @@ vsa_select(device const float *pooled_q [[buffer(0)]], device const float *poole
         for (uint first = 0; first < tiles; first += 32) {
             const uint t = first + lane;
             const bool candidate = !dense && t >= prefix && t < tiles;
-            const uint bits = candidate ? ordered_bits(scores[t]) : 0;
-            const uint tie = candidate && bits == threshold;
+            const uint bits = candidate ? score(t) : 0;
+            const uint tie = candidate && bits == cutoff.x;
             const uint rank = seen + simd_prefix_exclusive_sum(tie);
             seen += simd_sum(tie);
-            const uint flag = candidate ? bits > threshold || (tie && rank < ties) : t < tiles;
+            const uint flag = candidate ? bits > cutoff.x || (tie && rank < cutoff.y) : t < tiles;
             const uint before = simd_prefix_exclusive_sum(flag);
             if (flag)
                 route[count + before] = ushort(t);
@@ -1730,40 +1763,29 @@ veda_select(device const float *queries [[buffer(0)]], device const float *keys 
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint block = reference == 0 ? 1 : 0; block < 2; ++block) {
             const uint start = block == 0 ? 0 : reference, end = block == 0 ? reference : video;
-            // The kept-th largest candidate score, a bit at a time from the top, as vsa_select
-            // finds it.
             float candidates = 0;
             for (uint t = start + tid; t < end; t += 256)
                 candidates += t == query || lengths[t] > 0;
             const uint total = uint(group_reduce<false>(candidates, scratch, simd, lane));
             const uint count = min(allowed[query * 2 + block], total);
-            uint threshold = 0, ties = count;
-            for (int bit = 31; bit >= 0 && count > 0; --bit) {
-                const uint high = bit == 31 ? 0u : ~0u << (bit + 1);
-                float ones = 0;
-                for (uint t = start + tid; t < end; t += 256) {
-                    if (t != query && lengths[t] == 0)
-                        continue;
-                    const uint bits = ordered_bits(t == query ? INFINITY : scores[t]);
-                    ones += (bits & high) == threshold && (bits >> bit) & 1u;
-                }
-                const uint above = uint(group_reduce<false>(ones, scratch, simd, lane));
-                if (above >= ties)
-                    threshold |= 1u << bit;
-                else
-                    ties -= above;
-            }
+            const auto score = [&](uint t) {
+                if (t == query)
+                    return ordered_bits(INFINITY);
+                return lengths[t] > 0 ? ordered_bits(scores[t]) : 0u;
+            };
+            const uint2 cutoff =
+                count ? tile_cutoff(start, end, count, score, scratch, tid, simd, lane)
+                      : uint2(0, 0);
             if (simd == 0 && count > 0) {
                 uint seen = 0;
                 for (uint first = start; first < end; first += 32) {
                     const uint t = first + lane;
                     const bool candidate = t < end && (t == query || lengths[t] > 0);
-                    const uint bits =
-                        candidate ? ordered_bits(t == query ? INFINITY : scores[t]) : 0;
-                    const uint tie = candidate && bits == threshold;
+                    const uint bits = candidate ? score(t) : 0;
+                    const uint tie = candidate && bits == cutoff.x;
                     const uint rank = seen + simd_prefix_exclusive_sum(tie);
                     seen += simd_sum(tie);
-                    if (candidate && (bits > threshold || (tie && rank < ties)))
+                    if (candidate && (bits > cutoff.x || (tie && rank < cutoff.y)))
                         chosen[t] = true;
                 }
             }

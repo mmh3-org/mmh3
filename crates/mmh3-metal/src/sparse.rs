@@ -724,6 +724,52 @@ mod tests {
     }
 
     #[test]
+    fn vsa_breaks_ties_in_tile_order_across_the_simd_cutoff() {
+        let device = Device::new().unwrap();
+        let prefix_tiles = 3;
+        let kept = 35;
+        for video_tiles in [255, 256, 257] {
+            let tiles = prefix_tiles + video_tiles;
+            let pass = SparsePass::new(
+                &device,
+                Routing::Vsa { prefix_tiles, kept },
+                tiles,
+                1,
+                &(0..tiles).collect::<Vec<_>>(),
+                &vec![1; tiles],
+                1,
+            )
+            .unwrap();
+            // The last video tile wins outright. The tie for the remaining places spans lanes.
+            let q = Array::from_f32(&device, tiles, HEAD, &vec![1.; tiles * HEAD]).unwrap();
+            let mut key = vec![0.; tiles * HEAD];
+            key[(tiles - 1) * HEAD] = 1.;
+            let k = Array::from_f32(&device, tiles, HEAD, &key).unwrap();
+            let inputs = AttentionInputs::from_arrays(&q, &k, &k, 1, false).unwrap();
+            let out = pass.attend(&inputs, Some(&q)).unwrap().to_f32().unwrap();
+
+            let counts = pass.counts.to_bytes().unwrap();
+            let routes = pass.routes.to_bytes().unwrap();
+            let count = prefix_tiles + kept;
+            // Only the last tile contributes a value, once in each softmax.
+            let weight = (HEAD as f32).sqrt().recip().exp();
+            let last = |n: usize| weight / ((n - 1) as f32 + weight);
+            let expected: Vec<u8> = (0..count - 1)
+                .chain([tiles - 1])
+                .flat_map(|tile| (tile as u16).to_ne_bytes())
+                .collect();
+            for row in prefix_tiles..tiles {
+                assert!((out[row * HEAD] - (last(count) + last(tiles))).abs() < 1e-5);
+                assert_eq!(&counts[row * 4..][..4], &(count as u32).to_ne_bytes());
+                assert_eq!(
+                    &routes[row * tiles * 2..][..expected.len()],
+                    expected.as_slice()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn vsa_matches_the_reference_with_and_without_a_gate() {
         let device = Device::new().unwrap();
         // 70 text tokens, 2 × 40 audio rows and a video grid of 5 × 6 × 12 patches, which cuts

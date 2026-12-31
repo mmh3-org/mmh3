@@ -62,7 +62,7 @@ def translate(source):
     source = source.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
     source = re.sub(r"#define ATTENTION\(D\)(.*?\n\s*})(.*?)#undef ATTENTION",
                     expand_attention, source, flags=re.S)
-    source = re.sub(r"^(float|void|uint) ", r"__device__ \1 ", source, flags=re.M)
+    source = re.sub(r"^(float|void|uint|uint2) ", r"__device__ \1 ", source, flags=re.M)
     source = re.sub(r"\bchar\b", "i8", source)
     source = re.sub(r"\bthreadgroup (?=(?:const )?float \*)", "", source)
     source = re.sub(r"\bthreadgroup ", "__shared__ ", source)
@@ -82,6 +82,8 @@ def translate(source):
         "precise::": "",
         "abs(": "fabsf(",
         "float2(": "make_float2(",
+        "uint2(": "make_uint2(",
+        "popcount(": "__popc(",
     }.items():
         source = source.replace(old, new)
     return source
