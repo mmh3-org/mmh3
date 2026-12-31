@@ -281,19 +281,22 @@ impl MetalTextEncoder {
     /// among the first 60, and by the time otherwise. Text sits at the same position on all three
     /// axes, which makes these the plain rotary angles of its position.
     fn rope_angles(positions: &[[usize; 3]]) -> Vec<f32> {
-        let axis = |index: usize| match index % 3 {
-            1 if index < 60 => 1,
-            2 if index < 60 => 2,
-            _ => 0,
-        };
-        positions
+        if positions.is_empty() {
+            return Vec::new();
+        }
+        // Multiplying by rounded reciprocals would change some angles by one ULP.
+        let divisors: [f32; HEAD_DIM / 2] =
+            std::array::from_fn(|i| ROPE_THETA.powf(i as f32 / (HEAD_DIM / 2) as f32));
+        let rows: Vec<[f32; HEAD_DIM / 2]> = positions
             .iter()
-            .flat_map(|position| {
-                (0..HEAD_DIM / 2).map(move |i| {
-                    position[axis(i)] as f32 / ROPE_THETA.powf(i as f32 / (HEAD_DIM / 2) as f32)
-                })
+            .map(|position| {
+                let axes = position.map(|v| v as f32);
+                let mut row = [axes[0]; HEAD_DIM / 2];
+                row[..60].as_chunks_mut::<3>().0.fill(axes);
+                std::array::from_fn(|i| row[i] / divisors[i])
             })
-            .collect()
+            .collect();
+        rows.into_flattened()
     }
 
     /// `rows` with each picture's rows replaced by what `replacement` gives for the picture, when
@@ -524,22 +527,21 @@ mod tests {
 
     #[test]
     fn interleaves_the_axes_of_the_rotary_positions() {
-        let angles = MetalTextEncoder::rope_angles(&[[3; 3], [7, 30, 48]]);
-        assert_eq!(angles.len(), 2 * 64);
-        let frequency = |i: usize| 5_000_000f32.powf(i as f32 / 64.0);
-        // Text rotates like the plain rotary embedding of its position.
-        for (i, &angle) in angles[..64].iter().enumerate() {
-            assert_eq!(angle, 3.0 / frequency(i));
-        }
-        let picture = &angles[64..];
-        assert_eq!(picture[0], 7.0 / frequency(0));
-        assert_eq!(picture[1], 30.0 / frequency(1));
-        assert_eq!(picture[2], 48.0 / frequency(2));
-        assert_eq!(picture[58], 30.0 / frequency(58));
-        assert_eq!(picture[59], 48.0 / frequency(59));
-        // Past the first 60 frequencies every one takes the time.
-        for (i, &angle) in picture.iter().enumerate().skip(60) {
-            assert_eq!(angle, 7.0 / frequency(i));
+        assert!(MetalTextEncoder::rope_angles(&[]).is_empty());
+        let positions = [[3; 3], [7, 30, 48], [8191, 46, 17]];
+        let angles = MetalTextEncoder::rope_angles(&positions);
+        assert_eq!(angles.len(), positions.len() * 64);
+        for (position, row) in positions.iter().zip(angles.as_chunks::<64>().0) {
+            for (i, angle) in row.iter().enumerate() {
+                // Past the first 60 frequencies every one takes the time.
+                let axis = if i < 60 { i % 3 } else { 0 };
+                let expected = position[axis] as f32 / 5_000_000f32.powf(i as f32 / 64.0);
+                assert_eq!(
+                    angle.to_bits(),
+                    expected.to_bits(),
+                    "{position:?}, band {i}"
+                );
+            }
         }
     }
 }
