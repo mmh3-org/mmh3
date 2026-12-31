@@ -133,6 +133,7 @@ unsafe extern "C" {
     fn mmh3_metal_out_of_memory() -> bool;
     fn mmh3_metal_create(source: *const c_char, tensor_source: *const c_char) -> *mut c_void;
     fn mmh3_metal_supports_tensor_ops(context: *mut c_void) -> bool;
+    fn mmh3_metal_supports_picture_qkv(context: *mut c_void, source: *const c_char) -> bool;
     fn mmh3_metal_destroy(context: *mut c_void);
     fn mmh3_metal_name(context: *mut c_void) -> *const c_char;
     fn mmh3_metal_submit(context: *mut c_void) -> i32;
@@ -367,6 +368,12 @@ impl Device {
     pub fn supports_tensor_ops(&self) -> bool {
         // SAFETY: this device owns the live native context.
         unsafe { mmh3_metal_supports_tensor_ops(self.0.0.as_ptr()) }
+    }
+
+    pub(crate) fn supports_picture_qkv(&self) -> bool {
+        let source = concat!(include_str!("../kernels/picture_qkv.metal"), "\0");
+        // SAFETY: the context is live and the source is a static, NUL-terminated string.
+        unsafe { mmh3_metal_supports_picture_qkv(self.0.0.as_ptr(), source.as_ptr().cast()) }
     }
 
     pub(crate) fn max_buffer_length(&self) -> usize {
