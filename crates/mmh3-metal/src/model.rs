@@ -668,9 +668,9 @@ impl Weights {
                 }
                 if !fallback_unit.tensors().is_empty() {
                     let mut region = Region::new(fallback_unit.bytes())?;
-                    UnitReader::new(&files)?.read(
+                    UnitReader::new(&files)?.read_uninit(
                         &fallback_unit,
-                        Region::bytes_mut(&mut region).expect("nothing else holds a new region"),
+                        Region::spare_mut(&mut region).expect("nothing else holds a new region"),
                     )?;
                     for tensor in fallback_unit.tensors() {
                         tensors.insert(
@@ -687,9 +687,9 @@ impl Weights {
                 mapped_files.push(mapped);
             } else {
                 let mut region = Region::new(kept.bytes())?;
-                UnitReader::new(&files)?.read(
+                UnitReader::new(&files)?.read_uninit(
                     &kept,
-                    Region::bytes_mut(&mut region).expect("nothing else holds a new region"),
+                    Region::spare_mut(&mut region).expect("nothing else holds a new region"),
                 )?;
                 for tensor in kept.tensors() {
                     tensors.insert(

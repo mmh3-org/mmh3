@@ -7,6 +7,7 @@ use mmh3_core::direct_file::{DIRECT_ALIGNMENT, DirectFile};
 use mmh3_core::safetensors::{SafeTensors, TensorInfo};
 use std::ffi::{c_int, c_void};
 use std::io;
+use std::mem::MaybeUninit;
 use std::path::PathBuf;
 use std::ptr;
 
@@ -79,15 +80,33 @@ unsafe impl Send for PinnedBuffer {}
 
 impl PinnedBuffer {
     pub(crate) fn new(bytes: usize) -> Result<Self, CudaError> {
+        // A zero-length request still gets a valid allocation, while only `bytes` are exposed.
+        let allocation = bytes.max(1);
+        if allocation > isize::MAX as usize {
+            return Err(CudaError {
+                code: crate::OUT_OF_MEMORY,
+                message: format!("{bytes} bytes of pinned host memory cannot be allocated"),
+            });
+        }
         let mut pointer = ptr::null_mut();
         // SAFETY: pointer is a valid out pointer.
-        check(unsafe { mmh3_cuda_host_alloc(&mut pointer, bytes) })?;
+        check(unsafe { mmh3_cuda_host_alloc(&mut pointer, allocation) })?;
+        if pointer.is_null() {
+            return Err(CudaError {
+                code: crate::OUT_OF_MEMORY,
+                message: format!("{bytes} bytes of pinned host memory are not available"),
+            });
+        }
         Ok(PinnedBuffer { pointer, bytes })
     }
 
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: the allocation holds `bytes` bytes and lives as long as self.
-        unsafe { std::slice::from_raw_parts_mut(self.pointer.cast(), self.bytes) }
+    pub(crate) fn spare_mut(&mut self, start: usize, len: usize) -> &mut [MaybeUninit<u8>] {
+        assert!(start <= self.bytes && len <= self.bytes - start);
+        // SAFETY: only borrow the range whose transfer has completed. The other half may
+        // still be read asynchronously. Even empty buffers have a non-null allocation.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.pointer.cast::<MaybeUninit<u8>>().add(start), len)
+        }
     }
 }
 
@@ -233,7 +252,10 @@ impl Uploader {
                     check(unsafe { mmh3_cuda_event_synchronize(queue.events[slot]) })?;
                 }
                 let length = ((range_end - position) as usize).min(STAGING_BYTES);
-                let read = file.read_at(position, &mut staging[slot].as_mut_slice()[..length])?;
+                let read_bytes =
+                    file.read_uninit_at(position, staging[slot].spare_mut(0, length))?;
+                let read = read_bytes.len();
+                let input = read_bytes.as_ptr();
                 let chunk_end = position + read as u64;
                 // Only the aligned tail past the end of the file may come back short.
                 if chunk_end < data_end.min(position + length as u64) {
@@ -259,8 +281,8 @@ impl Uploader {
                         continue;
                     }
                     // SAFETY: the destination range lies inside the buffer queued for this upload,
-                    // and the source inside the bytes just read into the staging buffer, which
-                    // stays untouched until its event.
+                    // and the source lies inside the initialised prefix `read_uninit_at` just
+                    // returned, which stays untouched until its event.
                     check(unsafe {
                         mmh3_cuda_copy_to_device_async(
                             upload
@@ -268,11 +290,7 @@ impl Uploader {
                                 .cast::<u8>()
                                 .add((start - upload.file_offset) as usize)
                                 .cast(),
-                            staging[slot]
-                                .pointer
-                                .cast::<u8>()
-                                .add((start - position) as usize)
-                                .cast(),
+                            input.add((start - position) as usize).cast(),
                             (end - start) as usize,
                             queue.stream,
                         )

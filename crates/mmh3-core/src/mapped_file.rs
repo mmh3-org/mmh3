@@ -72,6 +72,45 @@ fn content_identity_of(info: &std::fs::Metadata) -> u64 {
     version.finish()
 }
 
+/// Exposes only the prefix written by the OS, which may be short at EOF.
+pub(crate) fn pread_into<'a>(
+    file: &File,
+    offset: u64,
+    target: &'a mut [MaybeUninit<u8>],
+) -> io::Result<&'a mut [u8]> {
+    let mut filled = 0;
+    while filled < target.len() {
+        let position = offset
+            .checked_add(filled as u64)
+            .and_then(|at| i64::try_from(at).ok())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let rest = &mut target[filled..];
+        // SAFETY: pread only writes to the destination, which is valid for `rest.len()` bytes.
+        let n = unsafe {
+            pread(
+                file.as_raw_fd(),
+                rest.as_mut_ptr().cast(),
+                // Keep large reads below Darwin's limit without breaking O_DIRECT alignment.
+                rest.len().min(1 << 30),
+                position,
+            )
+        };
+        if n < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if n == 0 {
+            break;
+        }
+        filled += n as usize;
+    }
+    // SAFETY: pread wrote the first `filled` bytes. The rest may still be uninitialised.
+    Ok(unsafe { std::slice::from_raw_parts_mut(target.as_mut_ptr().cast(), filled) })
+}
+
 impl MappedFile {
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
@@ -128,33 +167,12 @@ impl MappedFile {
         offset: usize,
         target: &'a mut [MaybeUninit<u8>],
     ) -> io::Result<&'a mut [u8]> {
-        let mut filled = 0;
-        while filled < target.len() {
-            let rest = &mut target[filled..];
-            // SAFETY: pread only writes to the destination. FileExt::read_exact_at
-            // would require the entire GPU allocation to be initialised first.
-            let n = unsafe {
-                pread(
-                    self.file.as_raw_fd(),
-                    rest.as_mut_ptr().cast(),
-                    rest.len().min(i32::MAX as usize),
-                    (offset + filled) as i64,
-                )
-            };
-            if n < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
-            }
-            if n == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            filled += n as usize;
+        let length = target.len();
+        let read = pread_into(&self.file, offset as u64, target)?;
+        if read.len() != length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        // SAFETY: successful reads above covered the entire destination.
-        Ok(unsafe { std::slice::from_raw_parts_mut(target.as_mut_ptr().cast(), target.len()) })
+        Ok(read)
     }
 
     pub(crate) fn identity(&self) -> u64 {
