@@ -3401,7 +3401,9 @@ mod tests {
     #[test]
     fn rotate_pack_specializations_match_unfused_rotation_and_packing() {
         let device = Device::new().unwrap();
-        for cols in [256usize, 2048, 2304, 5376, 14336, 16384, 16640] {
+        for cols in [
+            256usize, 2048, 2304, 5376, 7168, 7936, 8192, 8448, 14336, 16384, 16640,
+        ] {
             let rows = 3;
             let values: Vec<f32> = (0..rows * cols)
                 .map(|i| {
@@ -3977,6 +3979,62 @@ mod tests {
         // The LoRA's FP32 products on the matrix units round the mantissas of `mid` about as
         // FP16 does, though not its range.
         assert!(worst < 2e-3, "{worst}");
+    }
+
+    #[test]
+    fn int8_products_write_each_element_once_at_tile_edges() {
+        let device = Device::new().unwrap();
+        if !device.supports_tensor_ops() {
+            return;
+        }
+
+        // A single 127 keeps each row's input scale at one. All gate values are
+        // large enough for 1 + exp(-gate) to round to one, and all products fit in 24 bits.
+        let (rows, cols) = (129, 256);
+        let mut input = vec![0.0; rows * cols];
+        for r in 0..rows {
+            input[r * cols + r] = 127.0;
+        }
+        let x = Array::from_f32(&device, rows, cols, &input).unwrap();
+        let weight = |n: usize, r: usize| (1 + (n * 7 + r * 11) % 31) as u8;
+        for (outputs, add, halves) in [
+            (160, false, false),
+            (160, true, false),
+            (193, true, false),
+            (160, false, true),
+        ] {
+            let width = if halves { outputs / 2 } else { outputs };
+            let bytes: Vec<_> = (0..outputs * cols)
+                .map(|i| weight(i / cols, i % cols))
+                .collect();
+            let w = device.alloc(bytes.len(), Some(&bytes)).unwrap();
+            let finish = Finish {
+                addend: add.then(|| {
+                    Array::from_f32(&device, rows, width, &vec![1.0; rows * width]).unwrap()
+                }),
+                swiglu: halves.then_some(SwiGlu::Halves),
+                ..Default::default()
+            };
+            let result = x
+                .linear_int8(&w, outputs, LinearPrecision::Int8, finish)
+                .unwrap()
+                .to_f32()
+                .unwrap();
+            assert_eq!(result.len(), rows * width);
+            for (i, &actual) in result.iter().enumerate() {
+                let (r, n) = (i / width, i % width);
+                let product = |j| 127.0 * f32::from(weight(j, r));
+                let expected = if halves {
+                    product(n) * product(n + width)
+                } else {
+                    product(n) + f32::from(u8::from(add))
+                };
+                assert_eq!(
+                    actual, expected,
+                    "{outputs} outputs, add={add}, halves={halves}, [{r}, {n}]"
+                );
+            }
+        }
     }
 
     /// The INT8 product's tiles are 128 rows of eight SIMD groups, so rows past the first 64 of
