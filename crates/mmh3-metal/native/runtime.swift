@@ -31,6 +31,7 @@ private final class Context {
     var tensorLibrary: MTLLibrary?
     lazy var fragmentLayout = probeFragments()
     var pipelines: [String: (state: MTLComputePipelineState, split: GridSplit?, groupWidth: Int?)] = [:]
+    var optionalPipelines: [String: MTLComputePipelineState?] = [:]
     var pending: MTLCommandBuffer?
     var activeEncoder: MTLComputeCommandEncoder?
     var activePipeline: MTLComputePipelineState?
@@ -79,6 +80,92 @@ private final class Context {
         options.mathMode = .safe
         library = try device.makeLibrary(source: source, options: options)
         name = strdup(device.name)!
+    }
+
+    func optionalPipeline(_ name: String) -> MTLComputePipelineState? {
+        if let cached = optionalPipelines[name] {
+            return cached
+        }
+        guard let function = library.makeFunction(name: name) else {
+            optionalPipelines[name] = .some(nil)
+            return nil
+        }
+        do {
+            let state = try device.makeComputePipelineState(function: function)
+            optionalPipelines[name] = state
+            return state
+        } catch {
+            optionalPipelines[name] = .some(nil)
+            return nil
+        }
+    }
+
+    func specializedDispatch(
+        key: String, parameters: UnsafeRawPointer, bytes: Int,
+        threads: Int, groupSize: Int, groups: Bool
+    ) -> (pipeline: MTLComputePipelineState, gridThreads: Int, groupWidth: Int)? {
+        guard groups, groupSize == 256 else {
+            return nil
+        }
+        let words = parameters.assumingMemoryBound(to: UInt32.self)
+        switch key {
+        case "attention_inputs":
+            guard bytes >= 8 * MemoryLayout<UInt32>.stride else {
+                return nil
+            }
+            let heads = words[0]
+            let pairs = words[1]
+            let dim = words[4]
+            let int8 = words[6]
+            guard dim == 64, pairs == 16, int8 == 0, heads > 0, heads <= UInt32.max / 64 else {
+                return nil
+            }
+            let headChunks = (3 * Int(heads) + 7) / 8
+            guard threads >= 0, threads <= Int(UInt32.max) / headChunks,
+                  let state = optionalPipeline("attention_inputs_64_16_tiled"),
+                  state.threadExecutionWidth == 32,
+                  state.maxTotalThreadsPerThreadgroup >= 256
+            else {
+                return nil
+            }
+            return (state, threads * headChunks, 256)
+        case "video_encoder_norm_partials":
+            guard bytes >= 3 * MemoryLayout<UInt32>.stride else {
+                return nil
+            }
+            let channels = Int(words[1])
+            let target: (name: String, width: Int)? = if channels > 0, channels <= 256, channels % 32 == 0, 256 % channels == 0 {
+                ("video_encoder_norm_partials_fast", 256)
+            } else if channels == 512 {
+                ("video_encoder_norm_partials_512", 512)
+            } else if channels == 1024 {
+                ("video_encoder_norm_partials_1024", 1024)
+            } else {
+                nil
+            }
+            guard let target,
+                  let state = optionalPipeline(target.name),
+                  state.maxTotalThreadsPerThreadgroup >= target.width
+            else {
+                return nil
+            }
+            return (state, threads, target.width)
+        case "pack_linear_input":
+            guard bytes >= 3 * MemoryLayout<UInt32>.stride else {
+                return nil
+            }
+            let cols = Int(words[0])
+            guard cols > 2048, cols <= 4096,
+                  let state = optionalPipeline("pack_linear_input_wide"),
+                  state.threadExecutionWidth == 32,
+                  state.maxTotalThreadsPerThreadgroup >= 512
+            else {
+                return nil
+            }
+            return (state, threads, 512)
+        default:
+            return nil
+        }
     }
 
     /// Where this GPU's cooperative tensors put a lane's elements, found by running `fragmentProbe`
@@ -147,7 +234,7 @@ private final class Context {
         // Keep the fallback pipeline paired with its original grid.
         let layout: GridSplit? = switch key {
         case "mpp_attention_unmasked_128", "mpp_attention_unmasked_64", "mpp_sparse_attention_128": (2, 128)
-        case "mpp_int8_inside", "mpp_int8_halves_inside", "mpp_int8_qkv_per_head_64": (4, 256)
+        case "mpp_int8_inside", "mpp_int8_halves_inside", "mpp_int8_qkv_per_head_64", "mpp_video_convolution": (4, 256)
         case "mpp_int8_short", "mpp_int8_halves_short": (8, 256)
         case "mpp_int8_qkv_inside": (2, 256)
         default: nil
@@ -860,7 +947,13 @@ func metalDispatch(
                 let pipeline: MTLComputePipelineState
                 let split: GridSplit?
                 let groupWidth: Int?
-                if let cached = ctx.pipelines[key] {
+                let specialized = ctx.specializedDispatch(
+                    key: baseKey, parameters: parameters, bytes: bytes,
+                    threads: threads, groupSize: groupSize, groups: groups
+                )
+                if let specialized {
+                    (pipeline, split, groupWidth) = (specialized.pipeline, nil, specialized.groupWidth)
+                } else if let cached = ctx.pipelines[key] {
                     (pipeline, split, groupWidth) = cached
                 } else {
                     var library = ctx.library
@@ -933,7 +1026,7 @@ func metalDispatch(
                 }
 
                 encoder.setBytes(parameters, length: bytes, index: count)
-                let grid = MTLSize(width: threads * parts, height: 1, depth: 1)
+                let grid = MTLSize(width: specialized?.gridThreads ?? threads * parts, height: 1, depth: 1)
                 let group = MTLSize(width: width, height: 1, depth: 1)
                 if groups {
                     encoder.dispatchThreadgroups(grid, threadsPerThreadgroup: group)

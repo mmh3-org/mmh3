@@ -1140,13 +1140,16 @@ QKV_PRODUCT(mpp_int8_qkv_per_head_64_split, true, 1)
 // kernel, temporal taps, stride, temporal stride, whether to add `residual`, which is [rows,
 // outputs] like the output, and whether to pad with zeros: three centered taps that read zeros
 // past every edge of the input, in time and in space, as a Conv3d with padding one does.
-[[kernel, max_total_threads_per_threadgroup(256)]] void
-mpp_video_convolution(device const half *x [[buffer(0)]], device const half *w [[buffer(1)]],
-                      device const float *bias [[buffer(2)]],
-                      device const half *residual [[buffer(3)]], device half *y [[buffer(4)]],
-                      constant uint *p [[buffer(5)]], uint g [[threadgroup_position_in_grid]],
-                      uint simd [[simdgroup_index_in_threadgroup]],
-                      uint lane [[thread_index_in_simdgroup]]) {
+template <int THREADS>
+void video_convolution(device const half *x, device const half *w, device const float *bias,
+                       device const half *residual, device half *y, constant uint *p, uint g,
+                       uint simd, uint lane) {
+    static_assert(THREADS == 256 || (THREADS == 64 && !FRAGMENT_PAIRS),
+                  "split video convolution needs consecutive fragments");
+    if constexpr (THREADS == 64) {
+        simd += (g % 4) * 2;
+        g /= 4;
+    }
     constexpr int GROUP_COLUMNS = PRODUCT_TILE / PRODUCT_GROUP_COLS;
     const int M = p[0], N = p[1], C = p[2];
     const int input_frames = p[3], input_height = p[4], input_width = p[5];
@@ -1157,6 +1160,11 @@ mpp_video_convolution(device const half *x [[buffer(0)]], device const half *w [
     const int tiles = (N + PRODUCT_TILE - 1) / PRODUCT_TILE;
     const int row = int(g) / tiles * PRODUCT_TILE + int(simd / GROUP_COLUMNS) * PRODUCT_GROUP_ROWS;
     const int col = int(g) % tiles * PRODUCT_TILE + int(simd % GROUP_COLUMNS) * PRODUCT_GROUP_COLS;
+    if constexpr (THREADS == 64) {
+        // Only a whole 64x64 pair can leave before the first pacing barrier.
+        if (row >= M || col - int(simd % 2) * PRODUCT_GROUP_COLS >= N)
+            return;
+    }
     const short2 at = fragment_coord(lane);
 
     // The first input frame of the sequence of each of the lane's rows, and the frame, row and
@@ -1269,3 +1277,18 @@ mpp_video_convolution(device const half *x [[buffer(0)]], device const half *w [
         }
     }
 }
+
+#define VIDEO_CONVOLUTION(NAME, THREADS)                                                           \
+    [[kernel, max_total_threads_per_threadgroup(THREADS)]] void NAME(                              \
+        device const half *x [[buffer(0)]], device const half *w [[buffer(1)]],                    \
+        device const float *bias [[buffer(2)]], device const half *residual [[buffer(3)]],         \
+        device half *y [[buffer(4)]], constant uint *p [[buffer(5)]],                              \
+        uint g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],     \
+        uint lane [[thread_index_in_simdgroup]]) {                                                 \
+        video_convolution<THREADS>(x, w, bias, residual, y, p, g, simd, lane);                     \
+    }
+VIDEO_CONVOLUTION(mpp_video_convolution, 256)
+#if !FRAGMENT_PAIRS
+VIDEO_CONVOLUTION(mpp_video_convolution_split, 64)
+#endif
+#undef VIDEO_CONVOLUTION

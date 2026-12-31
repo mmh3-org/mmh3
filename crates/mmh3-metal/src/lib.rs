@@ -415,6 +415,8 @@ impl Device {
             "\n",
             include_str!("../kernels/rotate_pack.metal"),
             "\n",
+            include_str!("../kernels/specializations.metal"),
+            "\n",
             include_str!("../kernels/int4.metal"),
             "\n",
             include_str!("../kernels/yuv420.metal")
@@ -769,6 +771,7 @@ impl Device {
         // The tensor kernels run on the number of SIMD groups their products share.
         let group_size = match name {
             "mpp_int8_narrow" => 32,
+            "mpp_video_convolution_split" => 64,
             "mpp_lora"
             | "mpp_attention_64"
             | "mpp_attention_unmasked_64"
@@ -778,6 +781,8 @@ impl Device {
             | "mpp_attention_int8_128"
             | "mpp_sparse_attention_128"
             | "mpp_sparse_attention_int8_128" => 128,
+            "video_encoder_norm_partials_512" | "pack_linear_input_wide" => 512,
+            "video_encoder_norm_partials_1024" => 1024,
             _ => 256,
         };
         let name = CString::new(name).unwrap();

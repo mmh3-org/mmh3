@@ -3709,4 +3709,290 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn metal_specializations_exist_and_match_reference_bit_for_bit() {
+        let device = Device::new().unwrap();
+
+        // Dispatching a base ops.metal kernel with `groups = false` and `threads = groups * 256`
+        // bypasses `specializedDispatch` (`guard groups`) while executing the exact same 256-thread
+        // threadgroups of the unspecialized base kernel, giving a genuine bit-for-bit reference.
+
+        // 1. attention_inputs_64_16_tiled (both FP16/FP32 and planar/interleaved)
+        let (tokens, heads, dim, pairs) = (5, 7, 64, 16);
+        let qkv_data: Vec<f32> = (0..tokens * 3 * heads * dim)
+            .map(|i| ((i * 37 + 11) % 251) as f32 * 0.02 - 2.5)
+            .collect();
+        let qn_data: Vec<f32> = (0..dim).map(|i| 0.5 + (i % 13) as f32 * 0.1).collect();
+        let kn_data: Vec<f32> = (0..dim).map(|i| 1.2 - (i % 11) as f32 * 0.07).collect();
+        let ang_data: Vec<f32> = (0..tokens * pairs)
+            .map(|i| (i as f32) * 0.17 - 1.3)
+            .collect();
+        let qkv = Array::from_f32(&device, tokens, 3 * heads * dim, &qkv_data).unwrap();
+        let q_norm = Array::from_f32(&device, 1, dim, &qn_data).unwrap();
+        let k_norm = Array::from_f32(&device, 1, dim, &kn_data).unwrap();
+        let angles = Array::from_f32(&device, tokens, pairs, &ang_data).unwrap();
+        let dummy = device.alloc(4, None).unwrap();
+        let head_chunks = (3 * heads).div_ceil(8);
+        for half_out in [false, true] {
+            let elem_bytes = if half_out { 2 } else { 4 };
+            let out_bytes = tokens * heads * dim * elem_bytes;
+            for interleaved in [false, true] {
+                let params = [
+                    heads as u32,
+                    pairs as u32,
+                    u32::from(half_out),
+                    1e-5f32.to_bits(),
+                    dim as u32,
+                    u32::from(interleaved),
+                    0,
+                    tokens as u32,
+                ];
+                let (qb, kb, vb) = (
+                    device.alloc(out_bytes, None).unwrap(),
+                    device.alloc(out_bytes, None).unwrap(),
+                    device.alloc(out_bytes, None).unwrap(),
+                );
+                let (q0, k0, v0) = (
+                    device.alloc(out_bytes, None).unwrap(),
+                    device.alloc(out_bytes, None).unwrap(),
+                    device.alloc(out_bytes, None).unwrap(),
+                );
+                let (q1, k1, v1) = (
+                    device.alloc(out_bytes, None).unwrap(),
+                    device.alloc(out_bytes, None).unwrap(),
+                    device.alloc(out_bytes, None).unwrap(),
+                );
+                // Unspecialized base ops.metal kernel via groups = false
+                device
+                    .run(
+                        "attention_inputs",
+                        &[
+                            &qkv.buffer,
+                            &q_norm.buffer,
+                            &k_norm.buffer,
+                            &angles.buffer,
+                            &qb,
+                            &kb,
+                            &vb,
+                            &dummy,
+                            &dummy,
+                            &dummy,
+                        ],
+                        &params,
+                        tokens * 256,
+                        false,
+                    )
+                    .unwrap();
+                // Public dispatch (routes through specializedDispatch)
+                device
+                    .run(
+                        "attention_inputs",
+                        &[
+                            &qkv.buffer,
+                            &q_norm.buffer,
+                            &k_norm.buffer,
+                            &angles.buffer,
+                            &q0,
+                            &k0,
+                            &v0,
+                            &dummy,
+                            &dummy,
+                            &dummy,
+                        ],
+                        &params,
+                        tokens,
+                        true,
+                    )
+                    .unwrap();
+                // Direct specialized kernel dispatch (proves kernel is compiled and exposed)
+                device
+                    .run(
+                        "attention_inputs_64_16_tiled",
+                        &[
+                            &qkv.buffer,
+                            &q_norm.buffer,
+                            &k_norm.buffer,
+                            &angles.buffer,
+                            &q1,
+                            &k1,
+                            &v1,
+                            &dummy,
+                            &dummy,
+                            &dummy,
+                        ],
+                        &params,
+                        tokens * head_chunks,
+                        true,
+                    )
+                    .unwrap();
+                let (base_q, base_k, base_v) = (
+                    qb.to_bytes().unwrap(),
+                    kb.to_bytes().unwrap(),
+                    vb.to_bytes().unwrap(),
+                );
+                assert_eq!(q0.to_bytes().unwrap(), base_q);
+                assert_eq!(k0.to_bytes().unwrap(), base_k);
+                assert_eq!(v0.to_bytes().unwrap(), base_v);
+                assert_eq!(q1.to_bytes().unwrap(), base_q);
+                assert_eq!(k1.to_bytes().unwrap(), base_k);
+                assert_eq!(v1.to_bytes().unwrap(), base_v);
+                // Verify Array::attention_inputs matches the unspecialized base kernel bit-for-bit.
+                let via_api = qkv
+                    .attention_inputs(
+                        heads,
+                        (&q_norm, &k_norm),
+                        1e-5,
+                        Some(&angles),
+                        half_out,
+                        interleaved,
+                        false,
+                    )
+                    .unwrap();
+                assert_eq!(via_api.query.to_bytes().unwrap(), base_q);
+                assert_eq!(via_api.key.to_bytes().unwrap(), base_k);
+                assert_eq!(via_api.value.to_bytes().unwrap(), base_v);
+            }
+        }
+
+        // 2. video_encoder_norm_partials_fast / _512 / _1024 (including 64 and fallback 384)
+        for (channels, direct) in [
+            (32usize, Some("video_encoder_norm_partials_fast")),
+            (64, Some("video_encoder_norm_partials_fast")),
+            (128, Some("video_encoder_norm_partials_fast")),
+            (256, Some("video_encoder_norm_partials_fast")),
+            (384, None),
+            (512, Some("video_encoder_norm_partials_512")),
+            (1024, Some("video_encoder_norm_partials_1024")),
+        ] {
+            let (frames, pixels) = (2usize, 1031usize);
+            let chunks = pixels.div_ceil(1024);
+            let mut half_data = Vec::with_capacity(frames * pixels * channels * 2);
+            for i in 0..(frames * pixels * channels) {
+                let h = f32_to_f16(((i * 19 + 7) % 199) as f32 * 0.03 - 3.0);
+                half_data.extend_from_slice(&h.to_le_bytes());
+            }
+            let x = device.alloc(half_data.len(), Some(&half_data)).unwrap();
+            let out_bytes = frames * chunks * 32 * 2 * 4;
+            let pb = device.alloc(out_bytes, None).unwrap();
+            let p0 = device.alloc(out_bytes, None).unwrap();
+            let params = [pixels as u32, channels as u32, chunks as u32];
+            // Unspecialized base ops.metal kernel via groups = false
+            device
+                .run(
+                    "video_encoder_norm_partials",
+                    &[&x, &pb],
+                    &params,
+                    frames * chunks * 256,
+                    false,
+                )
+                .unwrap();
+            // Public dispatch (routes through specializedDispatch for power-of-two channels)
+            device
+                .run(
+                    "video_encoder_norm_partials",
+                    &[&x, &p0],
+                    &params,
+                    frames * chunks,
+                    true,
+                )
+                .unwrap();
+            let base_bytes = pb.to_bytes().unwrap();
+            assert_eq!(
+                p0.to_bytes().unwrap(),
+                base_bytes,
+                "public channels={channels}"
+            );
+            if let Some(kernel) = direct {
+                let p1 = device.alloc(out_bytes, None).unwrap();
+                device
+                    .run(kernel, &[&x, &p1], &params, frames * chunks, true)
+                    .unwrap();
+                assert_eq!(
+                    p1.to_bytes().unwrap(),
+                    base_bytes,
+                    "direct channels={channels}"
+                );
+            }
+        }
+
+        // 3. pack_linear_input_wide (2048 < cols <= 4096, gated=0/1, int8=0/1)
+        for cols in [2049usize, 3072, 4096] {
+            let rows = 5usize;
+            for gated in [0u32, 1] {
+                let in_cols = cols * if gated == 1 { 2 } else { 1 };
+                let x_data: Vec<f32> = (0..rows * in_cols)
+                    .map(|i| ((i * 23 + 5) % 211) as f32 * 0.04 - 4.0)
+                    .collect();
+                let x = Array::from_f32(&device, rows, in_cols, &x_data).unwrap();
+                for int8 in [0u32, 1] {
+                    let elem = if int8 == 1 { 1 } else { 2 };
+                    let (pb, sb) = (
+                        device.alloc(rows * cols * elem, None).unwrap(),
+                        device.alloc(rows * 4, None).unwrap(),
+                    );
+                    let (p0, s0) = (
+                        device.alloc(rows * cols * elem, None).unwrap(),
+                        device.alloc(rows * 4, None).unwrap(),
+                    );
+                    let (p1, s1) = (
+                        device.alloc(rows * cols * elem, None).unwrap(),
+                        device.alloc(rows * 4, None).unwrap(),
+                    );
+                    let params = [cols as u32, int8, gated];
+                    // Unspecialized base ops.metal kernel via groups = false
+                    device
+                        .run(
+                            "pack_linear_input",
+                            &[&x.buffer, &pb, &sb],
+                            &params,
+                            rows * 256,
+                            false,
+                        )
+                        .unwrap();
+                    // Public dispatch (routes through specializedDispatch)
+                    device
+                        .run(
+                            "pack_linear_input",
+                            &[&x.buffer, &p0, &s0],
+                            &params,
+                            rows,
+                            true,
+                        )
+                        .unwrap();
+                    // Direct specialized kernel dispatch
+                    device
+                        .run(
+                            "pack_linear_input_wide",
+                            &[&x.buffer, &p1, &s1],
+                            &params,
+                            rows,
+                            true,
+                        )
+                        .unwrap();
+                    let (base_p, base_s) = (pb.to_bytes().unwrap(), sb.to_bytes().unwrap());
+                    assert_eq!(
+                        p0.to_bytes().unwrap(),
+                        base_p,
+                        "public cols={cols} gated={gated} int8={int8}"
+                    );
+                    assert_eq!(
+                        s0.to_bytes().unwrap(),
+                        base_s,
+                        "public scales cols={cols} gated={gated} int8={int8}"
+                    );
+                    assert_eq!(
+                        p1.to_bytes().unwrap(),
+                        base_p,
+                        "direct cols={cols} gated={gated} int8={int8}"
+                    );
+                    assert_eq!(
+                        s1.to_bytes().unwrap(),
+                        base_s,
+                        "direct scales cols={cols} gated={gated} int8={int8}"
+                    );
+                }
+            }
+        }
+    }
 }
