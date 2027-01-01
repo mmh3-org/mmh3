@@ -338,17 +338,9 @@ impl Stream {
         }
     }
 
-    /// Adds `file`'s tensor to unit `index` or replaces the unit's own, which a patch does. The
-    /// units kept back are let go of, and the reader and its regions are made again, since the
-    /// units' files and sizes have changed.
-    pub(crate) fn insert(
-        &mut self,
-        weights: &Weights,
-        index: usize,
-        name: &str,
-        file: &SafeTensors,
-        info: &TensorInfo,
-    ) {
+    /// Even a LoRA that replaces no tensors needs room beside the blocks kept by the last run.
+    /// Plan again after its weights are in place and any patch has changed the units.
+    pub(crate) fn before_adapter(&mut self, weights: &Weights) {
         self.kept.fill(false);
         self.unload_unkept(weights);
         self.mapped.clear();
@@ -362,6 +354,15 @@ impl Stream {
             self.sliced.truncate(self.units.len());
             self.kept.truncate(self.units.len());
         }
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        index: usize,
+        name: &str,
+        file: &SafeTensors,
+        info: &TensorInfo,
+    ) {
         let piece = self.files.piece(file, info);
         self.units[index].insert(
             name,

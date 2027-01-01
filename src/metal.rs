@@ -161,6 +161,12 @@ pub(crate) fn load_dit_from(
     files: &DitFiles,
 ) -> Result<MetalDit, Box<dyn Error>> {
     let (precision, attention) = step_precision(options)?;
+    if crate::generation::keeps_models() {
+        // A local fallback can follow a server request whose DiT still occupies this device.
+        crate::resident::Table::new(crate::resident::current_device())
+            .borrow()
+            .take_dit();
+    }
     let path = files.base.path().display();
     let started = std::time::Instant::now();
     let mut dit = if options.get("dit-weights") == Some(&"int4") {

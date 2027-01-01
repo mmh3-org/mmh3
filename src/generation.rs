@@ -999,7 +999,9 @@ pub(crate) fn sample_videos(
                 && options.get("dit-weights") != Some(&"int4") =>
         {
             let mut table = crate::resident::Table::new(crate::resident::current_device());
-            let (model, key) = table.local_dit(options, &files)?;
+            // A new adapter may need room held by another idle model. A partially patched DiT
+            // must be discarded before making room and starting again.
+            let (model, key) = crate::resident::with_room(|| table.local_dit(options, &files))?;
             held = Some((table, key));
             Some(model)
         }
