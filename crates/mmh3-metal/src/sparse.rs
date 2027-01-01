@@ -724,6 +724,59 @@ mod tests {
     }
 
     #[test]
+    fn vsa_keeps_every_tile_when_a_score_bucket_exactly_fills_the_quota() {
+        let device = Device::new().unwrap();
+        let query = Array::from_f32(&device, 1, HEAD, &[1.; HEAD]).unwrap();
+        let coarse = device.alloc(HEAD * 4, None).unwrap();
+        for tiles in [
+            127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, MAX_TILES,
+        ] {
+            let lengths = 1u32.to_ne_bytes().repeat(tiles);
+            let lengths = device.alloc(lengths.len(), Some(&lengths)).unwrap();
+            // The sign bit selects both positives and both zeros in the first case. In
+            // the second, only the next bit fills the remaining two places.
+            for scores in [[3., 0., 0., 1.], [3., -1., -0.5, 1.]] {
+                let wanted = [7, 31, 32, tiles - 1];
+                let mut keys = vec![0.; tiles * HEAD];
+                for key in keys.as_chunks_mut::<HEAD>().0 {
+                    key[0] = -4.;
+                }
+                for (tile, score) in wanted.into_iter().zip(scores) {
+                    keys[tile * HEAD] = score;
+                }
+                let keys = Array::from_f32(&device, tiles, HEAD, &keys).unwrap();
+                let counts = device.alloc(4, Some(&[0xff; 4])).unwrap();
+                let routes = device
+                    .alloc(2 * tiles, Some(&vec![0xff; 2 * tiles]))
+                    .unwrap();
+                device
+                    .run(
+                        "vsa_select",
+                        &[
+                            &query.buffer,
+                            &keys.buffer,
+                            &keys.buffer,
+                            &lengths,
+                            &routes,
+                            &counts,
+                            &coarse,
+                        ],
+                        &[tiles as u32, 1, 0, 4, 1f32.to_bits(), 0],
+                        1,
+                        true,
+                    )
+                    .unwrap();
+                let mut expected = vec![0xff; 2 * tiles];
+                for (slot, tile) in expected.as_chunks_mut::<2>().0.iter_mut().zip(wanted) {
+                    *slot = (tile as u16).to_ne_bytes();
+                }
+                assert_eq!(counts.to_bytes().unwrap(), 4u32.to_ne_bytes());
+                assert_eq!(routes.to_bytes().unwrap(), expected, "tiles={tiles}");
+            }
+        }
+    }
+
+    #[test]
     fn vsa_breaks_ties_in_tile_order_across_the_simd_cutoff() {
         let device = Device::new().unwrap();
         let prefix_tiles = 3;

@@ -1407,15 +1407,41 @@ uint ordered_bits(float value) {
     return (bits & 0x80000000u) ? ~bits : bits | 0x80000000u;
 }
 
-// All threads use the same range and rank. Only SIMD group zero needs the kept-th
-// largest score and tie count to emit routes. For up to 256 scores it can find both
-// alone, avoiding two group barriers per bit. Use zero for padding and excluded
-// tiles so neither contributes to a count of set bits.
+// A short list fits in one SIMD group's registers. Excluded and padded keys are
+// zero, so they never contribute a set bit. When the upper bucket exactly fills
+// the remaining places, all its keys qualify, including ties at its lower bound.
+template <uint N, typename Score>
+uint2 local_cutoff(uint start, uint end, uint ties, Score score, uint lane) {
+    uint threshold = 0;
+    uint keys[N];
+    _Pragma("clang loop unroll(full)") for (uint i = 0; i < N; ++i) {
+        const uint t = start + lane + 32 * i;
+        keys[i] = t < end ? score(t) : 0u;
+    }
+    uint live = ~0u >> (32 - N);
+    for (int bit = 31; bit >= 0; --bit) {
+        uint set = 0;
+        _Pragma("clang loop unroll(full)") for (uint i = 0; i < N; ++i) set |=
+            ((keys[i] >> bit) & 1u) << i;
+        const uint ones = simd_sum(popcount(live & set));
+        if (ones == ties)
+            return uint2(threshold | (1u << bit), ties);
+        if (ones > ties) {
+            threshold |= 1u << bit;
+            live &= set;
+        } else {
+            ties -= ones;
+            live &= ~set;
+        }
+    }
+    return uint2(threshold, ties);
+}
+
 template <typename Score>
 uint2 tile_cutoff(uint start, uint end, uint kept, Score score, threadgroup float *scratch,
                   uint tid, uint simd, uint lane) {
     uint threshold = 0, ties = kept;
-    if (end - start > 256) {
+    if (end - start > 1024) {
         for (int bit = 31; bit >= 0; --bit) {
             const uint high = bit == 31 ? 0u : ~0u << (bit + 1);
             float ones = 0;
@@ -1424,31 +1450,23 @@ uint2 tile_cutoff(uint start, uint end, uint kept, Score score, threadgroup floa
                 ones += (bits & high) == threshold && (bits >> bit) & 1u;
             }
             const uint total = uint(group_reduce<false>(ones, scratch, simd, lane));
-            if (total >= ties)
+            if (total == ties)
+                return uint2(threshold | (1u << bit), ties);
+            if (total > ties)
                 threshold |= 1u << bit;
             else
                 ties -= total;
         }
     } else if (simd == 0) {
-        uint keys[8];
-        _Pragma("clang loop unroll(full)") for (uint i = 0; i < 8; ++i) {
-            const uint t = start + lane + 32 * i;
-            keys[i] = t < end ? score(t) : 0u;
-        }
-        uint live = 0xffu;
-        for (int bit = 31; bit >= 0; --bit) {
-            uint set = 0;
-            _Pragma("clang loop unroll(full)") for (uint i = 0; i < 8; ++i) set |=
-                ((keys[i] >> bit) & 1u) << i;
-            const uint ones = simd_sum(popcount(live & set));
-            if (ones >= ties) {
-                threshold |= 1u << bit;
-                live &= set;
-            } else {
-                ties -= ones;
-                live &= ~set;
-            }
-        }
+        // Only the first SIMD group emits routes. Use one bit per key in each
+        // lane's mask to avoid two threadgroup barriers per score bit.
+        if (end - start <= 128)
+            return local_cutoff<4>(start, end, kept, score, lane);
+        if (end - start <= 256)
+            return local_cutoff<8>(start, end, kept, score, lane);
+        if (end - start <= 512)
+            return local_cutoff<16>(start, end, kept, score, lane);
+        return local_cutoff<32>(start, end, kept, score, lane);
     }
     return uint2(threshold, ties);
 }

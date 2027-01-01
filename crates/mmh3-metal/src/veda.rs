@@ -565,6 +565,82 @@ mod tests {
     }
 
     #[test]
+    fn veda_preserves_empty_self_and_partial_tiles_across_blocks() {
+        let device = Device::new().unwrap();
+        let upload = |bytes: &[u8]| device.alloc(bytes.len(), Some(bytes)).unwrap();
+        let query = upload(&[0; HEAD * 4]);
+        let reference = 33;
+        for generated in [32, 128, 256, 512, 1024]
+            .into_iter()
+            .flat_map(|n| [n - 1, n, n + 1])
+            .chain([MAX_TILES - reference])
+        {
+            let video = reference + generated;
+            let tiles = video + 3;
+            let keys = upload(&vec![0; video * HEAD * 4]);
+            let mut lengths = vec![0u32; tiles];
+            for (tile, rows) in [
+                (1, 1),
+                (31, 65),
+                (32, 128),
+                (reference, 64),
+                (video - 1, 127),
+                (video, 65),
+                (video + 2, 1),
+            ] {
+                lengths[tile] = rows;
+            }
+            let lengths = upload(
+                &lengths
+                    .into_iter()
+                    .flat_map(u32::to_ne_bytes)
+                    .collect::<Vec<_>>(),
+            );
+            // The empty query consumes one reference place. Only two generated tiles
+            // are non-empty, so the larger quota must never admit a padding tile.
+            let allowed = upload(&[3u32, 7].map(u32::to_ne_bytes).concat());
+            let mut expected = vec![0xff; 2 * tiles * size_of::<u16>()];
+            let global = 2 * video;
+            let selected = [
+                2,
+                62,
+                63,
+                2 * reference,
+                global - 2,
+                global - 1,
+                global,
+                global + 1,
+                global + 4,
+            ];
+            let routes = upload(&expected.repeat(2));
+            let counts = upload(&[0xff; 8]);
+            let kept = upload(&[0; 4]);
+            device
+                .run(
+                    "veda_select",
+                    &[&query, &keys, &lengths, &allowed, &routes, &counts, &kept],
+                    &[tiles as u32, video as u32, reference as u32, 1f32.to_bits()],
+                    1,
+                    true,
+                )
+                .unwrap();
+            for (slot, tile) in expected.as_chunks_mut::<2>().0.iter_mut().zip(selected) {
+                *slot = (tile as u16).to_ne_bytes();
+            }
+            assert_eq!(kept.to_bytes().unwrap(), 5u32.to_ne_bytes());
+            assert_eq!(
+                counts.to_bytes().unwrap(),
+                (selected.len() as u32).to_ne_bytes().repeat(2)
+            );
+            assert_eq!(
+                routes.to_bytes().unwrap(),
+                expected.repeat(2),
+                "video={video}"
+            );
+        }
+    }
+
+    #[test]
     fn veda_matches_the_reference() {
         let device = Device::new().unwrap();
         let predictor = predictor();
