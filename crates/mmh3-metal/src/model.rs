@@ -1342,20 +1342,31 @@ impl Weights {
     /// SwiGLU of checkpoint-ordered layer `name` applied to `x`, pairing gate and up halves inside
     /// the INT8 product when supported rather than reordering the weights on load.
     pub(crate) fn linear_swiglu(&self, x: &Array, name: &str) -> Result<Array> {
-        if self.linear_precision == LinearPrecision::Int8
-            && self.can_stack_rows(name, x.rows)
+        match self.fused_swiglu(x, name)? {
+            Some(gated) => Ok(gated),
+            None => self.linear(x, name)?.swiglu(),
+        }
+    }
+
+    pub(crate) fn fused_swiglu(&self, x: &Array, name: &str) -> Result<Option<Array>> {
+        if !self.can_fuse_swiglu(name, x.rows, x.cols) {
+            return Ok(None);
+        }
+        let packed = x.pack(Packing::Rotate, self.linear_precision)?;
+        self.project_prepacked(&packed, None, name, Some(SwiGlu::Halves))
+            .map(Some)
+    }
+
+    fn can_fuse_swiglu(&self, name: &str, rows: usize, cols: usize) -> bool {
+        self.linear_precision == LinearPrecision::Int8
+            && self.can_stack_rows(name, rows)
             && !self.adapter_reads_rows(name)
-            && x.cols.is_multiple_of(256)
+            && cols.is_multiple_of(256)
             && self
                 .describe(&format!("{name}.weight"))
                 .is_some_and(|(_, shape)| {
-                    shape.len() == 2 && shape[1] == x.cols && SwiGlu::fits(shape[0])
+                    shape.len() == 2 && shape[1] == cols && SwiGlu::fits(shape[0])
                 })
-        {
-            let packed = x.pack(Packing::Rotate, self.linear_precision)?;
-            return self.project_prepacked(&packed, None, name, Some(SwiGlu::Halves));
-        }
-        self.linear(x, name)?.swiglu()
     }
 
     /// `linear_swiglu` of rows packed for the layer, pairing gate and up halves inside the INT8
@@ -1770,22 +1781,36 @@ fn gather_rows(
 mod tests {
     use super::*;
 
-    #[test]
-    fn rank_projection_checks_unloaded_patch_shapes_before_exchange() {
-        let mut w = Weights {
+    fn unloaded_gate(inputs: usize, outputs: usize) -> Weights {
+        Weights {
             device: Device::new().unwrap(),
             tensors: HashMap::new(),
             int4: HashMap::new(),
             loaded: RefCell::default(),
             absent: HashMap::from([
-                ("gate.weight".into(), (DType::I8, vec![384, 512])),
-                ("gate.weight_scale".into(), (DType::F32, vec![384, 1])),
+                ("gate.weight".into(), (DType::I8, vec![outputs, inputs])),
+                ("gate.weight_scale".into(), (DType::F32, vec![outputs, 1])),
             ]),
             adapters: HashMap::new(),
             mapped: Vec::new(),
             linear_precision: LinearPrecision::Fp32,
             attention_precision: AttentionPrecision::Fp32,
-        };
+        }
+    }
+
+    #[test]
+    fn swiglu_fusion_requires_both_ungated_halves_to_fit() {
+        let mut w = unloaded_gate(5120, 51200);
+        assert!(!w.can_fuse_swiglu("gate", 47, 5120));
+        w.linear_precision = LinearPrecision::Int8;
+        assert!(w.can_fuse_swiglu("gate", 41943, 5120));
+        assert!(!w.can_fuse_swiglu("gate", 41944, 5120));
+        assert!(!w.can_fuse_swiglu("gate", 47, 256));
+    }
+
+    #[test]
+    fn rank_projection_checks_unloaded_patch_shapes_before_exchange() {
+        let mut w = unloaded_gate(512, 384);
         w.check_rank_projection("gate", 512, 384).unwrap();
         assert!(w.check_rank_projection("gate", 768, 384).is_err());
         assert!(w.check_rank_projection("gate", 512, 256).is_err());

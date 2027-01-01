@@ -441,11 +441,10 @@ impl MetalTextEncoder {
             let normalized = w.norm(&hidden, &format!("{p}.post_attention_layernorm"), NORM_EPS)?;
             let gate_up = format!("{p}.mlp.gate_up_proj");
             let down = format!("{p}.mlp.down_proj");
-            let mlp = if w.linear_precision == crate::LinearPrecision::Int8 {
-                // The INT8 product can pair the two halves before writing them to memory.
-                w.linear(&w.linear_swiglu(&normalized, &gate_up)?, &down)?
-            } else {
-                w.linear_gated(&w.linear(&normalized, &gate_up)?, &down)?
+            // The full gate/up width determines when the down projection falls back to FP32.
+            let mlp = match w.fused_swiglu(&normalized, &gate_up)? {
+                Some(gated) => w.linear(&gated, &down)?,
+                None => w.linear_gated(&w.linear(&normalized, &gate_up)?, &down)?,
             };
             hidden = hidden.add(&mlp)?;
             if let Some(pass) = &mut pass {
