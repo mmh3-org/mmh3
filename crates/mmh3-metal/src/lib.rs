@@ -129,6 +129,15 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 unsafe extern "C" {
     fn getpagesize() -> std::ffi::c_int;
+    fn mmap(
+        address: *mut c_void,
+        length: usize,
+        protection: i32,
+        flags: i32,
+        descriptor: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(address: *mut c_void, length: usize) -> i32;
     fn mmh3_metal_error() -> *const c_char;
     fn mmh3_metal_out_of_memory() -> bool;
     fn mmh3_metal_create(source: *const c_char, tensor_source: *const c_char) -> *mut c_void;
@@ -280,7 +289,8 @@ fn reserve(bytes: usize) -> Result<()> {
 /// Host memory the GPU reads where it lies, through the buffers `Device::wrap` makes over it.
 /// It is whole pages, and it counts against the device only while a buffer is over it.
 pub(crate) struct Region {
-    pointer: NonNull<u8>,
+    base: *mut c_void,
+    mapped_bytes: usize,
     bytes: usize,
 }
 
@@ -290,11 +300,42 @@ impl Region {
             .map_err(|error| Error::out_of_memory(error.to_string()))?
             .pad_to_align();
         let bytes = layout.size();
-        // SAFETY: the layout has a non-zero size.
-        let pointer = NonNull::new(unsafe { std::alloc::alloc(layout) }).ok_or_else(|| {
-            Error::out_of_memory(format!("{bytes} bytes of host memory are not available"))
-        })?;
-        Ok(Arc::new(Region { pointer, bytes }))
+        // A freed layer can stay in the heap through the next model. Give these whole pages
+        // back when the last Metal view releases them, including between generation stages.
+        // On a Mac with smaller system pages, the first aligned Metal page can start partway in.
+        let mapped_bytes = bytes + PAGE.saturating_sub(os_page_size());
+        const PROT_READ_WRITE: i32 = 3;
+        const MAP_PRIVATE_ANON: i32 = 0x1002;
+        // SAFETY: the private mapping has no file or fixed address.
+        let base = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                mapped_bytes,
+                PROT_READ_WRITE,
+                MAP_PRIVATE_ANON,
+                -1,
+                0,
+            )
+        };
+        if base.addr() == usize::MAX {
+            return Err(Error::out_of_memory(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+        let region = Self {
+            base,
+            mapped_bytes,
+            bytes,
+        };
+        if base.is_null() || base.cast::<u8>().align_offset(PAGE) > mapped_bytes - bytes {
+            return Err(Error::out_of_memory("could not align a host region".into()));
+        }
+        Ok(Arc::new(region))
+    }
+
+    fn pointer(&self) -> *mut u8 {
+        let start = self.base.cast::<u8>();
+        start.wrapping_add(start.align_offset(PAGE))
     }
 
     /// Whether nothing else holds the region, so that it may be written.
@@ -308,7 +349,7 @@ impl Region {
         // SAFETY: the allocation holds `bytes` bytes, and no buffer or other reference is over it.
         Some(unsafe {
             std::slice::from_raw_parts_mut(
-                region.pointer.as_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                region.pointer().cast::<std::mem::MaybeUninit<u8>>(),
                 region.bytes,
             )
         })
@@ -317,9 +358,8 @@ impl Region {
 
 impl Drop for Region {
     fn drop(&mut self) {
-        let layout = std::alloc::Layout::from_size_align(self.bytes, PAGE).expect("made in new");
-        // SAFETY: the pointer came from `alloc` with this layout.
-        unsafe { std::alloc::dealloc(self.pointer.as_ptr(), layout) }
+        // SAFETY: the original mapping outlives all Metal views, including the last in-flight use.
+        unsafe { munmap(self.base, self.mapped_bytes) };
     }
 }
 
@@ -559,7 +599,7 @@ impl Device {
         let pointer = NonNull::new(unsafe {
             mmh3_metal_wrap(
                 self.0.0.as_ptr(),
-                region.pointer.as_ptr().add(offset).cast(),
+                region.pointer().add(offset).cast(),
                 length,
                 release,
                 owner,
@@ -1053,6 +1093,26 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(Region::spare_mut(&mut region).is_some());
+    }
+
+    #[test]
+    fn queued_copies_keep_both_ends_of_a_region_alive() {
+        let device = Device::new().unwrap();
+        let bytes = PAGE + 37;
+        let mut region = Region::new(bytes).unwrap();
+        let pattern = |index: usize| (index % 251) as u8;
+        write_region(&mut region, pattern);
+        let first = device.wrap(&region, 0, PAGE).unwrap();
+        let last = device.wrap(&region, PAGE, bytes - PAGE).unwrap();
+        drop(region);
+
+        let copy = device.alloc(bytes, None).unwrap();
+        copy.copy_range(&first, 0, 0, PAGE).unwrap();
+        drop(first);
+        copy.copy_range(&last, 0, PAGE, bytes - PAGE).unwrap();
+        drop(last);
+        let expected: Vec<u8> = (0..bytes).map(pattern).collect();
+        assert_eq!(copy.to_bytes().unwrap(), expected);
     }
 
     /// Zero-length and overflowing layouts are sized or refused without panicking, and a region
