@@ -1015,6 +1015,33 @@ func metalRead(_ pointer: UnsafeMutableRawPointer, _ output: UnsafeMutableRawPoi
     }
 }
 
+private func sparseScoreBytes(
+    _ key: String, buffers: Int, parameters: UnsafeRawPointer, bytes: Int
+) throws -> Int? {
+    let layout: (buffers: Int, words: Int)
+    switch key {
+    case "sol_route": layout = (9, 8)
+    case "vsa_select": layout = (7, 6)
+    case "veda_select": layout = (7, 4)
+    default: return nil
+    }
+    let word = MemoryLayout<UInt32>.stride
+    guard buffers == layout.buffers, bytes >= layout.words * word else {
+        throw BridgeError.message("Invalid sparse selection arguments")
+    }
+    // Veda scores only the video tiles, excluding the global suffix.
+    let tiles = parameters.loadUnaligned(as: UInt32.self)
+    let veda = key == "veda_select"
+    let scored = veda ? parameters.loadUnaligned(fromByteOffset: word, as: UInt32.self) : tiles
+    guard tiles > 0, scored <= tiles, scored <= 4096,
+          !veda || parameters.loadUnaligned(fromByteOffset: 2 * word, as: UInt32.self) <= scored
+    else {
+        throw BridgeError.message("Invalid sparse selection tile range")
+    }
+    // Metal requires a non-empty multiple of 16 bytes even for an all-global Veda window.
+    return max(16, (Int(scored) * MemoryLayout<Float>.stride + 15) & ~15)
+}
+
 @_cdecl("mmh3_metal_dispatch")
 func metalDispatch(
     _ pointer: UnsafeMutableRawPointer, _ name: UnsafePointer<CChar>,
@@ -1086,6 +1113,10 @@ func metalDispatch(
                 guard width <= pipeline.maxTotalThreadsPerThreadgroup else {
                     throw BridgeError.message("Could not create Metal compute command")
                 }
+                let scoreBytes = try sparseScoreBytes(baseKey, buffers: count, parameters: parameters, bytes: bytes)
+                if scoreBytes != nil, !groups || width != 256 || pipeline.threadExecutionWidth != 32 {
+                    throw BridgeError.message("Invalid sparse selection grid")
+                }
                 let encoder = try ctx.computeEncoder()
 
                 if ctx.activePipeline !== pipeline {
@@ -1097,6 +1128,9 @@ func metalDispatch(
                     encoder.setBuffer(buf, offset: offset, index: i)
                 }
 
+                if let scoreBytes {
+                    encoder.setThreadgroupMemoryLength(scoreBytes, index: 0)
+                }
                 encoder.setBytes(parameters, length: bytes, index: count)
                 let grid = MTLSize(width: specialized?.gridThreads ?? threads * parts, height: 1, depth: 1)
                 let group = MTLSize(width: width, height: 1, depth: 1)

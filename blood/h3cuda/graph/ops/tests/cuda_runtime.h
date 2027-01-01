@@ -12,6 +12,11 @@ using std::min;
 struct uint4 {
     unsigned x, y, z, w;
 };
+struct uint2 {
+    unsigned x, y;
+};
+inline uint2 make_uint2(unsigned x, unsigned y) { return {x, y}; }
+inline unsigned __popc(unsigned x) { return __builtin_popcount(x); }
 struct float2 {
     float x, y;
 };

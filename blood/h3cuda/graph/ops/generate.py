@@ -62,7 +62,7 @@ def translate(source):
     source = source.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
     source = re.sub(r"#define ATTENTION\(D\)(.*?\n\s*})(.*?)#undef ATTENTION",
                     expand_attention, source, flags=re.S)
-    source = re.sub(r"^(float|void|uint) ", r"__device__ \1 ", source, flags=re.M)
+    source = re.sub(r"^(float|void|uint|uint2) ", r"__device__ \1 ", source, flags=re.M)
     source = re.sub(r"\bchar\b", "i8", source)
     source = re.sub(r"\bthreadgroup (?=(?:const )?float \*)", "", source)
     source = re.sub(r"\bthreadgroup ", "__shared__ ", source)
@@ -82,6 +82,8 @@ def translate(source):
         "precise::": "",
         "abs(": "fabsf(",
         "float2(": "make_float2(",
+        "uint2(": "make_uint2(",
+        "popcount(": "__popc(",
     }.items():
         source = source.replace(old, new)
     return source
@@ -105,6 +107,10 @@ def kernel(match, specs, attention_words):
         if not field:
             raise ValueError((name, arg))
         kind, var, attr, slot = field.groups()
+        if attr == "threadgroup" and (kind, var, slot) == ("float *", "scores", "0"):
+            # CUDA launches reserve the full tile limit in static shared memory.
+            declarations.append("    __shared__ float scores[SPARSE_MAX_TILES];")
+            continue
         if attr == "buffer":
             if params or int(slot) != buffers:
                 raise ValueError((name, slot))
