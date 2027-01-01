@@ -81,7 +81,7 @@ pub const OPTIONS: &[&str] = &[
 /// The options that stand alone, taking nothing after them.
 pub const FLAGS: &[&str] = &["local-worker", "consistent"];
 
-/// A server keeps its models between requests. Images and local DWD runs use the
+/// A server keeps its models between requests. Images, local DWD and Metal Veda runs use the
 /// device table directly. Ordinary video runs borrow its models through a worker.
 static KEEPS_MODELS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -354,6 +354,19 @@ impl Settings {
             .filter(|machine| machine.units & unit != 0)
             .map(|machine| machine.address.as_str())
             .collect()
+    }
+
+    fn step_workers(&self, sparse: Option<&mmh3_core::dit::sparse::SparseAttention>) -> Vec<&str> {
+        let ranks = self.workers_for(mmh3_core::worker::CAPABILITY_DIT_SHARD);
+        if !ranks.is_empty()
+            && sparse.is_some_and(|s| matches!(s.method, SparseMethod::Veda { .. }))
+        {
+            eprintln!(
+                "note: Veda runs every step on this machine, since workers do not run it yet"
+            );
+            return Vec::new();
+        }
+        ranks
     }
 
     /// The machines of the run, with the units each may be asked for.
@@ -824,12 +837,16 @@ pub(crate) fn sample_videos(
         DIT_FILE
     };
     let files = DitFiles::open_with_dwd(options, "dit", dit_file, dwd_file)?;
+    // A run that hands every step to its workers needs the DiT's shape and none of the weights
+    // behind it. Opening a checkpoint maps the file, so this costs the header pages and nothing.
+    let (config, gated) = dit_shape(&files)?;
+    let sparse = sparse_attention(options, gated)?;
     // A prompt of plain text goes to a worker, which reads nothing ahead for it.
     let prompt_on_worker =
         prompt.is_some() && options.get("context").is_none() && prompt_references.is_empty();
     #[allow(unused_mut)]
     let (mut prepared_workers, encoding_slots) =
-        prepare_workers(settings, &files, prompt_on_worker);
+        prepare_workers(settings, &files, prompt_on_worker, sparse.as_ref());
 
     let encode_context = || -> Result<(Tensor, Vec<mmh3_core::dit::timestep::Modality>), String> {
         #[allow(unused_mut)]
@@ -904,9 +921,6 @@ pub(crate) fn sample_videos(
         let context = encode().map_err(|error| error.to_string())?;
         Ok((context, context_modalities))
     };
-    // A run that hands every step to its workers needs the DiT's shape and none of the weights
-    // behind it. Opening a checkpoint maps the file, so this costs the header pages and nothing.
-    let (config, gated) = dit_shape(&files)?;
     #[cfg(any(feature = "cuda", feature = "metal"))]
     let hands_out = !prepared_workers.is_empty();
     // The prompt is encoded before the DiT is read, so the text encoder is gone by the time the
@@ -937,7 +951,7 @@ pub(crate) fn sample_videos(
             options,
             draft_steps: settings.draft_steps,
             draft: grid,
-            sparse: sparse_attention(options, gated)?,
+            sparse,
             dwd,
         };
         let dit = load_dit_from(options, &files)?;
@@ -981,8 +995,7 @@ pub(crate) fn sample_videos(
         #[cfg(feature = "metal")]
         false
             if keeps_models()
-                && dwd
-                && options.get("attention") != Some(&"veda")
+                && (dwd || matches!(sparse.map(|s| s.method), Some(SparseMethod::Veda { .. })))
                 && options.get("dit-weights") != Some(&"int4") =>
         {
             let mut table = crate::resident::Table::new(crate::resident::current_device());
@@ -1064,7 +1077,6 @@ pub(crate) fn sample_videos(
         context.shape[0]
     );
 
-    let sparse = sparse_attention(options, gated)?;
     let schedule = &settings.schedule;
     prepare_after_prompt(&mut prepared_workers, &encoding_slots, &files);
     // A run with draft steps opens one session for them and another for the steps at full size,
@@ -1797,11 +1809,15 @@ fn prepare_workers(
     settings: &Settings,
     files: &DitFiles,
     prompt_on_worker: bool,
+    sparse: Option<&mmh3_core::dit::sparse::SparseAttention>,
 ) -> (Vec<crate::worker::Worker>, Vec<usize>) {
     use crate::worker::{TEXT_ENCODER_ROLE, Worker};
     use mmh3_core::worker::{CAPABILITY_DIT_SHARD, CAPABILITY_ENCODE_TEXT};
 
-    let ranks = settings.workers_for(CAPABILITY_DIT_SHARD);
+    // A machine that only encodes the prompt and decodes some chunks is worth 9% of a run, which
+    // is not worth a second machine. Sharing every step is worth 35%, so a machine named with no
+    // units of its own takes a rank as well.
+    let ranks = settings.step_workers(sparse);
     if ranks.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -1848,6 +1864,9 @@ fn prepare_workers(
             }
             workers.push(worker);
         }
+    }
+    if workers.is_empty() {
+        println!("no worker can take a share of a step, so the DiT stays here");
     }
     (workers, encoding)
 }
@@ -1922,17 +1941,9 @@ fn shard_target(
     use mmh3_core::dit::inputs::DitInputs;
     use mmh3_core::dit::layout::PackedLayout;
     use mmh3_core::shard::Shard;
-    use mmh3_core::worker::{CAPABILITY_DIT_SHARD, OpenSession};
+    use mmh3_core::worker::OpenSession;
 
-    // A machine that only encodes the prompt and decodes some chunks is worth 9% of a run, which
-    // is not worth a second machine. Sharing every step is worth 35%, so a machine named with no
-    // units of its own takes a rank as well.
-    if settings.workers_for(CAPABILITY_DIT_SHARD).is_empty() {
-        // Nobody may be asked for a step, so every one of them runs here.
-        return None;
-    }
-    if sparse.is_some_and(|sparse| matches!(sparse.method, SparseMethod::Veda { .. })) {
-        eprintln!("note: Veda runs every step on this machine, since workers do not run it yet");
+    if workers.is_empty() {
         return None;
     }
     // The LoRAs and patches this run added, in the order `load_dit` adds them. A worker that
@@ -1974,10 +1985,6 @@ fn shard_target(
         keep.reverse();
         workers.retain(|_| keep.pop().unwrap_or(false));
         measured.retain(Option::is_some);
-    }
-    if workers.is_empty() {
-        println!("no worker can take a share of a step, so the DiT stays here");
-        return None;
     }
     let precision = session_precision(options);
     if let Some(rank) = workers.iter().find(|rank| {
@@ -2286,6 +2293,63 @@ mod sampling_tests {
         for mode in ["bf16", "int8-fp8"] {
             assert!(plan(Some(mode), BACKEND_CUDA, CAPABILITY_DIT_SHARD).is_none());
             assert!(plan(Some(mode), BACKEND_METAL, both).is_none());
+        }
+    }
+
+    #[test]
+    fn veda_does_not_offer_its_steps_to_the_prompt_and_decoder_workers() {
+        use mmh3_core::worker::{
+            CAPABILITY_DECODE_AUDIO, CAPABILITY_DECODE_VIDEO, CAPABILITY_DIT_SHARD,
+            CAPABILITY_ENCODE_TEXT,
+        };
+
+        let address = String::from("fixture");
+        let units = CAPABILITY_DIT_SHARD
+            | CAPABILITY_ENCODE_TEXT
+            | CAPABILITY_DECODE_VIDEO
+            | CAPABILITY_DECODE_AUDIO;
+        let settings = Settings {
+            shape: GenerationShape::new(32, 32, 5).unwrap(),
+            keyframes: vec![],
+            references: vec![],
+            sounds: vec![],
+            clips: vec![],
+            schedule: Schedule::uniform(1, 1.0, 1.0),
+            sampler: Sampler::Euler,
+            draft_steps: 0,
+            steps: 1,
+            seed: 1,
+            shift_video: 1.0,
+            shift_audio: 1.0,
+            workers: vec![Machine {
+                address: address.clone(),
+                units,
+            }],
+            token: String::new(),
+        };
+        for (attention, active) in [
+            ("veda", false),
+            ("vsa", true),
+            ("sol", true),
+            ("dense", true),
+        ] {
+            let options = HashMap::from([("attention", attention)]);
+            let sparse = sparse_attention(&options, false).unwrap();
+            for draft in [true, false] {
+                let phase = crate::models::phase_attention(&options, sparse, draft);
+                assert_eq!(
+                    settings.step_workers(phase.as_ref()).len(),
+                    usize::from(active)
+                );
+            }
+        }
+        for unit in [
+            CAPABILITY_DIT_SHARD,
+            CAPABILITY_ENCODE_TEXT,
+            CAPABILITY_DECODE_VIDEO,
+            CAPABILITY_DECODE_AUDIO,
+        ] {
+            assert_eq!(settings.workers_for(unit), vec![address.as_str()]);
         }
     }
 

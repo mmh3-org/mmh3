@@ -189,7 +189,11 @@ one card. The [latent upscaler](draft-steps.md) uses the same device table. On M
 pi-H3 DWD requests use the table directly and can keep their DiT with its adapters,
 audio VAE and pixel refiner across requests. An incompatible adapter list or a change of
 checkpoint replaces the DiT. The refiner depends on the patch and selected precisions.
-For Veda the server reads its predictor and DiT per request.
+On Metal, Veda also runs its steps locally. With the standard DiT weights the
+server can keep the DiT and its predictor together. Replacing the predictor,
+switching attention methods or changing the checkpoint requires a fresh DiT.
+The same adapter rules apply. INT4 DiTs still load per request. Workers can
+still encode the prompt and decode the output.
 
 With `--worker`, the server lends local cards only when given `--local-worker`. The
 [distributed generation](distributed.md) options `--vram-budget GB`, `--idle-unload SECONDS`

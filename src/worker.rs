@@ -3966,6 +3966,8 @@ fn dit_key(open: &OpenSession) -> DitKey {
             .iter()
             .map(|adapter| (adapter.digest, adapter.strength.to_bits(), adapter.mode))
             .collect(),
+        #[cfg(feature = "metal")]
+        predictor: None,
     }
 }
 
@@ -4019,6 +4021,8 @@ fn prepare_dit(kept: &mut Models, models: &Path, checkpoint: &worker::Checkpoint
                 DitKey {
                     checkpoint: checkpoint.digest,
                     adapters: Vec::new(),
+                    #[cfg(feature = "metal")]
+                    predictor: None,
                 },
                 dit,
             );
