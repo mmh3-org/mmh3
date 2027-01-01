@@ -1,14 +1,14 @@
 mod int4;
 
 use crate::{
-    AttentionPrecision, Buffer, Device, Error, LinearPrecision, MappedFileBuffer, Region, Result,
+    AttentionPrecision, Buffer, Device, Error, LinearPrecision, MappedFileBuffer, Result,
     ops::{Array, Finish, Lora, PackedRows, Packing, QkvLayout, SwiGlu, convert, dtype_code},
 };
 use int4::Int4;
 use mmh3_core::{
     numeric::f32_to_f16,
     safetensors::{DType, SafeTensors, TensorInfo, check_int8_convrot},
-    streaming::{Arrangement, Files, UnitReader},
+    streaming::{Arrangement, Files},
     tensor::Tensor,
 };
 use std::cell::RefCell;
@@ -668,11 +668,7 @@ impl Weights {
                     }
                 }
                 if !fallback_unit.tensors().is_empty() {
-                    let mut region = Region::new(fallback_unit.bytes())?;
-                    UnitReader::new(&files)?.read_uninit(
-                        &fallback_unit,
-                        Region::spare_mut(&mut region).expect("nothing else holds a new region"),
-                    )?;
+                    let region = crate::streaming::read_unit(&files, &fallback_unit)?;
                     for tensor in fallback_unit.tensors() {
                         tensors.insert(
                             tensor.name.clone(),
@@ -687,11 +683,7 @@ impl Weights {
                 mapped.check_open_version()?;
                 mapped_files.push(mapped);
             } else {
-                let mut region = Region::new(kept.bytes())?;
-                UnitReader::new(&files)?.read_uninit(
-                    &kept,
-                    Region::spare_mut(&mut region).expect("nothing else holds a new region"),
-                )?;
+                let region = crate::streaming::read_unit(&files, &kept)?;
                 for tensor in kept.tensors() {
                     tensors.insert(
                         tensor.name.clone(),

@@ -28,7 +28,7 @@
 
 use crate::dit::layout::{PackedLayout, Segment, SegmentKind};
 use crate::json;
-use crate::safetensors::{DType, SafeTensors};
+use crate::safetensors::{DType, SafeTensors, TensorInfo};
 use std::path::Path;
 
 pub const VEDA_TILE: usize = 128;
@@ -187,8 +187,8 @@ pub fn select_plan(plans: &[TilePlan], grid: [usize; 3]) -> Option<(TilePlan, bo
 /// One layer's query or key projection, `[heads, 3 × dim, dim]` FP8 E4M3 values with a scale
 /// for each head.
 #[derive(Clone, Debug)]
-pub struct Projection {
-    pub fp8: Vec<u8>,
+pub struct Projection<W = Vec<u8>> {
+    pub fp8: W,
     pub scales: Vec<f32>,
 }
 
@@ -218,7 +218,7 @@ pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
 
 /// A predictor bundle: the projections and the tile plans they were trained with.
 #[derive(Clone, Debug)]
-pub struct VedaPredictor {
+pub struct VedaPredictor<W = Vec<u8>> {
     pub layers: usize,
     pub heads: usize,
     pub head_dim: usize,
@@ -226,7 +226,7 @@ pub struct VedaPredictor {
     pub keep_ratio: f64,
     pub plans: Vec<TilePlan>,
     /// Each layer's query and key projections.
-    pub projections: Vec<[Projection; 2]>,
+    pub projections: Vec<[Projection<W>; 2]>,
 }
 
 impl VedaPredictor {
@@ -236,6 +236,17 @@ impl VedaPredictor {
     }
 
     pub fn from_safetensors(file: &SafeTensors) -> Result<Self, String> {
+        Self::read_with(file, |info| file.data(info).to_vec())
+    }
+}
+
+impl<W> VedaPredictor<W> {
+    /// Reads a predictor's plans and scales. Backends can keep file locations for its large FP8
+    /// tensors and read them directly into their final storage.
+    pub fn read_with<'a>(
+        file: &'a SafeTensors,
+        mut weights: impl FnMut(&'a TensorInfo) -> W,
+    ) -> Result<Self, String> {
         let metadata = |key: &str| -> Result<&str, String> {
             file.metadata()
                 .iter()
@@ -266,6 +277,9 @@ impl VedaPredictor {
             ));
         }
 
+        if layers.checked_mul(4) != Some(file.tensors().len()) {
+            return Err("unexpected tensors in a Veda predictor".into());
+        }
         let plans = parse_plans(metadata("plans")?)?;
         if plans.is_empty() {
             return Err("a Veda predictor without tile plans".into());
@@ -283,22 +297,24 @@ impl VedaPredictor {
             }
         }
 
-        let tensor = |name: &str, dtype: DType, shape: &[usize]| -> Result<&[u8], String> {
-            let info = file
-                .get(name)
+        let rows = head_dim
+            .checked_mul(3)
+            .ok_or("Veda projection is too large")?;
+        let tensor = |name: &str, dtype: DType, shape: &[usize]| -> Result<&TensorInfo, String> {
+            file.get(name)
                 .filter(|info| info.dtype == dtype && info.shape == shape)
-                .ok_or_else(|| format!("{name} is missing or not {} {shape:?}", dtype.name()))?;
-            Ok(file.data(info))
+                .ok_or_else(|| format!("{name} is missing or not {} {shape:?}", dtype.name()))
         };
         let mut projections = Vec::with_capacity(layers);
         for layer in 0..layers {
-            let projection = |which: &str| -> Result<Projection, String> {
+            let mut projection = |which: &str| -> Result<Projection<W>, String> {
                 let name = format!("layers.{layer}.{which}");
-                let fp8 = tensor(&name, DType::F8E4M3, &[heads, 3 * head_dim, head_dim])?;
+                let fp8 = tensor(&name, DType::F8E4M3, &[heads, rows, head_dim])?;
                 let scales = tensor(&format!("{name}.__scale"), DType::F32, &[heads])?;
                 Ok(Projection {
-                    fp8: fp8.to_vec(),
-                    scales: scales
+                    fp8: weights(fp8),
+                    scales: file
+                        .data(scales)
                         .as_chunks::<4>()
                         .0
                         .iter()
@@ -308,10 +324,7 @@ impl VedaPredictor {
             };
             projections.push([projection("proj_q")?, projection("proj_k")?]);
         }
-        if file.tensors().len() != 4 * layers {
-            return Err("unexpected tensors in a Veda predictor".into());
-        }
-        Ok(VedaPredictor {
+        Ok(Self {
             layers,
             heads,
             head_dim,
@@ -778,6 +791,96 @@ pub fn reference(
 mod tests {
     use super::*;
     use crate::dit::layout::{KeyframeShape, ReferenceShape};
+
+    #[test]
+    fn predictor_locations_follow_layer_and_head_order() {
+        use std::io::Write;
+
+        let path =
+            std::env::temp_dir().join(format!("mmh3-veda-{}.safetensors", std::process::id()));
+        let plans = json::quote(
+            r#"{"test":{"grid":[2,3,4],"shapes":["2x4x16","8x4x4"],"head_shape":[[0,1],[1,0]]}}"#,
+        );
+        let mut header = format!(
+            r#"{{"__metadata__":{{"format":"{BUNDLE_FORMAT}","num_layers":"2","num_heads":"2","head_dim":"1","keep_ratio":"0.125","dtype":"float8_e4m3fn","plans":{plans}}}"#
+        );
+        let mut data = Vec::new();
+        for (index, name) in [
+            (3u8, "1.proj_k"),
+            (0, "0.proj_q"),
+            (2, "1.proj_q"),
+            (1, "0.proj_k"),
+        ] {
+            let start = data.len();
+            data.extend((0..6).map(|i| index * 6 + i));
+            let mid = data.len();
+            data.extend(f32::from(index).to_le_bytes());
+            data.extend((f32::from(index) + 0.5).to_le_bytes());
+            let end = data.len();
+            header.push_str(&format!(r#","layers.{name}":{{"dtype":"F8_E4M3","shape":[2,3,1],"data_offsets":[{start},{mid}]}},"layers.{name}.__scale":{{"dtype":"F32","shape":[2],"data_offsets":[{mid},{end}]}}"#));
+        }
+        header.push('}');
+        let write = |header: &str| {
+            let mut out = std::fs::File::create_new(&path).unwrap();
+            out.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+            out.write_all(header.as_bytes()).unwrap();
+            out.write_all(&data).unwrap();
+            drop(out);
+            SafeTensors::open(&path).unwrap()
+        };
+        let file = write(&header);
+        let owned = VedaPredictor::from_safetensors(&file).unwrap();
+        let view = VedaPredictor::read_with(&file, |info| file.data(info)).unwrap();
+        assert_eq!((view.layers, view.heads, view.head_dim), (2, 2, 1));
+        assert_eq!(view.plans, owned.plans);
+        assert_eq!(view.keep_ratio, 0.125);
+        for (i, weight) in view.projections.iter().flatten().enumerate() {
+            let name = format!("layers.{}.proj_{}", i / 2, ["q", "k"][i % 2]);
+            let bytes = file.data(file.get(&name).unwrap());
+            assert!(std::ptr::eq(weight.fp8, bytes));
+            assert_eq!(
+                weight.fp8,
+                std::array::from_fn::<_, 6, _>(|j| (6 * i + j) as u8)
+            );
+            assert_eq!(weight.scales, [i as f32, i as f32 + 0.5]);
+            let original = &owned.projections[i / 2][i % 2];
+            assert_eq!(original.fp8, weight.fp8);
+            assert_eq!(original.scales, weight.scales);
+        }
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
+
+        for count in [1, 3, usize::MAX] {
+            let file = write(&header.replacen(
+                r#""num_layers":"2""#,
+                &format!(r#""num_layers":"{count}""#),
+                1,
+            ));
+            let error = VedaPredictor::<()>::read_with(&file, |_| {
+                panic!("inconsistent layer count reached the weight reader")
+            })
+            .unwrap_err();
+            assert_eq!(error, "unexpected tensors in a Veda predictor");
+            drop(file);
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        for (old, new) in [
+            ("F8_E4M3", "F8_E5M2"),
+            ("[2,3,1]", "[1,3,2]"),
+            ("F32", "I32"),
+        ] {
+            let file = write(&header.replacen(old, new, 1));
+            let error = VedaPredictor::from_safetensors(&file).unwrap_err();
+            assert!(error.contains("layers.1.proj_k"));
+            assert_eq!(
+                VedaPredictor::read_with(&file, |info| info).unwrap_err(),
+                error
+            );
+            drop(file);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
 
     #[test]
     fn decodes_fp8_e4m3() {

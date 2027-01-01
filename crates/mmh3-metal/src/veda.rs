@@ -2,12 +2,16 @@
 //! describes it, on the attention kernels of `sparse`. ops.metal says what each kernel does.
 
 use crate::{
-    Buffer, Device, Error, Result,
+    Buffer, Device, Error, Region, Result,
     ops::{Array, AttentionInputs},
 };
 use mmh3_core::dit::{
     layout::PackedLayout,
     veda::{self, TilePlan, VEDA_TILE, VedaPredictor, VedaTiling},
+};
+use mmh3_core::{
+    safetensors::DType,
+    streaming::{Arrangement, Files, Piece},
 };
 
 const HEAD: usize = 128;
@@ -38,38 +42,103 @@ impl VedaWeights {
     }
 
     pub fn new(device: &Device, predictor: &VedaPredictor) -> Result<Self> {
+        let bytes = Self::projection_bytes(predictor, Vec::len)?;
+        let upload = |which: usize| -> Result<Buffer> {
+            let mut region = Region::new(bytes)?;
+            let target = Region::spare_mut(&mut region).expect("a new region has one owner");
+            for (block, layer) in target[..bytes]
+                .chunks_exact_mut(bytes / predictor.layers)
+                .zip(&predictor.projections)
+            {
+                block.write_copy_of_slice(&layer[which].fp8);
+            }
+            device.wrap(&region, 0, bytes)
+        };
+        Self::assemble(device, predictor, upload(0)?, upload(1)?)
+    }
+
+    pub(crate) fn read(
+        device: &Device,
+        files: &Files,
+        predictor: &VedaPredictor<Piece>,
+    ) -> Result<Self> {
+        let bytes = Self::projection_bytes(predictor, |piece| piece.bytes)?;
+        let mut unit = crate::streaming::unit("Veda");
+        for (which, name) in ["query", "key"].into_iter().enumerate() {
+            let pieces = predictor
+                .projections
+                .iter()
+                .map(|pair| pair[which].fp8.clone())
+                .collect();
+            unit.insert(
+                name,
+                DType::F8E4M3,
+                vec![predictor.layers, predictor.heads, 3 * HEAD, HEAD],
+                pieces,
+                Arrangement::Contiguous,
+            );
+        }
+        let region = crate::streaming::read_unit(files, &unit)?;
+        let projection = |i: usize| device.wrap(&region, unit.tensors()[i].offset, bytes);
+        Self::assemble(device, predictor, projection(0)?, projection(1)?)
+    }
+
+    fn projection_bytes<W>(
+        predictor: &VedaPredictor<W>,
+        len: impl Fn(&W) -> usize,
+    ) -> Result<usize> {
         if predictor.head_dim != HEAD {
             return Err(Error::new(format!(
                 "Veda on Metal takes heads of {HEAD}, not {}",
                 predictor.head_dim
             )));
         }
-        let upload = |which: usize| -> Result<(Buffer, Buffer)> {
-            let weights: Vec<u8> = predictor
+        let bytes = predictor
+            .heads
+            .checked_mul(3 * HEAD * HEAD)
+            .filter(|&n| n != 0)
+            .ok_or_else(|| Error::new("invalid Veda head count".into()))?;
+        if predictor.layers != predictor.projections.len()
+            || predictor
                 .projections
                 .iter()
-                .flat_map(|layer| layer[which].fp8.iter().copied())
-                .collect();
+                .flatten()
+                .any(|p| len(&p.fp8) != bytes || p.scales.len() != predictor.heads)
+        {
+            return Err(Error::new(
+                "Veda projections do not match the layer and head counts".into(),
+            ));
+        }
+        // veda_project addresses the whole projection with a uint offset.
+        predictor
+            .layers
+            .checked_mul(bytes)
+            .filter(|&n| n != 0 && u32::try_from(n).is_ok() && n <= isize::MAX as usize / 2)
+            .ok_or_else(|| Error::new("invalid Veda projection size".into()))
+    }
+
+    fn assemble<W>(
+        device: &Device,
+        predictor: &VedaPredictor<W>,
+        query: Buffer,
+        key: Buffer,
+    ) -> Result<Self> {
+        let scales = |which: usize| -> Result<Buffer> {
             let scales: Vec<u8> = predictor
                 .projections
                 .iter()
                 .flat_map(|layer| layer[which].scales.iter().flat_map(|s| s.to_ne_bytes()))
                 .collect();
-            Ok((
-                device.alloc(weights.len(), Some(&weights))?,
-                device.alloc(scales.len(), Some(&scales))?,
-            ))
+            device.alloc(scales.len(), Some(&scales))
         };
-        let (query, query_scales) = upload(0)?;
-        let (key, key_scales) = upload(1)?;
         Ok(Self {
             layers: predictor.layers,
             heads: predictor.heads,
             plans: predictor.plans.clone(),
             query,
             key,
-            query_scales,
-            key_scales,
+            query_scales: scales(0)?,
+            key_scales: scales(1)?,
             announced: std::cell::Cell::new(None),
         })
     }
@@ -529,6 +598,66 @@ mod tests {
                 .map(|layer| [projection(2 * layer), projection(2 * layer + 1)])
                 .collect(),
         }
+    }
+
+    #[test]
+    fn projections_keep_their_layers_and_head_scales() {
+        let device = Device::new().unwrap();
+        let mut expected = predictor();
+        for (i, p) in expected.projections.iter_mut().flatten().enumerate() {
+            for scale in &mut p.scales {
+                *scale += i as f32;
+            }
+        }
+        let weights = VedaWeights::new(&device, &expected).unwrap();
+        let mut bytes = 0;
+        for (i, (matrix, scales)) in [
+            (&weights.query, &weights.query_scales),
+            (&weights.key, &weights.key_scales),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let data = matrix.to_bytes().unwrap();
+            let factors = scales.to_bytes().unwrap();
+            for (layer, pair) in expected.projections.iter().enumerate() {
+                let projection = &pair[i];
+                let start = layer * projection.fp8.len();
+                assert!(data[start..start + projection.fp8.len()] == projection.fp8);
+                for (head, scale) in projection.scales.iter().enumerate() {
+                    let at = (layer * expected.heads + head) * 4;
+                    assert_eq!(factors[at..at + 4], scale.to_ne_bytes());
+                }
+                bytes += projection.fp8.len() + projection.scales.len() * 4;
+            }
+        }
+        assert_eq!(weights.allocated_bytes(), bytes);
+    }
+
+    #[test]
+    fn rejects_incomplete_veda_projections() {
+        let device = Device::new().unwrap();
+        let reject = |change: fn(&mut VedaPredictor)| {
+            let mut p = predictor();
+            change(&mut p);
+            assert!(VedaWeights::new(&device, &p).is_err());
+        };
+        reject(|p| {
+            p.projections[1][1].fp8.pop();
+        });
+        reject(|p| {
+            p.projections[0][1].scales.pop();
+        });
+        reject(|p| {
+            p.projections.pop();
+        });
+        reject(|p| {
+            p.heads = usize::MAX;
+        });
+        reject(|p| {
+            p.layers = 0;
+            p.projections.clear();
+        });
     }
 
     #[test]

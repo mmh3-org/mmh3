@@ -393,6 +393,29 @@ impl MetalDit {
 
     /// Takes Veda's predictor, which picks the tiles of `--attention veda`.
     pub fn set_veda_predictor(&mut self, predictor: &VedaPredictor) -> Result<()> {
+        self.check_veda(predictor)?;
+        self.veda = Some(VedaWeights::new(self.device(), predictor)?);
+        Ok(())
+    }
+
+    /// Reads the FP8 weights directly into Metal storage and returns the trained keep ratio.
+    /// The file is reopened for direct reads and must stay at the same path and version until
+    /// loading finishes. A failed load leaves the current predictor in place.
+    pub fn load_veda_predictor(&mut self, file: &SafeTensors) -> Result<f64> {
+        let mut files = Files::default();
+        file.check_open_version()
+            .map_err(|error| error.to_string())?;
+        let predictor = VedaPredictor::read_with(file, |info| files.piece(file, info))
+            .map_err(|error| format!("{}: {error}", file.path().display()))?;
+        self.check_veda(&predictor)?;
+        let weights = VedaWeights::read(self.device(), &files, &predictor)?;
+        file.check_open_version()
+            .map_err(|error| error.to_string())?;
+        self.veda = Some(weights);
+        Ok(predictor.keep_ratio)
+    }
+
+    fn check_veda<W>(&self, predictor: &VedaPredictor<W>) -> Result<()> {
         let c = &self.config;
         if predictor.layers != c.layers
             || predictor.heads != c.heads
@@ -408,7 +431,6 @@ impl MetalDit {
                 c.head_dim
             )));
         }
-        self.veda = Some(VedaWeights::new(self.device(), predictor)?);
         Ok(())
     }
 
