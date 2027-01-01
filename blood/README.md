@@ -10,12 +10,13 @@ build the graph.
 
 ## Build and run
 
-Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), as pinned in
+Use [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), as pinned in
 [workspace.blood](workspace.blood). Run from the repository root on an Apple silicon Mac
-with Metal tensor operations and Xcode.
+with Metal tensor operations and Xcode. For Arm64 builds on macOS and Linux, use
+Apple Clang 17 or later, or upstream Clang 18 or later.
 
 ```sh
-export BLOOD=/path/to/blood-0.0.28/blood
+export BLOOD=/path/to/blood-0.0.30/blood
 make -C blood app tools
 blood/build/mmh3-blood image --models models --prompt 'A red boat at a jetty.' --seed 1 --out boat.png
 blood/build/mmh3-blood generate --models models --schedule pih3 \
