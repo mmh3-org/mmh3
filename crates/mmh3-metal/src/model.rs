@@ -648,6 +648,7 @@ impl Weights {
                 None
             };
             if let Some(mapped) = mapped {
+                crate::streaming::advise_mapping(file, 0..mapped.bytes());
                 for tensor in kept.tensors() {
                     if let Some((offset, bytes)) = crate::mapped::tensor_can_map(
                         tensor.dtype,
