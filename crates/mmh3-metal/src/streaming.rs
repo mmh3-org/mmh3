@@ -77,6 +77,15 @@ pub(crate) fn unit(name: &str) -> Unit {
     Unit::aligned(name, PAGE)
 }
 
+pub(crate) fn read_unit(files: &Files, unit: &Unit) -> Result<Arc<Region>> {
+    let mut region = Region::new(unit.bytes())?;
+    UnitReader::new(files)?.read_uninit(
+        unit,
+        Region::spare_mut(&mut region).expect("nothing else holds a new region"),
+    )?;
+    Ok(region)
+}
+
 fn align_reads(unit: &mut Unit) {
     if mmh3_core::direct_file::page_aligned_reads().is_some() {
         unit.align_file_pages(crate::mapped::required_alignment);

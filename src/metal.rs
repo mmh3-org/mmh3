@@ -3,7 +3,7 @@ use crate::{
     cli::option_float,
     models::{DitFiles, option_path},
 };
-use mmh3_core::dit::veda::{VEDA_PREDICTOR_FILE, VedaPredictor};
+use mmh3_core::dit::veda::VEDA_PREDICTOR_FILE;
 use mmh3_core::safetensors::SafeTensors;
 use mmh3_metal::{AttentionPrecision, LinearPrecision, dit::MetalDit};
 use std::{collections::HashMap, error::Error, path::Path};
@@ -137,14 +137,8 @@ pub(crate) fn open_veda(
 
 pub(crate) fn install_veda(dit: &mut MetalDit, file: &SafeTensors) -> Result<(), Box<dyn Error>> {
     let path = file.path().display();
-    let predictor =
-        VedaPredictor::from_safetensors(file).map_err(|error| format!("{path}: {error}"))?;
-    file.check_open_version()?;
-    dit.set_veda_predictor(&predictor)?;
-    println!(
-        "loaded the Veda predictor {path}, trained to keep {} of the video tiles",
-        predictor.keep_ratio
-    );
+    let keep_ratio = dit.load_veda_predictor(file)?;
+    println!("loaded the Veda predictor {path}, trained to keep {keep_ratio} of the video tiles");
     Ok(())
 }
 

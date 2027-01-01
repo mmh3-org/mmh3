@@ -68,21 +68,24 @@ fn assert_close(name: &str, actual: &[f32], expected: &[f32]) {
     );
 }
 
-fn check_forward() {
-    let file = SafeTensors::open(Path::new(FIXTURE)).unwrap();
-    let dit = MetalDit::load(&file, "weight.").unwrap();
-    let inputs = DitInputs {
-        video: unbatched(tensor(&file, "input.video")),
-        audio: unbatched(tensor(&file, "input.audio")),
-        context: unbatched(tensor(&file, "input.context")),
+fn video_inputs(file: &SafeTensors) -> DitInputs {
+    DitInputs {
+        video: unbatched(tensor(file, "input.video")),
+        audio: unbatched(tensor(file, "input.audio")),
+        context: unbatched(tensor(file, "input.context")),
         context_modalities: Vec::new(),
         keyframes: Vec::new(),
         references: Vec::new(),
-        sigma: tensor(&file, "input.timestep").data[0] / 1000.0,
-        shift_video: metadata_number(&file, "shift_video"),
-        shift_audio: metadata_number(&file, "shift_audio"),
-    };
+        sigma: tensor(file, "input.timestep").data[0] / 1000.0,
+        shift_video: metadata_number(file, "shift_video"),
+        shift_audio: metadata_number(file, "shift_audio"),
+    }
+}
 
+fn check_forward() {
+    let file = SafeTensors::open(Path::new(FIXTURE)).unwrap();
+    let dit = MetalDit::load(&file, "weight.").unwrap();
+    let inputs = video_inputs(&file);
     let outputs = dit.forward(&inputs, &[0, 1], None).unwrap();
     assert_close(
         "text states",
@@ -623,6 +626,76 @@ fn write_checkpoint(tensors: &[Stored], metadata: &[(&str, &str)]) -> Checkpoint
         file: SafeTensors::open(&path).unwrap(),
         path,
     }
+}
+
+#[test]
+fn a_direct_veda_read_matches_an_owned_predictor_after_the_file_is_gone() {
+    use mmh3_core::dit::{sparse::SparseAttention, veda::VedaPredictor};
+    use mmh3_core::safetensors::DType;
+
+    let mut tensors = Vec::new();
+    // The file order differs from both the layer order and the two projection buffers.
+    for (i, part) in ["1.proj_k", "0.proj_q", "1.proj_q", "0.proj_k"]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("layers.{part}");
+        tensors.push(Stored {
+            name: name.clone(),
+            dtype: DType::F8E4M3,
+            shape: vec![2, 384, 128],
+            bytes: (0..2 * 384 * 128)
+                .map(|j| {
+                    let bits = (j * 2_654_435_761usize + i * 40_503) >> 7;
+                    (bits % 0x60) as u8 | (bits & 0x80) as u8
+                })
+                .collect(),
+        });
+        tensors.push(Stored {
+            name: format!("{name}.__scale"),
+            dtype: DType::F32,
+            shape: vec![2],
+            bytes: [0.002 + i as f32 * 0.001, 0.003]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        });
+    }
+    let checkpoint = write_checkpoint(
+        &tensors,
+        &[
+            ("format", "miowtion-veda-predictor-v1"),
+            ("num_layers", "2"),
+            ("num_heads", "2"),
+            ("head_dim", "128"),
+            ("keep_ratio", "0.25"),
+            ("dtype", "float8_e4m3fn"),
+            (
+                "plans",
+                r#"{"test":{"grid":[7,8,12],"shapes":["4x4x8","2x8x8"],"head_shape":[[0,1],[1,0]]}}"#,
+            ),
+        ],
+    );
+    let file = SafeTensors::open(Path::new(FIXTURE)).unwrap();
+    let mut inputs = video_inputs(&file);
+    inputs.video.shape[2] *= 4;
+    inputs.video.shape[3] *= 4;
+    inputs.video.data = inputs.video.data.repeat(16);
+    let method = SparseAttention::veda(0.75, 0.75);
+    let mut dit = MetalDit::load(&file, "weight.").unwrap();
+    let owned = VedaPredictor::from_safetensors(&checkpoint.file).unwrap();
+    dit.set_veda_predictor(&owned).unwrap();
+    let expected = dit.forward(&inputs, &[], Some(&method)).unwrap();
+    assert!(expected.routed_fraction.is_some_and(|v| v > 0.0 && v < 1.0));
+
+    let mut direct = MetalDit::load(&file, "weight.").unwrap();
+    assert_eq!(direct.load_veda_predictor(&checkpoint.file).unwrap(), 0.25);
+    drop(checkpoint);
+    assert!(direct.load_veda_predictor(&file).is_err());
+    let actual = direct.forward(&inputs, &[], Some(&method)).unwrap();
+    assert_eq!(actual.routed_fraction, expected.routed_fraction);
+    assert_eq!(actual.video, expected.video);
+    assert_eq!(actual.audio, expected.audio);
 }
 
 /// The fixture's weights as MiniMax H3 Image's checkpoint holds its own: without the audio stream,
