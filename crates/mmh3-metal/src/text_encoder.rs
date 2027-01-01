@@ -4,9 +4,9 @@
 //! A single prompt reads each layer as it runs. The embedding table stays on the disk, and
 //! an encoder reads the rows of the prompt from there.
 use crate::{
-    Error, Result,
+    Buffer, Error, Result,
     model::{Concatenated, Weight, Weights},
-    ops::Array,
+    ops::{Array, attends_in_half},
     streaming::{Stream, fits},
     vision::VisionEmbeddings,
 };
@@ -28,6 +28,7 @@ pub use prefix::PicturePrefix;
 const PREFIX: &str = "model.";
 const EMBEDDING: &str = "embed_tokens.weight";
 const HEAD_DIM: usize = 128;
+const NORM_EPS: f32 = 1e-6;
 const ROPE_THETA: f32 = 5_000_000.0;
 /// The layers of a block that read one input, read as one layer each so that the input is rotated
 /// and packed once for them and one product covers their outputs.
@@ -432,29 +433,12 @@ impl MetalTextEncoder {
                 pass.enter(layer)?;
             }
             let p = format!("layers.{layer}");
-            let normalized = w.norm(&hidden, &format!("{p}.input_layernorm"), 1e-6)?;
+            let normalized = w.norm(&hidden, &format!("{p}.input_layernorm"), NORM_EPS)?;
             // The queries, the keys and the values side by side, from one product.
             let qkv = w.linear(&normalized, &format!("{p}.self_attn.qkv_proj"))?;
-            let (q_width, kv_width) = (self.heads * HEAD_DIM, self.kv_heads * HEAD_DIM);
-            let project = |name: &str, column: usize, heads: usize| -> Result<Array> {
-                let x = qkv.slice(0, ids.len(), column, heads * HEAD_DIM)?;
-                w.norm(
-                    &x.reshape(ids.len() * heads, HEAD_DIM)?,
-                    &format!("{p}.self_attn.{name}_norm"),
-                    1e-6,
-                )?
-                .reshape(ids.len(), heads * HEAD_DIM)?
-                .rope(heads, &angles)
-            };
-
-            let q = project("q", 0, self.heads)?;
-            let k = project("k", q_width, self.kv_heads)?;
-            let v = qkv.slice(0, ids.len(), q_width + kv_width, kv_width)?;
-            hidden = hidden.add(&w.linear(
-                &prefix.attend(self, layer, &q, &k, &v)?,
-                &format!("{p}.self_attn.o_proj"),
-            )?)?;
-            let normalized = w.norm(&hidden, &format!("{p}.post_attention_layernorm"), 1e-6)?;
+            let attended = self.attend(&mut prefix, layer, &p, &qkv, &angles)?;
+            hidden = hidden.add(&w.linear(&attended, &format!("{p}.self_attn.o_proj"))?)?;
+            let normalized = w.norm(&hidden, &format!("{p}.post_attention_layernorm"), NORM_EPS)?;
             // The gate and up halves from one product, gated as the down projection packs them.
             let gate_up = w.linear(&normalized, &format!("{p}.mlp.gate_up_proj"))?;
             hidden = hidden.add(&w.linear_gated(&gate_up, &format!("{p}.mlp.down_proj"))?)?;
@@ -488,6 +472,119 @@ impl MetalTextEncoder {
             layers,
         })
     }
+
+    fn attend(
+        &self,
+        prefix: &mut Pass<'_>,
+        layer: usize,
+        p: &str,
+        qkv: &Array,
+        angles: &Array,
+    ) -> Result<Array> {
+        let w = &self.weights;
+        let rows = qkv.shape()[0];
+        if attends_in_half(&w.device, w.attention_precision, HEAD_DIM)
+            && !w.contains(&format!("{p}.self_attn.q_norm.bias"))
+            && !w.contains(&format!("{p}.self_attn.k_norm.bias"))
+        {
+            let q_norm = w.vector(&format!("{p}.self_attn.q_norm.weight"))?;
+            let k_norm = w.vector(&format!("{p}.self_attn.k_norm.weight"))?;
+            if let Some(inputs) =
+                qwen_attention_inputs(qkv, &q_norm, &k_norm, angles, self.heads, self.kv_heads)?
+            {
+                return prefix.attend(self, layer, rows, inputs);
+            }
+        }
+
+        let (q_width, kv_width) = (self.heads * HEAD_DIM, self.kv_heads * HEAD_DIM);
+        let project = |name: &str, column: usize, heads: usize| -> Result<Array> {
+            let x = qkv.slice(0, rows, column, heads * HEAD_DIM)?;
+            w.norm(
+                &x.reshape(rows * heads, HEAD_DIM)?,
+                &format!("{p}.self_attn.{name}_norm"),
+                NORM_EPS,
+            )?
+            .reshape(rows, heads * HEAD_DIM)?
+            .rope(heads, angles)
+        };
+
+        let q = project("q", 0, self.heads)?;
+        let k = project("k", q_width, self.kv_heads)?;
+        let v = qkv.slice(0, rows, q_width + kv_width, kv_width)?;
+        if matches!(prefix, Pass::Full) {
+            q.attention_at(
+                &k,
+                &v,
+                self.heads,
+                self.kv_heads,
+                true,
+                w.attention_precision,
+            )
+        } else {
+            prefix.attend(
+                self,
+                layer,
+                rows,
+                [q.to_half()?, k.to_half()?, v.to_half()?],
+            )
+        }
+    }
+}
+
+fn qwen_attention_inputs(
+    qkv: &Array,
+    q_norm: &Array,
+    k_norm: &Array,
+    angles: &Array,
+    heads: usize,
+    kv_heads: usize,
+) -> Result<Option<[Buffer; 3]>> {
+    let [tokens, cols] = qkv.shape();
+    let width = kv_heads
+        .checked_mul(2)
+        .and_then(|kv| heads.checked_add(kv))
+        .and_then(|count| count.checked_mul(HEAD_DIM));
+    if kv_heads == 0
+        || heads == 0
+        || !heads.is_multiple_of(kv_heads)
+        || width != Some(cols)
+        || q_norm.len() != HEAD_DIM
+        || k_norm.len() != HEAD_DIM
+        || angles.shape() != [tokens, HEAD_DIM / 2]
+    {
+        return Ok(None);
+    }
+
+    // Array bounds the whole projection to u32::MAX elements. Each output
+    // is a subset, and eight SIMD groups each take one 128-element head.
+    let groups = (qkv.len() / HEAD_DIM).div_ceil(8);
+    let query_bytes = tokens * heads * HEAD_DIM * 2;
+    let kv_bytes = tokens * kv_heads * HEAD_DIM * 2;
+    let device = qkv.device();
+    let query = device.scratch(query_bytes)?;
+    let key = device.scratch(kv_bytes)?;
+    let value = device.scratch(kv_bytes)?;
+    device.run(
+        "attention_qwen_inputs",
+        &[
+            &qkv.buffer,
+            &q_norm.buffer,
+            &k_norm.buffer,
+            &angles.buffer,
+            &query,
+            &key,
+            &value,
+        ],
+        &[
+            tokens as u32,
+            heads as u32,
+            kv_heads as u32,
+            NORM_EPS.to_bits(),
+        ],
+        groups,
+        true,
+    )?;
+    Ok(Some([query, key, value]))
 }
 
 // Picture placeholders can repeat one token thousands of times. Read each row once and
@@ -510,6 +607,78 @@ fn embedding_rows(ids: &[u32]) -> (Vec<u32>, Vec<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_qwen_heads_match_separate_projections() -> Result<()> {
+        let device = crate::Device::new()?;
+        if !device.supports_tensor_ops() {
+            return Ok(());
+        }
+        let array = |rows: usize, cols: usize, seed: usize| {
+            let values = (0..rows * cols)
+                .map(|i| {
+                    let n = (i * 313 + seed * 113) % 1009;
+                    (n as f32 - 504.) / (17 + i % 37) as f32
+                })
+                .collect::<Vec<_>>();
+            Array::from_f32(&device, rows, cols, &values)
+        };
+        let qw = array(1, HEAD_DIM, 1)?;
+        let kw = array(1, HEAD_DIM, 2)?;
+        for (rows, heads, kv_heads) in [(1, 1, 1), (3, 3, 1), (47, 64, 8), (65, 4, 2)] {
+            let q_width = heads * HEAD_DIM;
+            let kv_width = kv_heads * HEAD_DIM;
+            let qkv = array(rows, q_width + 2 * kv_width, 3)?;
+            let angles = array(rows, HEAD_DIM / 2, 4)?;
+            let project = |offset, count, weight: &Array| {
+                qkv.slice(0, rows, offset, count * HEAD_DIM)?
+                    .reshape(rows * count, HEAD_DIM)?
+                    .norm(weight, 1e-6, false)?
+                    .reshape(rows, count * HEAD_DIM)?
+                    .rope(count, &angles)?
+                    .to_half()
+            };
+            let expected = [
+                project(0, heads, &qw)?,
+                project(q_width, kv_heads, &kw)?,
+                qkv.slice(0, rows, q_width + kv_width, kv_width)?
+                    .to_half()?,
+            ];
+            let actual = qwen_attention_inputs(&qkv, &qw, &kw, &angles, heads, kv_heads)?.unwrap();
+            for ((left, right), name) in expected.iter().zip(&actual).zip(["Q", "K", "V"]) {
+                let (left, right) = (left.to_bytes()?, right.to_bytes()?);
+                assert_eq!(left.len(), right.len());
+                assert_eq!(
+                    left.iter().zip(&right).position(|(x, y)| x != y),
+                    None,
+                    "{name} at {rows} rows, {heads} query and {kv_heads} key heads"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen_packing_requires_a_complete_projection_and_full_rotary_pairs() -> Result<()> {
+        let device = crate::Device::new()?;
+        let norm = Array::zeros(&device, 1, HEAD_DIM)?;
+        let angles = Array::zeros(&device, 2, HEAD_DIM / 2)?;
+        let qkv = Array::zeros(&device, 2, 4 * HEAD_DIM)?;
+        let supported = |input: &Array, w: &Array, a: &Array, q, kv| {
+            qwen_attention_inputs(input, w, &norm, a, q, kv).map(|p| p.is_some())
+        };
+        assert!(!supported(&qkv, &norm, &angles, 1, 1)?);
+        assert!(!supported(&qkv, &norm, &angles, 0, 2)?);
+        assert!(!supported(&qkv, &norm, &angles, 4, 0)?);
+        let uneven = Array::zeros(&device, 2, 7 * HEAD_DIM)?;
+        assert!(!supported(&uneven, &norm, &angles, 3, 2)?);
+        assert!(!supported(&qkv, &norm, &angles, usize::MAX, 1)?);
+        assert!(!supported(&qkv, &norm, &angles, 2, usize::MAX)?);
+        let small = Array::zeros(&device, 2, HEAD_DIM / 4)?;
+        assert!(!supported(&qkv, &norm, &small, 2, 1)?);
+        assert!(!supported(&qkv, &small, &angles, 2, 1)?);
+        Ok(())
+    }
 
     #[test]
     fn embedding_gather_restores_every_token_in_prompt_order() {

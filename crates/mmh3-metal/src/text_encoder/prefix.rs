@@ -98,18 +98,12 @@ impl Pass<'_> {
         &mut self,
         encoder: &MetalTextEncoder,
         layer: usize,
-        q: &Array,
-        k: &Array,
-        v: &Array,
+        suffix: usize,
+        [mut query, mut key, mut value]: [Buffer; 3],
     ) -> Result<Array> {
         let w = &encoder.weights;
         let heads = encoder.heads;
         let kv_heads = encoder.kv_heads;
-        if matches!(self, Self::Full) {
-            return q.attention_at(k, v, heads, kv_heads, true, w.attention_precision);
-        }
-
-        let (mut query, mut key, mut value) = (q.to_half()?, k.to_half()?, v.to_half()?);
         let (mut extra, mut rows) = (0, 0);
         let q_bytes = heads * HEAD_DIM * 2;
         let kv_bytes = kv_heads * HEAD_DIM * 2;
@@ -132,10 +126,10 @@ impl Pass<'_> {
             }
             Self::Resume(prefix) => {
                 let prepend =
-                    |src: &Buffer, first: usize, suffix: &Buffer, width: usize| -> Result<Buffer> {
-                        let joined = w.device.scratch((first + q.rows) * width)?;
+                    |src: &Buffer, first: usize, tail: &Buffer, width: usize| -> Result<Buffer> {
+                        let joined = w.device.scratch((first + suffix) * width)?;
                         joined.copy_range(src, 0, 0, first * width)?;
-                        joined.copy_range(suffix, 0, first * width, q.rows * width)?;
+                        joined.copy_range(tail, 0, first * width, suffix * width)?;
                         Ok(joined)
                     };
                 let saved = &prefix.layers[layer];
@@ -147,12 +141,12 @@ impl Pass<'_> {
                 key = prepend(&saved.keys, rows, &key, kv_bytes)?;
                 value = prepend(&saved.values, rows, &value, kv_bytes)?;
             }
-            Self::Full => unreachable!(),
+            Self::Full => {}
         }
         let output = half_attention(
             &w.device,
             [&query, &key, &value],
-            [extra + q.rows, rows + q.rows, 1],
+            [extra + suffix, rows + suffix, 1],
             heads,
             kv_heads,
             HEAD_DIM,
@@ -161,7 +155,7 @@ impl Pass<'_> {
         if extra == 0 {
             Ok(output)
         } else {
-            output.slice(extra, q.rows, 0, q.cols)
+            output.slice(extra, suffix, 0, heads * HEAD_DIM)
         }
     }
 }
