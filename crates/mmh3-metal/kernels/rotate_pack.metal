@@ -53,6 +53,20 @@ kernel void rotate_pack_linear_input_int8_wide(device const float *x [[buffer(0)
                        0, maxima);
 }
 
+// Qwen's 25,600 columns need four blocks per SIMD group to keep the rotated row
+// until the scale is known. Otherwise the quantisation pass repeats the rotation.
+kernel void rotate_pack_linear_input_int8_32k(device const float *x [[buffer(0)]],
+                                              device uchar *packed [[buffer(1)]],
+                                              device float *scales [[buffer(2)]],
+                                              constant uint *p [[buffer(3)]],
+                                              uint row [[threadgroup_position_in_grid]],
+                                              uint simd [[simdgroup_index_in_threadgroup]],
+                                              uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float maxima[32];
+    rotate_pack<32, 4>((device const uchar *)x, packed, scales, row, simd, lane, p[0], true, false,
+                       0, maxima);
+}
+
 kernel void rotate_pack_int8_narrow(device const uchar *x [[buffer(0)]],
                                     device uchar *packed [[buffer(1)]],
                                     device float *scales [[buffer(2)]],

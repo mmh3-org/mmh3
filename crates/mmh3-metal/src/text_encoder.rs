@@ -439,9 +439,15 @@ impl MetalTextEncoder {
             let attended = self.attend(&mut prefix, layer, &p, &qkv, &angles)?;
             hidden = hidden.add(&w.linear(&attended, &format!("{p}.self_attn.o_proj"))?)?;
             let normalized = w.norm(&hidden, &format!("{p}.post_attention_layernorm"), NORM_EPS)?;
-            // The gate and up halves from one product, gated as the down projection packs them.
-            let gate_up = w.linear(&normalized, &format!("{p}.mlp.gate_up_proj"))?;
-            hidden = hidden.add(&w.linear_gated(&gate_up, &format!("{p}.mlp.down_proj"))?)?;
+            let gate_up = format!("{p}.mlp.gate_up_proj");
+            let down = format!("{p}.mlp.down_proj");
+            let mlp = if w.linear_precision == crate::LinearPrecision::Int8 {
+                // The INT8 product can pair the two halves before writing them to memory.
+                w.linear(&w.linear_swiglu(&normalized, &gate_up)?, &down)?
+            } else {
+                w.linear_gated(&w.linear(&normalized, &gate_up)?, &down)?
+            };
+            hidden = hidden.add(&mlp)?;
             if let Some(pass) = &mut pass {
                 pass.leave();
             }

@@ -154,13 +154,15 @@ private final class Context {
             return (state, threads, target.width)
         case "rotate_pack_linear_input":
             guard bytes == 3 * MemoryLayout<UInt32>.stride,
-                  words[0] > 2048, words[0] <= 16384, words[1] == 1, words[2] == 0
+                  words[0] > 2048, words[0] <= 32768, words[1] == 1, words[2] == 0
             else {
                 return nil
             }
-            let wide = words[0] > 8192
-            let width = wide ? 1024 : 512
-            let name = wide ? "rotate_pack_linear_input_int8_wide" : "rotate_pack_linear_input_int8"
+            let (name, width) = switch words[0] {
+            case ...8192: ("rotate_pack_linear_input_int8", 512)
+            case ...16384: ("rotate_pack_linear_input_int8_wide", 1024)
+            default: ("rotate_pack_linear_input_int8_32k", 1024)
+            }
             guard let state = optionalPipeline(name),
                   state.threadExecutionWidth == 32,
                   state.maxTotalThreadsPerThreadgroup >= width
