@@ -777,11 +777,15 @@ mod tests {
     }
 
     #[test]
-    fn vsa_breaks_ties_in_tile_order_across_the_simd_cutoff() {
+    fn vsa_breaks_ties_in_tile_order_across_the_simd_cutoffs() {
         let device = Device::new().unwrap();
         let prefix_tiles = 3;
         let kept = 35;
-        for video_tiles in [255, 256, 257] {
+        for (video_tiles, offset) in [128, 256, 512, 1024]
+            .into_iter()
+            .flat_map(|n| [n - 1, n, n + 1])
+            .flat_map(|tiles| [(tiles, 0.), (tiles, -1.)])
+        {
             let tiles = prefix_tiles + video_tiles;
             let pass = SparsePass::new(
                 &device,
@@ -795,10 +799,16 @@ mod tests {
             .unwrap();
             // The last video tile wins outright. The tie for the remaining places spans lanes.
             let q = Array::from_f32(&device, tiles, HEAD, &vec![1.; tiles * HEAD]).unwrap();
-            let mut key = vec![0.; tiles * HEAD];
-            key[(tiles - 1) * HEAD] = 1.;
-            let k = Array::from_f32(&device, tiles, HEAD, &key).unwrap();
-            let inputs = AttentionInputs::from_arrays(&q, &k, &k, 1, false).unwrap();
+            let mut data = vec![0.; tiles * HEAD];
+            data[(tiles - 1) * HEAD] = 1.;
+            let v = Array::from_f32(&device, tiles, HEAD, &data).unwrap();
+            // Shifting every score equally keeps both softmaxes unchanged while
+            // moving the tie to the negative part of the ordered key space.
+            for key in data.as_chunks_mut::<HEAD>().0 {
+                key[0] += offset;
+            }
+            let k = Array::from_f32(&device, tiles, HEAD, &data).unwrap();
+            let inputs = AttentionInputs::from_arrays(&q, &k, &v, 1, false).unwrap();
             let out = pass.attend(&inputs, Some(&q)).unwrap().to_f32().unwrap();
 
             let counts = pass.counts.to_bytes().unwrap();
