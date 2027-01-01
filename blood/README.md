@@ -12,7 +12,8 @@ build the graph.
 
 Use [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), as pinned in
 [workspace.blood](workspace.blood). Run from the repository root on an Apple silicon Mac
-with Metal tensor operations and Xcode.
+with Metal tensor operations and Xcode. For Arm64 builds on macOS and Linux, use
+Apple Clang 17 or later, or upstream Clang 18 or later.
 
 ```sh
 export BLOOD=/path/to/blood-0.0.30/blood
