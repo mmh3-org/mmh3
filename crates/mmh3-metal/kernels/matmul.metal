@@ -800,6 +800,24 @@ void lora_up(thread fragment_float (&result)[PRODUCT_FRAGMENT_ROWS][PRODUCT_FRAG
     }
 }
 
+// A lane may share its last tile with a group shifted back from the edge.
+// Pack only consecutive columns it owns. A partial row stride need not align to float4.
+inline void store_product(device float *c, size_t dest, int column, int own_col, int N,
+                          bool accumulate, bool whole, float4 values) {
+    if constexpr (!FRAGMENT_PAIRS) {
+        if (whole || (column >= own_col && column + 3 < N)) {
+            auto dst = reinterpret_cast<device packed_float4 *>(c + dest);
+            *dst = accumulate ? float4(*dst) + values : values;
+            return;
+        }
+    }
+    _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
+        const int offset = fragment_column(j);
+        if (column + offset >= own_col && column + offset < N)
+            c[dest + offset] = accumulate ? c[dest + offset] + values[j] : values[j];
+    }
+}
+
 // With INSIDE, the product of at least PRODUCT_GROUP_ROWS rows and PRODUCT_GROUP_COLS weights and
 // a depth of whole PRODUCT_DEPTHs. A group whose outputs run past the last row or column moves back
 // until they end there and writes only those of its own outputs it did not move over, so it reads
@@ -904,20 +922,22 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
         else
             lora_up<true>(result, mid, up, rank, row, weight_col, rows, cols, at, weight_step);
     }
+    const bool whole_columns = INSIDE && col == own_col;
     if (flags & SWIGLU) {
         // A group's two fragments of columns are 16 gate outputs and their 16 up outputs.
         static_assert(PRODUCT_FRAGMENT_COLS == 2, "a group holds one gate and one up fragment");
         _Pragma("clang loop unroll(full)") for (short m = 0; m < PRODUCT_FRAGMENT_ROWS; ++m) {
             _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
                 const int r = row + m * FRAGMENT + at.y + i * 8;
+                if (r < own_row || r >= M)
+                    continue;
+                float4 values;
                 _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
-                    const int column = col + at.x + fragment_column(j);
-                    if (r >= own_row && r < M && column >= own_col && column < N) {
-                        const float gate = result[m][0][i * 4 + j], up = result[m][1][i * 4 + j];
-                        c[r * (N / 2) + col / 2 + at.x + fragment_column(j)] =
-                            gate / (1 + exp(-gate)) * up;
-                    }
+                    const float gate = result[m][0][i * 4 + j], up = result[m][1][i * 4 + j];
+                    values[j] = gate / (1 + exp(-gate)) * up;
                 }
+                store_product(c, size_t(r) * (N / 2) + col / 2 + at.x, col + at.x, own_col, N,
+                              false, whole_columns, values);
             }
         }
         return;
@@ -926,13 +946,14 @@ void int8_product(device int8_t *a, device int8_t *b, device float *c, device co
         _Pragma("clang loop unroll(full)") for (short n = 0; n < PRODUCT_FRAGMENT_COLS; ++n) {
             _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
                 const int r = row + m * FRAGMENT + at.y + i * 8;
-                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
-                    const int column = col + n * FRAGMENT + at.x + fragment_column(j);
-                    if (r >= own_row && r < M && column >= own_col && column < N) {
-                        const float value = result[m][n][i * 4 + j];
-                        c[r * N + column] = flags & ACCUMULATE ? c[r * N + column] + value : value;
-                    }
-                }
+                if (r < own_row || r >= M)
+                    continue;
+                float4 values;
+                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) values[j] =
+                    result[m][n][i * 4 + j];
+                const int column = col + n * FRAGMENT + at.x;
+                store_product(c, size_t(r) * N + column, column, own_col, N,
+                              (flags & ACCUMULATE) != 0, whole_columns, values);
             }
         }
     }
