@@ -4,6 +4,7 @@ use crate::{
     models::{DitFiles, option_path},
 };
 use mmh3_core::dit::veda::{VEDA_PREDICTOR_FILE, VedaPredictor};
+use mmh3_core::safetensors::SafeTensors;
 use mmh3_metal::{AttentionPrecision, LinearPrecision, dit::MetalDit};
 use std::{collections::HashMap, error::Error, path::Path};
 
@@ -124,6 +125,29 @@ pub(crate) fn step_precision(
     Ok((linear, attention))
 }
 
+pub(crate) fn open_veda(
+    options: &HashMap<&str, &str>,
+) -> Result<Option<SafeTensors>, Box<dyn Error>> {
+    if options.get("attention") != Some(&"veda") {
+        return Ok(None);
+    }
+    let path = option_path(options, "veda-predictor", VEDA_PREDICTOR_FILE)?;
+    Ok(Some(SafeTensors::open(Path::new(&path))?))
+}
+
+pub(crate) fn install_veda(dit: &mut MetalDit, file: &SafeTensors) -> Result<(), Box<dyn Error>> {
+    let path = file.path().display();
+    let predictor =
+        VedaPredictor::from_safetensors(file).map_err(|error| format!("{path}: {error}"))?;
+    file.check_open_version()?;
+    dit.set_veda_predictor(&predictor)?;
+    println!(
+        "loaded the Veda predictor {path}, trained to keep {} of the video tiles",
+        predictor.keep_ratio
+    );
+    Ok(())
+}
+
 pub fn load_dit(
     options: &HashMap<&str, &str>,
     name: &str,
@@ -137,6 +161,12 @@ pub(crate) fn load_dit_from(
     files: &DitFiles,
 ) -> Result<MetalDit, Box<dyn Error>> {
     let (precision, attention) = step_precision(options)?;
+    if crate::generation::keeps_models() {
+        // A local fallback can follow a server request whose DiT still occupies this device.
+        crate::resident::Table::new(crate::resident::current_device())
+            .borrow()
+            .take_dit();
+    }
     let path = files.base.path().display();
     let started = std::time::Instant::now();
     let mut dit = if options.get("dit-weights") == Some(&"int4") {
@@ -158,14 +188,8 @@ pub(crate) fn load_dit_from(
         let count = dit.add_lora(file, 1.0)?;
         println!("applied {patch} to {count} layers and tensors");
     }
-    if options.get("attention") == Some(&"veda") {
-        let path = option_path(options, "veda-predictor", VEDA_PREDICTOR_FILE)?;
-        let predictor = VedaPredictor::open(Path::new(&path))?;
-        dit.set_veda_predictor(&predictor)?;
-        println!(
-            "loaded the Veda predictor {path}, trained to keep {} of the video tiles",
-            predictor.keep_ratio
-        );
+    if let Some(veda) = open_veda(options)? {
+        install_veda(&mut dit, &veda)?;
     }
     if let Some(file) = &files.lora {
         let path = file.path().display();

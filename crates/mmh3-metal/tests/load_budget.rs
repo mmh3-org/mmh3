@@ -106,6 +106,22 @@ fn load_adapter() {
     assert_eq!(dit.add_lora(&lora, 0.5).unwrap(), 1);
     assert_eq!(allocated_bytes(), limit);
     set_allocation_limit(0);
+    drop(dit);
+
+    let mut streamed = MetalDit::load_fitting(&file, "weight.").unwrap();
+    let initial = allocated_bytes();
+    streamed.prepare_worker(32, &mut || false).unwrap();
+    let full = allocated_bytes();
+    assert!(full > initial);
+    set_allocation_limit(full);
+    assert_eq!(streamed.add_lora(&lora, 0.5).unwrap(), 1);
+    assert_eq!(
+        allocated_bytes(),
+        initial + bytes * rank * (inputs + outputs)
+    );
+    set_allocation_limit(0);
+    streamed.prepare_worker(32, &mut || false).unwrap();
+    assert_eq!(allocated_bytes(), limit);
 }
 
 fn load_encoder() {

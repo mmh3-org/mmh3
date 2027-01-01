@@ -72,18 +72,25 @@ pub(crate) fn picture_decoder_key(file: &SafeTensors) -> VideoDecoderKey {
 /// of these compare, and whether it was merged into the weights or kept beside them.
 pub type AdapterKey = (u64, u32, u8);
 
-/// What a kept DiT is: the checkpoint it was read from, and the adapters applied to it in the
-/// order they were applied, since they do not commute.
+/// What a kept DiT is: the checkpoint it was read from, the adapters applied to it in the order
+/// they were applied, since they do not commute, and on Metal the Veda predictor it carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DitKey {
     pub checkpoint: u64,
     pub adapters: Vec<AdapterKey>,
+    #[cfg(feature = "metal")]
+    pub predictor: Option<u64>,
 }
 
 impl DitKey {
     /// Whether a DiT kept under `kept` becomes this one by taking the rest of its adapters:
-    /// adapters only ever add, so it is the same checkpoint and its adapters begin these.
+    /// adapters only ever add, so it is the same checkpoint, the same predictor and its adapters
+    /// begin these.
     pub fn builds_on(&self, kept: &DitKey) -> bool {
+        #[cfg(feature = "metal")]
+        if self.predictor != kept.predictor {
+            return false;
+        }
         self.checkpoint == kept.checkpoint && self.adapters.starts_with(&kept.adapters)
     }
 }
@@ -101,6 +108,8 @@ pub(crate) fn dit_key(
             .iter()
             .map(|(_, adapter)| (adapter.digest, adapter.strength.to_bits(), adapter.mode))
             .collect(),
+        #[cfg(feature = "metal")]
+        predictor: None,
     };
     Ok((key, adapters))
 }
@@ -1061,11 +1070,18 @@ impl Table {
     ) -> Result<(Dit, DitKey), Box<dyn Error>> {
         #[cfg(feature = "metal")]
         let (linear, attention) = crate::metal::step_precision(options)?;
+        #[cfg(feature = "metal")]
+        let veda = crate::metal::open_veda(options)?;
         #[cfg(feature = "cuda")]
         let attention = crate::models::cuda_attention_precision(options)?;
         let file = &files.base;
         let path = file.path().display();
         let (key, adapters) = dit_key(files, options)?;
+        #[cfg(feature = "metal")]
+        let key = DitKey {
+            predictor: veda.as_ref().map(SafeTensors::local_identity),
+            ..key
+        };
         let mut models = self.borrow();
         // Adapters only ever add, so a kept DiT whose adapters begin this run's takes the rest.
         let (mut dit, applied) = match models.take_dit() {
@@ -1077,7 +1093,13 @@ impl Table {
                 let dit =
                     models.read_fitting(|| Dit::load(file, ""), || Dit::load_fitting(file, ""))?;
                 #[cfg(feature = "metal")]
-                let dit = models.read(|| Dit::load_fitting(file, ""))?;
+                let dit = {
+                    let mut dit = models.read(|| Dit::load_fitting(file, ""))?;
+                    if let Some(predictor) = &veda {
+                        models.read(|| crate::metal::install_veda(&mut dit, predictor))?;
+                    }
+                    dit
+                };
                 println!("loaded {path} in {:.1} s", started.elapsed().as_secs_f64());
                 (dit, 0)
             }
@@ -1366,6 +1388,7 @@ mod tests {
         let key = DitKey {
             checkpoint: crate::worker::digest(&file),
             adapters: Vec::new(),
+            predictor: None,
         };
         let mut models = Models::new(0);
         models.keep_dit(key.clone(), Dit::load_resident(&file, "weight.").unwrap());
@@ -1441,6 +1464,44 @@ mod tests {
             .set_modified(previous + std::time::Duration::from_secs(1))
             .unwrap();
         assert_ne!(second.1, key(&open()).1);
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn a_kept_predictor_must_still_name_the_same_file_version() {
+        use super::DitKey;
+        use mmh3_core::safetensors::write_f32;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("predictor.safetensors");
+        write_f32(&path, &[("x", &[1], &[1.0])], &[]).unwrap();
+        let options = HashMap::from([
+            ("attention", "veda"),
+            ("veda-predictor", path.to_str().unwrap()),
+        ]);
+        let key = |args: &HashMap<&str, &str>| DitKey {
+            checkpoint: 1,
+            adapters: vec![(2, 1.0_f32.to_bits(), 0)],
+            predictor: crate::metal::open_veda(args)
+                .unwrap()
+                .map(|p| p.local_identity()),
+        };
+        let kept = key(&options);
+        let plain = key(&HashMap::new());
+        assert!(key(&options).builds_on(&kept));
+        assert!(!kept.builds_on(&plain));
+        assert!(!plain.builds_on(&kept));
+        let mut extended = kept.clone();
+        extended.adapters.push((42, 1.0_f32.to_bits(), 0));
+        assert!(extended.builds_on(&kept));
+        assert!(!kept.builds_on(&extended));
+        let next = temp.path().join("next.safetensors");
+        write_f32(&next, &[("x", &[1], &[2.0])], &[]).unwrap();
+        std::fs::rename(next, &path).unwrap();
+        assert!(!extended.builds_on(&key(&options)));
+        assert!(!key(&options).builds_on(&kept));
+        std::fs::remove_file(&path).unwrap();
+        assert!(crate::metal::open_veda(&options).is_err());
     }
 
     use super::{DEVICES, Table, cards, device_count, kept, shared};

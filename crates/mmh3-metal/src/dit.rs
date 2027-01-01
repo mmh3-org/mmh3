@@ -485,6 +485,9 @@ impl MetalDit {
     /// tensors replaced or added.
     pub fn add_lora(&mut self, file: &SafeTensors, strength: f32) -> Result<usize> {
         const PREFIX: &str = "diffusion_model.";
+        if let Some(stream) = &mut self.stream {
+            stream.get_mut().before_adapter(&self.weights);
+        }
         let mut replaced = 0;
         for info in file.tensors() {
             // A DWD adapter shares a checkpoint with its pixel refiner, loaded after sampling.
@@ -504,9 +507,7 @@ impl MetalDit {
             match (&mut self.stream, Self::unit_index(&self.config, name)) {
                 (Some(stream), Some(unit)) => {
                     self.weights.replace_absent(name, info)?;
-                    stream
-                        .get_mut()
-                        .insert(&self.weights, unit, name, file, info);
+                    stream.get_mut().insert(unit, name, file, info);
                 }
                 _ => self.weights.replace(name, file, info)?,
             }
