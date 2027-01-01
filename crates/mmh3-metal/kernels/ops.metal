@@ -1318,8 +1318,9 @@ float weighted_values(threadgroup const float *weights, device const float *valu
                       threadgroup float *halves, uint tid) {
     const uint d = tid % SPARSE_HEAD;
     float sum = 0;
-    for (uint t = tid / SPARSE_HEAD; t < tiles; t += 2)
+    _Pragma("clang loop unroll_count(4)") for (uint t = tid / SPARSE_HEAD; t < tiles; t += 2) {
         sum += weights[t] * values[t * SPARSE_HEAD + d];
+    }
     if (tid >= SPARSE_HEAD)
         halves[d] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
