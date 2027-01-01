@@ -439,9 +439,14 @@ impl MetalTextEncoder {
             let attended = self.attend(&mut prefix, layer, &p, &qkv, &angles)?;
             hidden = hidden.add(&w.linear(&attended, &format!("{p}.self_attn.o_proj"))?)?;
             let normalized = w.norm(&hidden, &format!("{p}.post_attention_layernorm"), NORM_EPS)?;
-            // The gate and up halves from one product, gated as the down projection packs them.
-            let gate_up = w.linear(&normalized, &format!("{p}.mlp.gate_up_proj"))?;
-            hidden = hidden.add(&w.linear_gated(&gate_up, &format!("{p}.mlp.down_proj"))?)?;
+            let gate_up = format!("{p}.mlp.gate_up_proj");
+            let down = format!("{p}.mlp.down_proj");
+            // The full gate/up width determines when the down projection falls back to FP32.
+            let mlp = match w.fused_swiglu(&normalized, &gate_up)? {
+                Some(gated) => w.linear(&gated, &down)?,
+                None => w.linear_gated(&w.linear(&normalized, &gate_up)?, &down)?,
+            };
+            hidden = hidden.add(&mlp)?;
             if let Some(pass) = &mut pass {
                 pass.leave();
             }
