@@ -79,6 +79,7 @@ def translate(source):
         "as_type<float>": "__uint_as_float",
         "as_type<uint>": "__float_as_uint",
         ' _Pragma("clang loop unroll(full)")': "",
+        ' _Pragma("clang loop unroll_count(4)")': "",
         "precise::": "",
         "abs(": "fabsf(",
         "float2(": "make_float2(",
