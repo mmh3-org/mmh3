@@ -3988,15 +3988,24 @@ mod tests {
             return;
         }
 
-        // A single 127 keeps each row's input scale at one. All gate values are
-        // large enough for 1 + exp(-gate) to round to one, and all products fit in 24 bits.
-        let (rows, cols) = (129, 256);
+        check_edges(&device, 129, 256, &[]);
+        for rows in [1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64] {
+            check_edges(&device, rows, 512, &[(255, -1.0), (256, 2.0), (511, 1.0)]);
+        }
+    }
+
+    fn check_edges(device: &Device, rows: usize, cols: usize, edges: &[(usize, f32)]) {
+        // The 127 fixes the row scale at one. The signed markers distinguish the ends of
+        // two depths. Even the smallest gate saturates and its product fits in 24 bits.
         let mut input = vec![0.0; rows * cols];
         for r in 0..rows {
             input[r * cols + r] = 127.0;
+            for &(c, value) in edges {
+                input[r * cols + c] = value;
+            }
         }
-        let x = Array::from_f32(&device, rows, cols, &input).unwrap();
-        let weight = |n: usize, r: usize| (1 + (n * 7 + r * 11) % 31) as u8;
+        let x = Array::from_f32(device, rows, cols, &input).unwrap();
+        let weight = |n: usize, r: usize| (1 + (n * 7 + r * (11 + n)) % 541 % 31) as u8;
         for (outputs, add, halves) in [
             (160, false, false),
             (160, true, false),
@@ -4010,7 +4019,7 @@ mod tests {
             let w = device.alloc(bytes.len(), Some(&bytes)).unwrap();
             let finish = Finish {
                 addend: add.then(|| {
-                    Array::from_f32(&device, rows, width, &vec![1.0; rows * width]).unwrap()
+                    Array::from_f32(device, rows, width, &vec![1.0; rows * width]).unwrap()
                 }),
                 swiglu: halves.then_some(SwiGlu::Halves),
                 ..Default::default()
@@ -4023,7 +4032,10 @@ mod tests {
             assert_eq!(result.len(), rows * width);
             for (i, &actual) in result.iter().enumerate() {
                 let (r, n) = (i / width, i % width);
-                let product = |j| 127.0 * f32::from(weight(j, r));
+                let product = |j| {
+                    let at = |k| f32::from(weight(j, k));
+                    127.0 * at(r) + edges.iter().map(|&(k, v)| v * at(k)).sum::<f32>()
+                };
                 let expected = if halves {
                     product(n) * product(n + width)
                 } else {
@@ -4031,7 +4043,7 @@ mod tests {
                 };
                 assert_eq!(
                     actual, expected,
-                    "{outputs} outputs, add={add}, halves={halves}, [{r}, {n}]"
+                    "{rows} rows, {outputs} outputs, add={add}, halves={halves}, [{r}, {n}]"
                 );
             }
         }
