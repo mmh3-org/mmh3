@@ -985,9 +985,14 @@ mod tests {
                         keyframes.len()
                     );
                 }
-                let pairs = pass.pairs.get() as f64;
+                let pairs: usize = plan
+                    .head_shape
+                    .iter()
+                    .flatten()
+                    .map(|&shape| tilings[shape].as_ref().unwrap().video_tiles.pow(2))
+                    .sum();
                 let fraction = pass.kept_fraction().unwrap().unwrap();
-                assert_eq!((fraction * pairs).round() as usize, kept);
+                assert_eq!(fraction, kept as f64 / pairs as f64);
                 assert!(
                     fraction < 0.9,
                     "kept {fraction} of the tiles, which tests little"
