@@ -628,9 +628,7 @@ fn write_checkpoint(tensors: &[Stored], metadata: &[(&str, &str)]) -> Checkpoint
     }
 }
 
-#[test]
-fn a_direct_veda_read_matches_an_owned_predictor_after_the_file_is_gone() {
-    use mmh3_core::dit::{sparse::SparseAttention, veda::VedaPredictor};
+fn veda_checkpoint() -> Checkpoint {
     use mmh3_core::safetensors::DType;
 
     let mut tensors = Vec::new();
@@ -661,7 +659,7 @@ fn a_direct_veda_read_matches_an_owned_predictor_after_the_file_is_gone() {
                 .collect(),
         });
     }
-    let checkpoint = write_checkpoint(
+    write_checkpoint(
         &tensors,
         &[
             ("format", "miowtion-veda-predictor-v1"),
@@ -675,7 +673,14 @@ fn a_direct_veda_read_matches_an_owned_predictor_after_the_file_is_gone() {
                 r#"{"test":{"grid":[7,8,12],"shapes":["4x4x8","2x8x8"],"head_shape":[[0,1],[1,0]]}}"#,
             ),
         ],
-    );
+    )
+}
+
+#[test]
+fn a_direct_veda_read_matches_an_owned_predictor_after_the_file_is_gone() {
+    use mmh3_core::dit::{sparse::SparseAttention, veda::VedaPredictor};
+
+    let checkpoint = veda_checkpoint();
     let file = SafeTensors::open(Path::new(FIXTURE)).unwrap();
     let mut inputs = video_inputs(&file);
     inputs.video.shape[2] *= 4;
@@ -966,6 +971,7 @@ fn packed_image_steps_match_both_seeds_at_each_attention_precision() {
     }
     let checkpoint = packed_image_checkpoint();
     let mut dit = MetalDit::load_fitting(&checkpoint.file, "").unwrap();
+    dit.load_veda_predictor(&veda_checkpoint().file).unwrap();
     let mut pair = [image_inputs(0.75), image_inputs(0.75)];
     pair[1].video.data.reverse();
     for linear in [LinearPrecision::Int8, LinearPrecision::Fp16] {
@@ -982,6 +988,10 @@ fn packed_image_steps_match_both_seeds_at_each_attention_precision() {
                 None,
                 Some(SparseMethod::Sol { tau: 1.3 }),
                 Some(SparseMethod::Vsa { sparsity: 0.5 }),
+                Some(SparseMethod::Veda {
+                    sparsity: 0.5,
+                    reference_sparsity: 0.0,
+                }),
             ] {
                 let sparse = method.map(|method| SparseAttention {
                     method,

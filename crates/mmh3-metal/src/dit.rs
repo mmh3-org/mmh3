@@ -1298,11 +1298,7 @@ impl MetalDit {
                         || packed("attn.to_gate_compress"))
             })
         };
-        if count > 1
-            && (matches!(method, Some(SparseMethod::Veda { .. }))
-                || layout.len() > self.max_projection_rows() / count
-                || !packed())
-        {
+        if count > 1 && (layout.len() > self.max_projection_rows() / count || !packed()) {
             return batch
                 .iter()
                 .map(|item| self.forward_inner(item, capture, sparse, text, None, pass))
@@ -1367,17 +1363,18 @@ impl MetalDit {
                         "Veda attention needs a predictor, which the DiT does not have".into(),
                     )
                 })?;
-                Some(VedaPass::new(
+                Some(VedaPass::windows(
                     weights,
                     &layout,
                     sparsity,
                     reference_sparsity,
+                    count,
                 )?)
             }
             _ => None,
         };
         let block_attention = |layer: usize| {
-            if count > 1 && sparse.is_none() {
+            if count > 1 && sparse.is_none() && veda.is_none() {
                 return Some(BlockAttention::Windows(count));
             }
             sparse
@@ -1726,7 +1723,7 @@ impl MetalDit {
                     video,
                     audio,
                     routed_fraction: match &veda {
-                        Some(veda) => veda.kept_fraction()?,
+                        Some(veda) => veda.window_kept_fraction(index)?,
                         None => sparse
                             .as_ref()
                             .map(|pass| pass.window_routed_fraction(index))

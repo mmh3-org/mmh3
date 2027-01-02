@@ -184,9 +184,10 @@ target/release/mmh3 generate --models models --prompt 'A boat drifts past a jett
 
 `--batch-size` defaults to 2. Each seed has its own random stream, including the fresh
 noise after a draft. The group shares one refined prompt. With packed INT8 weights the
-linear layers can process several seeds together for dense attention, Sol-Attn and VSA.
-Each seed routes and attends only to its own rows. Veda runs one seed at a time. Products
-that use MPS also stay separate because changing matrix sizes can change how MPS rounds a sum.
+linear layers can process several seeds together for dense attention, Sol-Attn, VSA and Veda.
+Each seed routes and attends only to its own rows. Veda reuses the same scratch space for
+each seed's predictor and attention. Products that use MPS stay separate because changing
+matrix sizes can change how MPS rounds a sum.
 A final group may be smaller. The model can also reduce a group to fit the estimated
 working memory for the full canvas. Other applications can still cause paging. Use
 `--batch-size 1` to process one seed at a time while still reusing the prompt and weights.
