@@ -16,6 +16,36 @@ private func pooled(_ change: Int) {
 
 private typealias GridSplit = (parts: Int, logicalWidth: Int)
 
+// A short projection has few row tiles. On M5 Max, four SIMD groups on a square tile
+// keep more matrix units busy. With large weights, reloading them for each row tile
+// costs more than this saves.
+private func smallProductTile(_ key: String, _ p: UnsafePointer<UInt32>, _ groups: Int) -> Int? {
+    // Only the output scales and optional bias are allowed in the finish.
+    guard p[3] == 1 || p[3] == 3, p[4] == 0, p[5] == 4 else {
+        return nil
+    }
+    let rows = Int(p[0])
+    let outputs = Int(p[1])
+    let depth = Int(p[2])
+    guard (1 ... 128).contains(rows), (4096 ... 10240).contains(outputs), depth >= 4096,
+          outputs % 64 == 0, depth % 256 == 0, outputs * depth <= 128 << 20
+    else {
+        return nil
+    }
+    if rows < 64 {
+        guard key == "mpp_int8_short", groups == (outputs + 255) / 256, outputs <= 2 * depth else {
+            return nil
+        }
+        return rows <= 32 || outputs <= 5120 ? 32 : 64
+    }
+    guard key == "mpp_int8_inside", groups == (outputs + 127) / 128,
+          outputs <= 5120, outputs < depth
+    else {
+        return nil
+    }
+    return 64
+}
+
 // One context serves every thread of the process, one thread at a time: its lock is taken for the
 // whole of every call that touches it, since its queue, its pipelines and its batch are one of
 // each. Command buffers retain their inputs until completion. Host reads and foreign-queue exports
@@ -84,11 +114,11 @@ private final class Context {
         name = strdup(device.name)!
     }
 
-    func optionalPipeline(_ name: String) -> MTLComputePipelineState? {
+    func optionalPipeline(_ name: String, in source: MTLLibrary? = nil) -> MTLComputePipelineState? {
         if let cached = optionalPipelines[name] {
             return cached
         }
-        guard let function = library.makeFunction(name: name) else {
+        guard let function = (source ?? library).makeFunction(name: name) else {
             optionalPipelines[name] = .some(nil)
             return nil
         }
@@ -111,6 +141,23 @@ private final class Context {
         }
         let words = parameters.assumingMemoryBound(to: UInt32.self)
         switch key {
+        case "mpp_int8_short", "mpp_int8_inside":
+            guard #available(macOS 26.0, *), fragments.int8Depth32,
+                  bytes == 6 * MemoryLayout<UInt32>.stride,
+                  let tile = smallProductTile(key, words, threads),
+                  let source = try? tensorKernels()
+            else {
+                return nil
+            }
+            let name = tile == 32 ? "mpp_int8_32x32" : "mpp_int8_64x64"
+            guard let state = optionalPipeline(name, in: source),
+                  state.threadExecutionWidth == 32, state.maxTotalThreadsPerThreadgroup >= 128
+            else {
+                return nil
+            }
+            let rows = Int(words[0])
+            let outputs = Int(words[1])
+            return (state, ((rows + tile - 1) / tile) * (outputs / tile), 128)
         case "attention_inputs":
             guard bytes >= 8 * MemoryLayout<UInt32>.stride else {
                 return nil

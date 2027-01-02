@@ -3746,6 +3746,67 @@ mod tests {
     }
 
     #[test]
+    fn short_scaled_products_preserve_rows_and_output_scales() {
+        let device = Device::new().unwrap();
+        if !device.supports_tensor_ops() {
+            return;
+        }
+
+        for (cols, outputs) in [(4352, 4096), (4096, 5184)] {
+            let mut weights = vec![0u8; outputs * cols];
+            let mut scales = vec![0.0; outputs];
+            let mut bias = vec![0.0; outputs];
+            for (n, row) in weights.chunks_exact_mut(cols).enumerate() {
+                for (r, w) in row[..129].iter_mut().enumerate() {
+                    *w = (17 * r + 29 * n) as u8;
+                }
+                row[cols - 1] = (n / 256) as u8;
+                scales[n] = (1 + n % 5) as f32 / 8.0;
+                bias[n] = n as f32 / 4.0;
+            }
+            let weight = device.alloc(weights.len(), Some(&weights)).unwrap();
+            let scale = Array::from_f32(&device, 1, outputs, &scales).unwrap();
+            let offset = Array::from_f32(&device, 1, outputs, &bias).unwrap();
+
+            // A power-of-two scale keeps the expected values exact, including the final depth.
+            for rows in [1, 32, 33, 63, 64, 65, 127, 128, 129] {
+                let mut input = vec![0.0; rows * cols];
+                let row_scale = |r: usize| if r.is_multiple_of(2) { 0.5 } else { 1.0 };
+                for (r, row) in input.chunks_exact_mut(cols).enumerate() {
+                    row[r] = 127.0 * row_scale(r);
+                    row[cols - 1] = -3.0 * row_scale(r);
+                }
+                let x = Array::from_f32(&device, rows, cols, &input).unwrap();
+                let add_bias = !rows.is_multiple_of(2);
+                let finish = Finish {
+                    scales: Some(&scale),
+                    bias: add_bias.then_some(&offset),
+                    ..Default::default()
+                };
+                let actual = x
+                    .linear_int8(&weight, outputs, LinearPrecision::Int8, finish)
+                    .unwrap()
+                    .to_f32()
+                    .unwrap();
+                for (r, row) in actual.chunks_exact(outputs).enumerate() {
+                    for (n, w) in weights.chunks_exact(cols).enumerate() {
+                        let sum = 127 * i32::from(w[r] as i8) - 3 * i32::from(w[cols - 1] as i8);
+                        let mut expected = sum as f32 * row_scale(r) * scales[n];
+                        if add_bias {
+                            expected += bias[n];
+                        }
+                        assert_eq!(
+                            row[n].to_bits(),
+                            expected.to_bits(),
+                            "row {r}/{rows}, output {n}/{outputs}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn full_int8_depths_accumulate_the_right_columns() {
         let device = Device::new().unwrap();
         if !device.supports_tensor_ops() {
