@@ -452,10 +452,9 @@ impl MetalVideoDecoder {
             )
         };
         let attend = |inputs: AttentionInputs, p: &str| -> Result<Array> {
-            linear(
-                &inputs.attend()?.reshape(tokens * tiles, self.dim)?,
-                &format!("{p}.attn.to_out"),
-            )
+            let attended = inputs.attend()?.reshape(tokens * tiles, self.dim)?;
+            drop(inputs);
+            linear(&attended, &format!("{p}.attn.to_out"))
         };
 
         // One pass takes the residual's update, the norm and the packing of the next product's
@@ -494,7 +493,10 @@ impl MetalVideoDecoder {
             for i in 0..self.layers {
                 let p = format!("decoder.transformer_blocks.{i}");
                 let (updated, normed, packed) = x.add_norm_pack(
-                    pending.as_ref().map(|(delta, scale)| (delta, scale, 0)),
+                    pending
+                        .take()
+                        .as_ref()
+                        .map(|(delta, scale)| (delta, scale, 0)),
                     &w.vector(&format!("{p}.norm1.weight"))?,
                     1e-5,
                     (&zeros, &rows, 0, 0),
@@ -526,6 +528,7 @@ impl MetalVideoDecoder {
                     },
                     None => inputs(&w.linear_prepacked(&packed, normed.as_ref(), &name)?)?,
                 };
+                drop((packed, normed));
                 let attended = attend(qkv, &p)?;
                 let (updated, normed, packed) = x.add_norm_pack(
                     Some((&attended, &w.vector(&format!("{p}.scale1"))?, 0)),
@@ -535,6 +538,7 @@ impl MetalVideoDecoder {
                     w.linear_precision,
                     w.adapter_reads_rows(&format!("{p}.ff.w1")),
                 )?;
+                drop(attended);
                 x = updated.expect("a pass given a delta updates the residual");
                 let gated =
                     w.linear_swiglu_prepacked(&packed, normed.as_ref(), &format!("{p}.ff.w1"))?;
