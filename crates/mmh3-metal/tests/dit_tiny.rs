@@ -676,16 +676,20 @@ fn veda_checkpoint() -> Checkpoint {
     )
 }
 
+fn span_veda_tiles(mut inputs: DitInputs) -> DitInputs {
+    inputs.video.shape[2] *= 4;
+    inputs.video.shape[3] *= 4;
+    inputs.video.data = inputs.video.data.repeat(16);
+    inputs
+}
+
 #[test]
 fn a_direct_veda_read_matches_an_owned_predictor_after_the_file_is_gone() {
     use mmh3_core::dit::{sparse::SparseAttention, veda::VedaPredictor};
 
     let checkpoint = veda_checkpoint();
     let file = SafeTensors::open(Path::new(FIXTURE)).unwrap();
-    let mut inputs = video_inputs(&file);
-    inputs.video.shape[2] *= 4;
-    inputs.video.shape[3] *= 4;
-    inputs.video.data = inputs.video.data.repeat(16);
+    let inputs = span_veda_tiles(video_inputs(&file));
     let method = SparseAttention::veda(0.75, 0.75);
     let mut dit = MetalDit::load(&file, "weight.").unwrap();
     let owned = VedaPredictor::from_safetensors(&checkpoint.file).unwrap();
@@ -972,8 +976,13 @@ fn packed_image_steps_match_both_seeds_at_each_attention_precision() {
     let checkpoint = packed_image_checkpoint();
     let mut dit = MetalDit::load_fitting(&checkpoint.file, "").unwrap();
     dit.load_veda_predictor(&veda_checkpoint().file).unwrap();
-    let mut pair = [image_inputs(0.75), image_inputs(0.75)];
-    pair[1].video.data.reverse();
+    let pictures = || {
+        let mut inputs = [image_inputs(0.75), image_inputs(0.75)];
+        inputs[1].video.data.reverse();
+        inputs
+    };
+    let pair = pictures();
+    let tiled = pictures().map(span_veda_tiles);
     for linear in [LinearPrecision::Int8, LinearPrecision::Fp16] {
         dit.set_linear_precision(linear).unwrap();
         for attention in [
@@ -998,11 +1007,17 @@ fn packed_image_steps_match_both_seeds_at_each_attention_precision() {
                     min_tokens: 0,
                     start_fraction: 0.0,
                 });
+                let veda = matches!(method, Some(SparseMethod::Veda { .. }));
+                let seeds = if veda { &tiled } else { &pair };
                 let results = prepared
-                    .forward_batch(&pair, sparse.as_ref(), false)
+                    .forward_batch(seeds, sparse.as_ref(), false)
                     .unwrap();
+                assert_eq!(results.len(), seeds.len());
                 assert_ne!(results[0].0.video, results[1].0.video);
-                for ((out, _), input) in results.iter().zip(&pair) {
+                for ((out, _), input) in results.iter().zip(seeds) {
+                    if veda {
+                        assert!(out.routed_fraction.is_some_and(|v| v > 0.0 && v < 1.0));
+                    }
                     let alone = prepared.forward(input, &[], sparse.as_ref()).unwrap();
                     assert_eq!(
                         out.video, alone.video,

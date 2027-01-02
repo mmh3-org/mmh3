@@ -251,6 +251,11 @@ struct Copies {
     quantized: Option<[Buffer; 3]>,
 }
 
+struct Window {
+    kept: Buffer,
+    pairs: std::cell::Cell<usize>,
+}
+
 /// Veda over independent sequences with one target grid. Its scratch memory serves every block
 /// and head group of a call in turn, since fresh memory for each would stay taken until the GPU had
 /// run the blocks.
@@ -265,12 +270,10 @@ pub struct VedaPass<'a> {
     projected_keys: Buffer,
     routes: Buffer,
     counts: Buffer,
-    kept: Vec<Buffer>,
+    windows: Vec<Window>,
     /// The most heads a group has.
     members: usize,
     copies: std::cell::RefCell<Option<Copies>>,
-    /// Video tile pairs the attended blocks could have kept, over their heads.
-    pairs: std::cell::Cell<usize>,
 }
 
 impl<'a> VedaPass<'a> {
@@ -358,12 +361,16 @@ impl<'a> VedaPass<'a> {
             projected_keys: floats(members * video * HEAD)?,
             routes: device.alloc(members * small * small * 2, None)?,
             counts: device.alloc(members * small * 4, None)?,
-            kept: (0..windows)
-                .map(|_| device.alloc(4, Some(&[0; 4])))
+            windows: (0..windows)
+                .map(|_| {
+                    Ok(Window {
+                        kept: device.alloc(4, Some(&[0; 4]))?,
+                        pairs: std::cell::Cell::new(0),
+                    })
+                })
                 .collect::<Result<_>>()?,
             members,
             copies: std::cell::RefCell::new(None),
-            pairs: std::cell::Cell::new(0),
             shapes,
             groups,
         })
@@ -373,7 +380,7 @@ impl<'a> VedaPass<'a> {
     /// the matrix units or FP32.
     pub fn attend(&self, inputs: &AttentionInputs, layer: usize) -> Result<Array> {
         let heads = self.weights.heads;
-        if inputs.rows != self.rows * self.kept.len()
+        if inputs.rows != self.rows * self.windows.len()
             || !crate::sparse::fits_rows(self.rows, heads, 1, inputs.half)
             || inputs.heads != heads
             || inputs.dim != HEAD
@@ -412,15 +419,8 @@ impl<'a> VedaPass<'a> {
             });
         }
         let copies = copies.as_ref().expect("copies for these inputs");
-        for index in 0..self.kept.len() {
+        for index in 0..self.windows.len() {
             self.attend_window(inputs, layer, index, copies, &out)?;
-        }
-        for group in &self.groups[layer] {
-            let shape = self.shapes[group.shape]
-                .as_ref()
-                .expect("a shape for every group");
-            self.pairs
-                .set(self.pairs.get() + group.members * shape.video * shape.video);
         }
         Ok(out)
     }
@@ -508,6 +508,7 @@ impl<'a> VedaPass<'a> {
                     true,
                 )?;
             }
+            let window = &self.windows[index];
             device.run(
                 "veda_select",
                 &[
@@ -517,12 +518,16 @@ impl<'a> VedaPass<'a> {
                     &shape.allowed,
                     &self.routes,
                     &self.counts,
-                    &self.kept[index],
+                    &window.kept,
                 ],
                 &[tiles, video, shape.reference as u32, scale.to_bits()],
                 shape.tiles * members,
                 true,
             )?;
+            // Selection will count the kept pairs even if the next dispatch fails.
+            window
+                .pairs
+                .set(window.pairs.get() + members * shape.video * shape.video);
 
             let parameters = [
                 2 * tiles,
@@ -594,11 +599,12 @@ impl<'a> VedaPass<'a> {
     }
 
     pub(crate) fn window_kept_fraction(&self, index: usize) -> Result<Option<f64>> {
-        let pairs = self.pairs.get();
+        let window = &self.windows[index];
+        let pairs = window.pairs.get();
         if pairs == 0 {
             return Ok(None);
         }
-        let bytes = self.kept[index].to_bytes()?;
+        let bytes = window.kept.to_bytes()?;
         let kept = u32::from_ne_bytes(bytes[..4].try_into().expect("four bytes"));
         Ok(Some(kept as f64 / pairs as f64))
     }
@@ -867,6 +873,26 @@ mod tests {
             assert!(joint.attend(&cases[0].1, 0).is_err());
             for index in 0..windows {
                 assert_eq!(joint.window_kept_fraction(index).unwrap(), None);
+            }
+            if int8 {
+                let mut mixed = prepare(&qkv);
+                // A scale on a second device makes the scale gather fail after selection.
+                let scales = &mut mixed.quantized.as_mut().unwrap().scales;
+                let data = scales.to_bytes().unwrap();
+                *scales = Device::new()
+                    .unwrap()
+                    .alloc(data.len(), Some(&data))
+                    .unwrap();
+                let partial = pass(windows).unwrap();
+                assert!(matches!(
+                    partial.attend(&mixed, 0),
+                    Err(error) if error.to_string().contains("different devices")
+                ));
+                let selected = partial.kept_fraction().unwrap();
+                assert!(selected.is_some());
+                assert_eq!(partial.window_kept_fraction(1).unwrap(), None);
+                partial.attend(&all, 0).unwrap();
+                assert_eq!(partial.kept_fraction().unwrap(), selected);
             }
             for layer in 0..predictor.layers {
                 let actual = joint.attend(&all, layer).unwrap().to_f32().unwrap();
