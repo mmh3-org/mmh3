@@ -60,6 +60,7 @@ private final class Context {
     var triedPictureQKV = false
     let tensorSource: String
     private var tensorLibrary: MTLLibrary?
+    private var smallProducts: [Int: MTLComputePipelineState?] = [:]
     private lazy var fragments = probeFragments()
     var fragmentLayout: FragmentLayout { fragments.layout }
     var pipelines: [String: (state: MTLComputePipelineState, split: GridSplit?, groupWidth: Int?)] = [:]
@@ -114,11 +115,11 @@ private final class Context {
         name = strdup(device.name)!
     }
 
-    func optionalPipeline(_ name: String, in source: MTLLibrary? = nil) -> MTLComputePipelineState? {
+    func optionalPipeline(_ name: String) -> MTLComputePipelineState? {
         if let cached = optionalPipelines[name] {
             return cached
         }
-        guard let function = (source ?? library).makeFunction(name: name) else {
+        guard let function = library.makeFunction(name: name) else {
             optionalPipelines[name] = .some(nil)
             return nil
         }
@@ -132,8 +133,29 @@ private final class Context {
         }
     }
 
+    private func disableInt8Depth32() {
+        fragments.int8Depth32 = false
+        tensorLibrary = nil
+        smallProducts.removeAll()
+    }
+
+    @available(macOS 26.0, *)
+    private func smallProductPipeline(_ tile: Int) -> MTLComputePipelineState? {
+        if let cached = smallProducts[tile] {
+            return cached
+        }
+        guard let source = try? tensorKernels() else {
+            disableInt8Depth32()
+            return nil
+        }
+        let name = tile == 32 ? "mpp_int8_32x32" : "mpp_int8_64x64"
+        let state = optionalSIMDPipeline(name, in: source, width: 128)
+        smallProducts[tile] = .some(state)
+        return state
+    }
+
     func specializedDispatch(
-        key: String, parameters: UnsafeRawPointer, bytes: Int,
+        key: String, buffers: Int, parameters: UnsafeRawPointer, bytes: Int,
         threads: Int, groupSize: Int, groups: Bool
     ) -> (pipeline: MTLComputePipelineState, gridThreads: Int, groupWidth: Int)? {
         guard groups, groupSize == 256 else {
@@ -142,16 +164,11 @@ private final class Context {
         let words = parameters.assumingMemoryBound(to: UInt32.self)
         switch key {
         case "mpp_int8_short", "mpp_int8_inside":
-            guard #available(macOS 26.0, *), fragments.int8Depth32,
+            // The square products are tuned for devices that pass the depth-32 probe.
+            guard #available(macOS 26.0, *), fragments.int8Depth32, buffers == 8,
                   bytes == 6 * MemoryLayout<UInt32>.stride,
                   let tile = smallProductTile(key, words, threads),
-                  let source = try? tensorKernels()
-            else {
-                return nil
-            }
-            let name = tile == 32 ? "mpp_int8_32x32" : "mpp_int8_64x64"
-            guard let state = optionalPipeline(name, in: source),
-                  state.threadExecutionWidth == 32, state.maxTotalThreadsPerThreadgroup >= 128
+                  let state = smallProductPipeline(tile)
             else {
                 return nil
             }
@@ -369,8 +386,7 @@ private final class Context {
         do {
             return try makePipeline(key: key, in: tensorKernels())
         } catch where fragments.int8Depth32 && (tensorLibrary == nil || key.hasPrefix("mpp_int8")) {
-            fragments.int8Depth32 = false
-            tensorLibrary = nil
+            disableInt8Depth32()
             return try makePipeline(key: key, in: tensorKernels())
         }
     }
@@ -1121,7 +1137,7 @@ func metalDispatch(
                 let split: GridSplit?
                 let groupWidth: Int?
                 let specialized = ctx.specializedDispatch(
-                    key: baseKey, parameters: parameters, bytes: bytes,
+                    key: baseKey, buffers: count, parameters: parameters, bytes: bytes,
                     threads: threads, groupSize: groupSize, groups: groups
                 )
                 if let specialized {
