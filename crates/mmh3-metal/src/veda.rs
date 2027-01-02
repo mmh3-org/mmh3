@@ -158,7 +158,7 @@ struct Shape {
     tiles: usize,
     video: usize,
     reference: usize,
-    order: Buffer,
+    orders: Vec<Buffer>,
     starts: Buffer,
     lengths: Buffer,
     small_starts: Buffer,
@@ -170,6 +170,7 @@ impl Shape {
     fn new(
         device: &Device,
         tiling: &VedaTiling,
+        windows: usize,
         sparsity: f64,
         reference_sparsity: f64,
     ) -> Result<Self> {
@@ -204,7 +205,14 @@ impl Shape {
             tiles,
             video: tiling.video_tiles,
             reference: tiling.reference_tiles,
-            order: table(&mut tiling.order.iter().copied())?,
+            // Gather and scatter address the whole batch. The predictor and attention
+            // see a single sequence in tile order and reuse the same scratch buffers.
+            orders: (0..windows)
+                .map(|index| {
+                    let base = index * tiling.order.len();
+                    table(&mut tiling.order.iter().map(|&row| base + row))
+                })
+                .collect::<Result<_>>()?,
             starts: table(&mut tiling.tile_starts.iter().copied())?,
             lengths: table(&mut tiling.tile_lengths.iter().copied())?,
             small_starts: table(
@@ -243,7 +251,12 @@ struct Copies {
     quantized: Option<[Buffer; 3]>,
 }
 
-/// Veda over one sequence, with the plan of its target grid. Its scratch memory serves every block
+struct Window {
+    kept: Buffer,
+    pairs: std::cell::Cell<usize>,
+}
+
+/// Veda over independent sequences with one target grid. Its scratch memory serves every block
 /// and head group of a call in turn, since fresh memory for each would stay taken until the GPU had
 /// run the blocks.
 pub struct VedaPass<'a> {
@@ -257,12 +270,10 @@ pub struct VedaPass<'a> {
     projected_keys: Buffer,
     routes: Buffer,
     counts: Buffer,
-    kept: Buffer,
+    windows: Vec<Window>,
     /// The most heads a group has.
     members: usize,
     copies: std::cell::RefCell<Option<Copies>>,
-    /// Video tile pairs the attended blocks could have kept, over their heads.
-    pairs: std::cell::Cell<usize>,
 }
 
 impl<'a> VedaPass<'a> {
@@ -272,6 +283,21 @@ impl<'a> VedaPass<'a> {
         sparsity: f64,
         reference_sparsity: f64,
     ) -> Result<Self> {
+        Self::windows(weights, layout, sparsity, reference_sparsity, 1)
+    }
+
+    pub(crate) fn windows(
+        weights: &'a VedaWeights,
+        layout: &PackedLayout,
+        sparsity: f64,
+        reference_sparsity: f64,
+        windows: usize,
+    ) -> Result<Self> {
+        if !crate::sparse::fits_rows(layout.len(), weights.heads, windows, false) {
+            return Err(Error::new(
+                "Veda batch exceeds the supported row range".into(),
+            ));
+        }
         let device = &weights.query.0.device;
         let grid = veda::target_grid(layout);
         let (plan, exact) = veda::select_plan(&weights.plans, grid)
@@ -295,8 +321,13 @@ impl<'a> VedaPass<'a> {
             for (shape, heads) in plan.head_groups(layer) {
                 if shapes[shape].is_none() {
                     let tiling = VedaTiling::new(layout, plan.shapes[shape], tile_references);
-                    shapes[shape] =
-                        Some(Shape::new(device, &tiling, sparsity, reference_sparsity)?);
+                    shapes[shape] = Some(Shape::new(
+                        device,
+                        &tiling,
+                        windows,
+                        sparsity,
+                        reference_sparsity,
+                    )?);
                 }
                 let bytes: Vec<u8> = heads
                     .iter()
@@ -330,10 +361,16 @@ impl<'a> VedaPass<'a> {
             projected_keys: floats(members * video * HEAD)?,
             routes: device.alloc(members * small * small * 2, None)?,
             counts: device.alloc(members * small * 4, None)?,
-            kept: device.alloc(4, Some(&[0; 4]))?,
+            windows: (0..windows)
+                .map(|_| {
+                    Ok(Window {
+                        kept: device.alloc(4, Some(&[0; 4]))?,
+                        pairs: std::cell::Cell::new(0),
+                    })
+                })
+                .collect::<Result<_>>()?,
             members,
             copies: std::cell::RefCell::new(None),
-            pairs: std::cell::Cell::new(0),
             shapes,
             groups,
         })
@@ -343,7 +380,8 @@ impl<'a> VedaPass<'a> {
     /// the matrix units or FP32.
     pub fn attend(&self, inputs: &AttentionInputs, layer: usize) -> Result<Array> {
         let heads = self.weights.heads;
-        if inputs.rows != self.rows
+        if inputs.rows != self.rows * self.windows.len()
+            || !crate::sparse::fits_rows(self.rows, heads, 1, inputs.half)
             || inputs.heads != heads
             || inputs.dim != HEAD
             || layer >= self.groups.len()
@@ -354,8 +392,7 @@ impl<'a> VedaPass<'a> {
         }
         let device = &inputs.query.0.device;
         let rows = self.rows;
-        let out = Array::empty(device, rows, heads * HEAD)?;
-        let scale = (HEAD as f32).sqrt().recip();
+        let out = Array::empty(device, inputs.rows, heads * HEAD)?;
         let mut copies = self.copies.borrow_mut();
         if copies.as_ref().is_none_or(|c| {
             c.half != inputs.half || c.quantized.is_some() != inputs.quantized.is_some()
@@ -381,6 +418,24 @@ impl<'a> VedaPass<'a> {
                     .transpose()?,
             });
         }
+        let copies = copies.as_ref().expect("copies for these inputs");
+        for index in 0..self.windows.len() {
+            self.attend_window(inputs, layer, index, copies, &out)?;
+        }
+        Ok(out)
+    }
+
+    fn attend_window(
+        &self,
+        inputs: &AttentionInputs,
+        layer: usize,
+        index: usize,
+        copies: &Copies,
+        out: &Array,
+    ) -> Result<()> {
+        let device = &inputs.query.0.device;
+        let (heads, rows) = (self.weights.heads, self.rows);
+        let scale = (HEAD as f32).sqrt().recip();
         let Copies {
             query,
             key,
@@ -388,16 +443,17 @@ impl<'a> VedaPass<'a> {
             attended,
             quantized: quantized_copies,
             ..
-        } = copies.as_ref().expect("copies for these inputs");
+        } = copies;
         for group in &self.groups[layer] {
             let shape = self.shapes[group.shape]
                 .as_ref()
                 .expect("a shape for every group");
             let members = group.members;
+            let order = &shape.orders[index];
             let gather = |source: &Buffer, words: usize, offsets: [usize; 2], copy: &Buffer| {
                 device.run(
                     "veda_gather",
-                    &[source, copy, &shape.order, &group.heads],
+                    &[source, copy, order, &group.heads],
                     &[
                         rows as u32,
                         heads as u32,
@@ -452,6 +508,7 @@ impl<'a> VedaPass<'a> {
                     true,
                 )?;
             }
+            let window = &self.windows[index];
             device.run(
                 "veda_select",
                 &[
@@ -461,14 +518,16 @@ impl<'a> VedaPass<'a> {
                     &shape.allowed,
                     &self.routes,
                     &self.counts,
-                    &self.kept,
+                    &window.kept,
                 ],
                 &[tiles, video, shape.reference as u32, scale.to_bits()],
                 shape.tiles * members,
                 true,
             )?;
-            self.pairs
-                .set(self.pairs.get() + members * shape.video * shape.video);
+            // Selection will count the kept pairs even if the next dispatch fails.
+            window
+                .pairs
+                .set(window.pairs.get() + members * shape.video * shape.video);
 
             let parameters = [
                 2 * tiles,
@@ -491,7 +550,8 @@ impl<'a> VedaPass<'a> {
                 gather(&quantized.query, HEAD / 4, [0, 0], query8)?;
                 gather(&quantized.key, HEAD / 4, [0, 0], key8)?;
                 gather(&quantized.scales, 1, [0, 0], scales)?;
-                gather(&quantized.scales, 1, [rows, rows], scales)?;
+                // All query scales precede all key scales, including the other seeds.
+                gather(&quantized.scales, 1, [inputs.rows, rows], scales)?;
                 let mut parameters = parameters.to_vec();
                 parameters.push(rows as u32);
                 device.run(
@@ -523,23 +583,28 @@ impl<'a> VedaPass<'a> {
             }
             device.run(
                 "veda_scatter",
-                &[attended, &out.buffer, &shape.order, &group.heads],
+                &[attended, &out.buffer, order, &group.heads],
                 &[rows as u32, heads as u32, members as u32],
                 rows * members * HEAD,
                 false,
             )?;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The fraction of the video tile pairs the query tiles kept, over the blocks attended so far,
     /// or None before any.
     pub fn kept_fraction(&self) -> Result<Option<f64>> {
-        let pairs = self.pairs.get();
+        self.window_kept_fraction(0)
+    }
+
+    pub(crate) fn window_kept_fraction(&self, index: usize) -> Result<Option<f64>> {
+        let window = &self.windows[index];
+        let pairs = window.pairs.get();
         if pairs == 0 {
             return Ok(None);
         }
-        let bytes = self.kept.to_bytes()?;
+        let bytes = window.kept.to_bytes()?;
         let kept = u32::from_ne_bytes(bytes[..4].try_into().expect("four bytes"));
         Ok(Some(kept as f64 / pairs as f64))
     }
@@ -770,6 +835,89 @@ mod tests {
     }
 
     #[test]
+    fn veda_keeps_each_seeds_rows_scales_and_counts_separate() {
+        let device = Device::new().unwrap();
+        let predictor = predictor();
+        let weights = VedaWeights::new(&device, &predictor).unwrap();
+        let layout = PackedLayout::text_to_video(71, 5, 16, 24, 40);
+        let (rows, heads, windows) = (layout.len(), predictor.heads, 3);
+        let width = heads * HEAD;
+        let ones = Array::from_f32(&device, 1, HEAD, &[1.0; HEAD]).unwrap();
+        let mut data = inputs(rows * windows, heads * 3, 17);
+        for row in data.chunks_exact_mut(3 * width).skip(rows).take(rows) {
+            row[..width].fill(0.0);
+            for k in &mut row[width..2 * width] {
+                *k *= 0.125;
+            }
+        }
+        let qkv = Array::from_f32(&device, rows * windows, 3 * width, &data).unwrap();
+        let pass = |count| VedaPass::windows(&weights, &layout, 0.5, 0.0, count);
+        assert!(pass(0).is_err());
+        assert!(pass(usize::MAX).is_err());
+        for (half, int8) in [(false, false), (true, false), (true, true)] {
+            if half && !device.supports_tensor_ops() {
+                continue;
+            }
+            let prepare = |x: &Array| {
+                x.attention_inputs(heads, (&ones, &ones), 1e-5, None, half, false, int8)
+                    .unwrap()
+            };
+            let all = prepare(&qkv);
+            let joint = pass(windows).unwrap();
+            let cases: Vec<_> = (0..windows)
+                .map(|index| {
+                    let x = prepare(&qkv.slice(index * rows, rows, 0, 3 * width).unwrap());
+                    (pass(1).unwrap(), x)
+                })
+                .collect();
+            assert!(joint.attend(&cases[0].1, 0).is_err());
+            for index in 0..windows {
+                assert_eq!(joint.window_kept_fraction(index).unwrap(), None);
+            }
+            if int8 {
+                let mut mixed = prepare(&qkv);
+                // A scale on a second device makes the scale gather fail after selection.
+                let scales = &mut mixed.quantized.as_mut().unwrap().scales;
+                let data = scales.to_bytes().unwrap();
+                *scales = Device::new()
+                    .unwrap()
+                    .alloc(data.len(), Some(&data))
+                    .unwrap();
+                let partial = pass(windows).unwrap();
+                assert!(matches!(
+                    partial.attend(&mixed, 0),
+                    Err(error) if error.to_string().contains("different devices")
+                ));
+                let selected = partial.kept_fraction().unwrap();
+                assert!(selected.is_some());
+                assert_eq!(partial.window_kept_fraction(1).unwrap(), None);
+                partial.attend(&all, 0).unwrap();
+                assert_eq!(partial.kept_fraction().unwrap(), selected);
+            }
+            for layer in 0..predictor.layers {
+                let actual = joint.attend(&all, layer).unwrap().to_f32().unwrap();
+                assert_eq!(actual.len(), windows * rows * width);
+                for (index, (one, inputs)) in cases.iter().enumerate() {
+                    let expected = one.attend(inputs, layer).unwrap().to_f32().unwrap();
+                    let start = index * rows * width;
+                    let part = &actual[start..start + rows * width];
+                    assert_eq!(part.len(), expected.len());
+                    assert!(
+                        expected
+                            .iter()
+                            .zip(part)
+                            .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()),
+                        "window {index}, layer {layer}, FP16 {half}, INT8 {int8}"
+                    );
+                    let fraction = one.kept_fraction().unwrap().unwrap();
+                    assert!(fraction > 0.0 && fraction <= 1.0);
+                    assert_eq!(joint.window_kept_fraction(index).unwrap(), Some(fraction));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn veda_matches_the_reference() {
         let device = Device::new().unwrap();
         let predictor = predictor();
@@ -837,9 +985,14 @@ mod tests {
                         keyframes.len()
                     );
                 }
-                let pairs = pass.pairs.get() as f64;
+                let pairs: usize = plan
+                    .head_shape
+                    .iter()
+                    .flatten()
+                    .map(|&shape| tilings[shape].as_ref().unwrap().video_tiles.pow(2))
+                    .sum();
                 let fraction = pass.kept_fraction().unwrap().unwrap();
-                assert_eq!((fraction * pairs).round() as usize, kept);
+                assert_eq!(fraction, kept as f64 / pairs as f64);
                 assert!(
                     fraction < 0.9,
                     "kept {fraction} of the tiles, which tests little"

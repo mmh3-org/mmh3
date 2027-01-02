@@ -26,7 +26,7 @@ enum Routing {
 }
 
 // The matrix-unit kernels form signed offsets. The FP32 kernel indexes with uint.
-fn fits_rows(tokens: usize, heads: usize, windows: usize, half: bool) -> bool {
+pub(crate) fn fits_rows(tokens: usize, heads: usize, windows: usize, half: bool) -> bool {
     let limit = if half {
         i32::MAX as usize
     } else {

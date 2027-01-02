@@ -36,6 +36,21 @@ fn shard_error(error: ExchangeError) -> Error {
     Error::new(error.0)
 }
 
+fn joint_projection_rows(
+    method: Option<SparseMethod>,
+    rows: usize,
+    seeds: usize,
+    limit: usize,
+) -> Option<usize> {
+    // At larger sizes Veda still attends one seed at a time. On M5 Max the
+    // extra live activations then cost memory without a consistent speed-up.
+    let limit = match method {
+        Some(SparseMethod::Veda { .. }) => limit.min(4096),
+        _ => limit,
+    };
+    rows.checked_mul(seeds).filter(|&total| total <= limit)
+}
+
 /// The DiT's blocks, the refiner's first and then the main ones, are its units, which a Mac without
 /// the room for all of them reads on the way. The refiner's go first, since they run only for a new
 /// prompt.
@@ -1285,11 +1300,9 @@ impl MetalDit {
             .map(|settings| settings.method);
         // MPS may change the reduction order with the number of rows. Keep each
         // seed's original product shape unless every joint projection is packed.
-        let packed = || {
+        let packed = |rows| {
             (0..c.layers).all(|layer| {
-                let packed = |part: &str| {
-                    w.can_stack_rows(&format!("blocks.{layer}.{part}"), layout.len() * count)
-                };
+                let packed = |part: &str| w.can_stack_rows(&format!("blocks.{layer}.{part}"), rows);
                 ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"]
                     .into_iter()
                     .all(packed)
@@ -1299,9 +1312,8 @@ impl MetalDit {
             })
         };
         if count > 1
-            && (matches!(method, Some(SparseMethod::Veda { .. }))
-                || layout.len() > self.max_projection_rows() / count
-                || !packed())
+            && !joint_projection_rows(method, layout.len(), count, self.max_projection_rows())
+                .is_some_and(packed)
         {
             return batch
                 .iter()
@@ -1367,17 +1379,18 @@ impl MetalDit {
                         "Veda attention needs a predictor, which the DiT does not have".into(),
                     )
                 })?;
-                Some(VedaPass::new(
+                Some(VedaPass::windows(
                     weights,
                     &layout,
                     sparsity,
                     reference_sparsity,
+                    count,
                 )?)
             }
             _ => None,
         };
         let block_attention = |layer: usize| {
-            if count > 1 && sparse.is_none() {
+            if count > 1 && sparse.is_none() && veda.is_none() {
                 return Some(BlockAttention::Windows(count));
             }
             sparse
@@ -1726,7 +1739,7 @@ impl MetalDit {
                     video,
                     audio,
                     routed_fraction: match &veda {
-                        Some(veda) => veda.kept_fraction()?,
+                        Some(veda) => veda.window_kept_fraction(index)?,
                         None => sparse
                             .as_ref()
                             .map(|pass| pass.window_routed_fraction(index))
@@ -1747,6 +1760,24 @@ mod tests {
     use crate::shard::WholeExchange;
     use mmh3_core::shard::Shard;
     use std::path::Path;
+
+    #[test]
+    fn veda_limits_the_total_rows_across_seeds() {
+        let veda = Some(SparseAttention::veda(0.7, 0.0).method);
+        assert_eq!(joint_projection_rows(veda, 2048, 2, 8192), Some(4096));
+        assert_eq!(joint_projection_rows(veda, 2049, 2, 8192), None);
+        assert_eq!(joint_projection_rows(veda, 1365, 3, 8192), Some(4095));
+        assert_eq!(joint_projection_rows(veda, 1366, 3, 8192), None);
+        assert_eq!(joint_projection_rows(veda, 1024, 2, 2047), None);
+        let sol = Some(SparseAttention::default().method);
+        let vsa = Some(SparseAttention::vsa(0.7).method);
+        for method in [None, sol, vsa] {
+            let joint = |rows| joint_projection_rows(method, rows, 2, 8192);
+            assert_eq!(joint(4096), Some(8192));
+            assert_eq!(joint(4097), None);
+            assert_eq!(joint(usize::MAX / 2 + 1), None);
+        }
+    }
 
     /// The real checkpoint, with the turbo LoRA on it when `with_lora`, or nothing when the models
     /// are not here or the GPU's share of memory cannot hold the whole DiT, as on a 24 GB Mac.
