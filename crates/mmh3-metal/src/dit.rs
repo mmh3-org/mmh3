@@ -614,6 +614,7 @@ impl MetalDit {
             Some(BlockAttention::Windows(count)) => inputs.attend_separately(count)?,
             None => inputs.attend()?,
         };
+        drop(inputs);
         let attended = if skip == 0 {
             attended
         } else {
@@ -1509,7 +1510,10 @@ impl MetalDit {
                         .any(|part| w.adapter_reads_rows(&format!("{p}.{part}")))
                 };
                 let (updated, normed, packed) = hidden.add_norm_pack(
-                    pending.as_ref().map(|(delta, gates)| (delta, gates, 5)),
+                    pending
+                        .take()
+                        .as_ref()
+                        .map(|(delta, gates)| (delta, gates, 5)),
                     &w.vector(&format!("{p}.norm1.weight"))?,
                     c.norm_eps,
                     (&m, &rows, 0, 1),
@@ -1534,6 +1538,7 @@ impl MetalDit {
                     block_attention(layer),
                     skip,
                 )?;
+                drop((packed, normed));
                 if skip > 0 {
                     carried.start = skip;
                     hidden = hidden.slice(skip, carried.len(), 0, width)?;
@@ -1547,6 +1552,7 @@ impl MetalDit {
                     w.linear_precision,
                     keep(&["mlp.fc1"]),
                 )?;
+                drop(attended);
                 hidden = updated.expect("a pass given a delta updates the residual");
                 pending = Some((w.mlp_prepacked(&packed, normed.as_ref(), &p)?, m));
             } else {
